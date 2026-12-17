@@ -401,6 +401,10 @@ os.symlink("lib/tool", "tool")`}
 	if status, reply := r.reload(developed); status != http.StatusOK {
 		t.Fatalf("reload: %d %+v", status, reply)
 	}
+	pid := r.pid()
+	if status, reply := r.build(developed[:len(developed)/2]); status != http.StatusBadRequest || r.pid() != pid || syscall.Kill(pid, 0) != nil {
+		t.Fatalf("build of a source cut short: %d %+v", status, reply)
+	}
 	status, first := r.build(frozen(freeze, tools))
 	if status != http.StatusOK {
 		t.Fatalf("build: %d %+v", status, first)
