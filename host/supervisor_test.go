@@ -2,9 +2,11 @@ package host
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -400,6 +402,26 @@ os.symlink("lib/tool", "tool")`}
 	developed := overlay(t, source(install, nil, serve, app("developed")))
 	if status, reply := r.reload(developed); status != http.StatusOK {
 		t.Fatalf("reload: %d %+v", status, reply)
+	}
+	pid, whole := r.pid(), frozen(freeze, tools)
+	for _, sent := range [][]byte{nil, whole[:len(whole)/2]} {
+		connection, err := net.Dial("tcp", strings.TrimPrefix(r.url, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(connection, "POST %s HTTP/1.1\r\nHost: runtime\r\nContent-Length: %d\r\n\r\n%s", runtimecontract.BuildPath, len(whole), sent)
+		_ = connection.(*net.TCPConn).CloseWrite()
+		answer, err := http.ReadResponse(bufio.NewReader(connection), nil)
+		_ = connection.Close()
+		if err != nil || answer.StatusCode != http.StatusBadRequest {
+			t.Fatalf("build of %d of %d bytes: %v %v", len(sent), len(whole), answer, err)
+		}
+		if status, body := r.get(); status != http.StatusOK || !strings.Contains(body, "developed") || r.pid() != pid {
+			t.Fatalf("after a build whose source was cut short: %d %s", status, body)
+		}
+		if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil {
+			t.Fatal("what the app made is gone")
+		}
 	}
 	status, first := r.build(frozen(freeze, tools))
 	if status != http.StatusOK {

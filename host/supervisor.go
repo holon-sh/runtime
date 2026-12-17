@@ -186,18 +186,24 @@ func (s *supervisor) build(r *http.Request) (int, runtimecontract.BuildReply) {
 	fail := func(status int, message string) (int, runtimecontract.BuildReply) {
 		return status, runtimecontract.BuildReply{ReloadReply: runtimecontract.ReloadReply{Error: message}}
 	}
-	s.stop()
-	if err := s.empty(); err != nil {
+	staged := &supervisor{root: s.root + ".build"}
+	defer func() { _ = os.RemoveAll(staged.root) }()
+	if err := staged.empty(); err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
 	var plan runtimecontract.Plan
 	var build runtimecontract.Build
-	_, err := s.unpack(r.Body)
+	_, err := staged.unpack(r.Body)
 	if err == nil {
-		err = errors.Join(s.decode(runtimecontract.PlanFile, &plan), s.decode(runtimecontract.BuildFile, &build))
+		err = errors.Join(staged.decode(runtimecontract.PlanFile, &plan), staged.decode(runtimecontract.BuildFile, &build))
 	}
 	if err != nil {
 		return fail(http.StatusBadRequest, err.Error())
+	}
+	s.stop()
+	s.written, s.unpacked, s.installed = staged.written, staged.unpacked, runtimecontract.Install{}
+	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
+		return fail(http.StatusInternalServerError, err.Error())
 	}
 	var output tail
 	if err := s.run(r.Context(), slices.Concat(selectNode, plan.Install.Commands, plan.Prepare), &output, buildEnvironment...); err != nil {
