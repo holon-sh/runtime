@@ -201,7 +201,7 @@ func (s *supervisor) build(r *http.Request) (int, runtimecontract.BuildReply) {
 		return fail(http.StatusBadRequest, err.Error())
 	}
 	s.stop()
-	s.written, s.unpacked, s.installed = staged.written, staged.unpacked, runtimecontract.Install{}
+	s.written, s.unpacked, s.installed = staged.written, staged.unpacked, staged.installed
 	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
 		return fail(http.StatusInternalServerError, err.Error())
 	}
