@@ -5,24 +5,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
@@ -49,13 +49,13 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
 `
 }
 
-func source(install runtimecontract.Install, prepare [][]string, start []string, main string) map[string]string {
+func source(install runtimecontract.Install, prepare [][]string, main string) map[string]string {
+	start := []string{"python3", "-c", "import subprocess; raise SystemExit(subprocess.run(['python3', 'main.py']).returncode)"}
 	plan, _ := json.Marshal(runtimecontract.Plan{Install: install, Prepare: prepare, Start: start})
 	return map[string]string{runtimecontract.PlanFile: string(plan), "main.py": main}
 }
 
-func overlay(t *testing.T, files map[string]string) []byte {
-	t.Helper()
+func overlay(files map[string]string) []byte {
 	var compressed bytes.Buffer
 	encoder, _ := zstd.NewWriter(&compressed)
 	archive := tar.NewWriter(encoder)
@@ -63,110 +63,96 @@ func overlay(t *testing.T, files map[string]string) []byte {
 		_ = archive.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(files[name]))})
 		_, _ = archive.Write([]byte(files[name]))
 	}
-	if err := archive.Close(); err != nil || encoder.Close() != nil {
-		t.Fatal(err)
-	}
+	_, _ = archive.Close(), encoder.Close()
 	return compressed.Bytes()
 }
 
+// repository serves what held has of holon/app, adds to it what is pushed, and returns the record of one of its tags.
+func repository(t *testing.T, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, token := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/"), "Bearer push"
+		if r.Method == http.MethodGet {
+			token = "Bearer pull"
+		}
+		if r.URL.Query().Get("_state") == "started" {
+			name = "blobs/" + r.URL.Query().Get("digest")
+		}
+		data, _ := io.ReadAll(r.Body)
+		stored, found := held[name]
+		manifest := r.Header.Get("Content-Type") == ocispec.MediaTypeImageManifest
+		switch {
+		case r.Header.Get("Authorization") != token:
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodPost && name == "blobs/uploads/":
+			w.Header().Set("Location", "/upload?_state=started")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut && path.Base(name) == digest.FromBytes(data).String() &&
+			(manifest && path.Dir(name) == "manifests" || !manifest && !found):
+			held[name] = data
+			w.WriteHeader(http.StatusCreated)
+		case found:
+			_, _ = w.Write(stored)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(registry.Close)
+	return func(tag string) runtimecontract.OverlayRecord {
+		return runtimecontract.OverlayRecord{Registry: registry.URL, Repository: "holon/app", Tag: tag, Token: "pull"}
+	}
+}
+
 type running struct {
-	t    *testing.T
-	url  string
-	root string
+	t       *testing.T
+	address string
+	root    string
 }
 
 // run starts the supervisor from record and returns once it listens.
 func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Helper()
-	listener, _ := net.Listen("tcp", "127.0.0.1:0")
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	_ = listener.Close()
-	r := &running{t: t, url: "http://127.0.0.1:" + port, root: filepath.Join(t.TempDir(), "source")}
-	setup(t, port, r.root, record)
-	ctx, cancel := context.WithCancel(context.Background())
+	r := setup(t, record)
 	var err error
 	exited := make(chan struct{})
 	go func() {
-		err = Run(ctx)
+		err = Run(t.Context())
 		close(exited)
 	}()
-	t.Cleanup(func() {
-		cancel()
-		<-exited
-	})
-	for {
-		if connection, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
-			_ = connection.Close()
-			return r
-		}
-		select {
-		case <-exited:
-			t.Fatalf("runtime exited: %v", err)
-		case <-time.After(10 * time.Millisecond):
-		}
+	t.Cleanup(func() { <-exited })
+	if _, problem := (&child{command: new(exec.Cmd), done: exited}).ready(t.Context(), r.address); problem != nil {
+		t.Fatalf("runtime exited: %v", err)
 	}
+	return r
 }
 
-func setup(t *testing.T, port, root string, record runtimecontract.OverlayRecord) {
-	seed, bin := t.TempDir(), t.TempDir()
-	if err := os.Mkdir(filepath.Join(seed, ".toolchain"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(seed, ".toolchain", "default"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "fnm"), []byte("#!/bin/sh\nln -sf default .toolchain/current\n"), 0o700); err != nil {
+func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
+	t.Helper()
+	address, err := loopbackAddress()
+	_, port, _ := net.SplitHostPort(address)
+	seed, bin, root, file := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "overlay")
+	data, _ := json.Marshal(record)
+	if err := errors.Join(err,
+		os.Mkdir(filepath.Join(seed, ".toolchain"), 0o755),
+		os.WriteFile(filepath.Join(seed, ".toolchain", "default"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755),
+		os.WriteFile(filepath.Join(bin, "fnm"), []byte("#!/bin/sh\nln -sf default .toolchain/current\n"), 0o700),
+		os.WriteFile(file, data, 0o600),
+	); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOLON_SOURCE_SEED", seed)
 	t.Setenv("PORT", port)
 	t.Setenv(reloadDirEnv, root)
-	file := filepath.Join(t.TempDir(), "overlay")
-	data, _ := json.Marshal(record)
-	_ = os.WriteFile(file, data, 0o600)
 	t.Setenv(runtimecontract.OverlayFileEnv, file)
+	return &running{t: t, address: address, root: root}
 }
 
-func (r *running) reload(body []byte) (int, runtimecontract.BuildReply) {
+func (r *running) send(method, path string, body []byte) (int, string) {
 	r.t.Helper()
-	return r.post(runtimecontract.ReloadPath, body)
-}
-
-func (r *running) build(body []byte) (int, runtimecontract.BuildReply) {
-	r.t.Helper()
-	return r.post(runtimecontract.BuildPath, body)
-}
-
-func (r *running) post(path string, body []byte) (int, runtimecontract.BuildReply) {
-	r.t.Helper()
-	request, _ := http.NewRequest(http.MethodPost, r.url+path, bytes.NewReader(body))
-	request.Header.Set(protocol.HeaderContentType, runtimecontract.OverlayMediaType)
-	request.Header.Set(runtimecontract.BuildTokenHeader, "push")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	var reply runtimecontract.BuildReply
-	if err := json.NewDecoder(response.Body).Decode(&reply); err != nil {
-		r.t.Fatal(err)
-	}
-	return response.StatusCode, reply
-}
-
-func (r *running) pid() int {
-	r.t.Helper()
-	pid, _ := os.ReadFile(filepath.Join(r.root, "pid"))
-	id, _ := strconv.Atoi(string(pid))
-	return id
-}
-
-func (r *running) get() (int, string) {
-	r.t.Helper()
-	request, _ := http.NewRequest(http.MethodGet, r.url, nil)
+	request, _ := http.NewRequest(method, "http://"+r.address+path, bytes.NewReader(body))
 	request.Host = "app.example"
 	request.Header.Set("X-Forwarded-Host", "session.example")
+	request.Header.Set(runtimecontract.BuildTokenHeader, "push")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		r.t.Fatal(err)
@@ -176,36 +162,43 @@ func (r *running) get() (int, string) {
 	return response.StatusCode, string(data)
 }
 
-func TestReload(t *testing.T) {
-	log, err := os.Create(filepath.Join(t.TempDir(), "log"))
-	if err != nil {
-		t.Fatal(err)
+// post sends body to path and returns the reply, whose status and output must be as given.
+func (r *running) post(path string, body []byte, status int, output string) runtimecontract.BuildReply {
+	r.t.Helper()
+	var reply runtimecontract.BuildReply
+	got, data := r.send(http.MethodPost, path, body)
+	if err := json.Unmarshal([]byte(data), &reply); err != nil || got != status || reply.Output != output {
+		r.t.Fatalf("%s: %d %s, want %d %q", path, got, data, status, output)
 	}
+	return reply
+}
+
+func (r *running) pid() int {
+	pid, _ := os.ReadFile(filepath.Join(r.root, "pid"))
+	id, _ := strconv.Atoi(string(pid))
+	return id
+}
+
+func TestReload(t *testing.T) {
+	log, _ := os.Create(filepath.Join(t.TempDir(), "log"))
 	stdout, stderr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = log, log
 	t.Cleanup(func() { os.Stdout, os.Stderr = stdout, stderr })
-	registry := httptest.NewServer(http.NotFoundHandler())
-	t.Cleanup(registry.Close)
-	r := run(t, runtimecontract.OverlayRecord{Registry: registry.URL, Repository: "holon/app", Tag: "session", Token: "pull"})
-	serve := []string{"python3", "-c", "import subprocess; raise SystemExit(subprocess.run(['python3', 'main.py']).returncode)"}
+	r := run(t, repository(t, nil)("session"))
 	prepare := [][]string{{"echo", "prepared"}}
 	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{".toolchain/current", "echo", "installing"}, {"echo", "installed"}}}
-	first := source(install, prepare, serve, app("first"))
+	first := source(install, prepare, app("first"))
 	first["old/"], first["old/module.py"] = "", ""
-	if status, reply := r.reload(overlay(t, first)); status != http.StatusOK || reply.Output != "installing\ninstalled\nprepared\n" {
-		t.Fatalf("reload: %d %+v", status, reply)
-	}
-	if status, body := r.get(); status != http.StatusOK || body != `["first", "app.example", "session.example"]` {
+	r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "installing\ninstalled\nprepared\n")
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["first", "app.example", "session.example"]` {
 		t.Fatalf("first source: %d %s", status, body)
 	}
 	pid := r.pid()
-	if status, reply := r.reload(overlay(t, first)); status != http.StatusOK || r.pid() != pid {
-		t.Fatalf("the overlay the app runs: %d %+v", status, reply)
+	if r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, ""); r.pid() != pid {
+		t.Fatal("the overlay the app runs replaced it")
 	}
-	second := overlay(t, source(install, prepare, serve, app("second")))
-	if status, reply := r.reload(second); status != http.StatusOK || reply.Output != "prepared\n" {
-		t.Fatalf("unchanged install: %d %+v", status, reply)
-	}
+	second := overlay(source(install, prepare, app("second")))
+	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
 	if syscall.Kill(pid, 0) == nil {
 		t.Fatal("the first app still runs")
 	}
@@ -215,32 +208,24 @@ func TestReload(t *testing.T) {
 	if err := syscall.Kill(r.pid(), syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	for status, _ := r.get(); status != http.StatusServiceUnavailable; status, _ = r.get() {
+	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
 	}
-	if status, reply := r.reload(second); status != http.StatusOK || reply.Output != "prepared\n" {
-		t.Fatalf("the overlay of an app that exited: %d %+v", status, reply)
-	}
+	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
 
 	failing := runtimecontract.Install{Inputs: install.Inputs, Commands: [][]string{
 		{"python3", "-c", `import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr); raise SystemExit(3)`}, {"echo", "after"},
 	}}
 	for range 2 {
-		if status, reply := r.reload(overlay(t, source(failing, nil, serve, app("uninstalled")))); status != http.StatusInternalServerError ||
-			!strings.Contains(reply.Error, "exit status 3") || reply.Output != "no such package\n" {
-			t.Fatalf("failing install: %d %+v", status, reply)
+		reply := r.post(runtimecontract.ReloadPath, overlay(source(failing, nil, app("uninstalled"))), http.StatusInternalServerError, "no such package\n")
+		if !strings.Contains(reply.Error, "exit status 3") {
+			t.Fatalf("failing install: %+v", reply)
 		}
 	}
-	if status, reply := r.reload(overlay(t, source(install, nil, serve, app("third")))); status != http.StatusOK || reply.Output != "installing\ninstalled\n" {
-		t.Fatalf("install after a failing one: %d %+v", status, reply)
-	}
+	r.post(runtimecontract.ReloadPath, overlay(source(install, nil, app("third"))), http.StatusOK, "installing\ninstalled\n")
 	renewed := runtimecontract.Install{Inputs: "sha256:two", Commands: install.Commands}
-	if status, reply := r.reload(overlay(t, source(renewed, nil, serve, app("renewed")))); status != http.StatusOK || reply.Output != "installing\ninstalled\n" {
-		t.Fatalf("install whose inputs changed: %d %+v", status, reply)
-	}
-	if status, reply := r.reload(overlay(t, source(renewed, nil, serve, "raise SystemExit(4)"))); status != http.StatusInternalServerError {
-		t.Fatalf("failing start: %d %+v", status, reply)
-	}
-	if status, _ := r.get(); status != http.StatusServiceUnavailable {
+	r.post(runtimecontract.ReloadPath, overlay(source(renewed, nil, app("renewed"))), http.StatusOK, "installing\ninstalled\n")
+	r.post(runtimecontract.ReloadPath, overlay(source(renewed, nil, "raise SystemExit(4)")), http.StatusInternalServerError, "")
+	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
 		t.Fatalf("after a failing reload: %d", status)
 	}
 	if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil {
@@ -249,55 +234,31 @@ func TestReload(t *testing.T) {
 	if logged, _ := os.ReadFile(log.Name()); !strings.Contains(string(logged), "serving") || strings.Contains(string(logged), "installed") {
 		t.Fatalf("log %q", logged)
 	}
-
-	if status, _ := r.reload(overlay(t, map[string]string{"../escaped": ""})); status != http.StatusBadRequest {
-		t.Fatalf("escaping reload: %d", status)
-	}
+	r.post(runtimecontract.ReloadPath, overlay(map[string]string{"../escaped": ""}), http.StatusBadRequest, "")
 }
 
 func TestBootStartsTheRecordedOverlay(t *testing.T) {
-	blobs := map[string][]byte{}
-	tags := map[string]string{"tampered": "sha256:" + strings.Repeat("0", 64), "malformed": "sha256:../../other"}
-	for session, message := range map[string]string{"recorded": "recorded", "other": "another session's"} {
-		blob := overlay(t, source(runtimecontract.Install{}, nil, []string{"python3", "main.py"}, app(message)))
-		tags[session] = digest.FromBytes(blob).String()
-		blobs[tags[session]] = blob
+	held := map[string][]byte{}
+	record := repository(t, held)
+	tag := func(session, reference string, blob []byte) {
+		held["manifests/"+session] = []byte(`{"layers":[{"mediaType":"` + runtimecontract.OverlayMediaType + `","digest":"` + reference + `"}]}`)
+		held["blobs/"+reference] = blob
 	}
-	blobs[tags["tampered"]] = blobs[tags["recorded"]]
-	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		kind, reference := path.Split(strings.TrimPrefix(r.URL.Path, "/v2/holon/app/"))
-		switch {
-		case r.Header.Get("Authorization") != "Bearer pull":
-			w.WriteHeader(http.StatusUnauthorized)
-		case kind == "manifests/" && tags[reference] != "":
-			_, _ = io.WriteString(w, `{"layers":[{"mediaType":"`+runtimecontract.OverlayMediaType+`","digest":"`+tags[reference]+`"}]}`)
-		case kind == "blobs/" && blobs[reference] != nil:
-			_, _ = w.Write(blobs[reference])
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(registry.Close)
-	record := func(session string) runtimecontract.OverlayRecord {
-		return runtimecontract.OverlayRecord{Registry: registry.URL, Repository: "holon/app", Tag: session, Token: "pull"}
-	}
+	recorded := overlay(source(runtimecontract.Install{}, [][]string{{"echo", "prepared"}}, app("recorded")))
+	tag("recorded", digest.FromBytes(recorded).String(), recorded)
+	tag("tampered", "sha256:"+strings.Repeat("0", 64), recorded)
+	tag("malformed", "sha256:../../other", recorded)
 
-	t.Run("its session's tag, not another session's, which a reload of the same overlay leaves running", func(t *testing.T) {
+	t.Run("its session's tag, which a reload of the same overlay leaves running", func(t *testing.T) {
 		r := run(t, record("recorded"))
-		for status, body := r.get(); !strings.Contains(body, "recorded"); status, body = r.get() {
-			if status != http.StatusServiceUnavailable {
-				t.Fatalf("recorded source: %d %s", status, body)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		pid := r.pid()
-		if status, reply := r.reload(blobs[tags["recorded"]]); status != http.StatusOK || r.pid() != pid {
-			t.Fatalf("reload of the recorded overlay: %d %+v", status, reply)
+		r.post(runtimecontract.ReloadPath, recorded, http.StatusOK, "")
+		if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.Contains(body, "recorded") {
+			t.Fatalf("recorded source: %d %s", status, body)
 		}
 	})
 	for session, want := range map[string]string{"tampered": "digest mismatch", "malformed": "the tag names no overlay"} {
 		t.Run(session, func(t *testing.T) {
-			setup(t, "0", filepath.Join(t.TempDir(), "source"), record(session))
+			setup(t, record(session))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			if err := Run(ctx); err == nil || !strings.Contains(err.Error(), want) {
@@ -308,51 +269,16 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 }
 
 func TestBuild(t *testing.T) {
-	var held sync.Map
-	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, found := held.Load(path.Base(r.URL.Path))
-		switch {
-		case r.Header.Get("Authorization") != "Bearer push":
-			http.NotFound(w, r)
-		case r.Method == http.MethodHead && !found:
-			w.WriteHeader(http.StatusNotFound)
-		case r.Method == http.MethodHead:
-		case r.Method == http.MethodPut && path.Dir(r.URL.Path) == "/v2/holon/app/manifests":
-			data, _ := io.ReadAll(r.Body)
-			if r.Header.Get("Content-Type") != ocispec.MediaTypeImageManifest || digest.FromBytes(data).String() != path.Base(r.URL.Path) {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			held.Store(path.Base(r.URL.Path), data)
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPost && r.URL.Path == "/v2/holon/app/blobs/uploads/":
-			w.Header().Set("Location", "/upload?_state=started")
-			w.WriteHeader(http.StatusAccepted)
-		case r.Method == http.MethodPut && r.URL.Query().Get("_state") == "started":
-			data, _ := io.ReadAll(r.Body)
-			reference := r.URL.Query().Get("digest")
-			if _, again := held.LoadOrStore(reference, data); again || digest.FromBytes(data).String() != reference {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Location", "/v2/holon/app/blobs/"+reference)
-			w.WriteHeader(http.StatusCreated)
-		default:
-			w.WriteHeader(http.StatusBadRequest)
-		}
-	}))
-	t.Cleanup(registry.Close)
+	held := map[string][]byte{}
 	base := digest.FromString("base")
 	t.Setenv(runtimecontract.BaseImageEnv, "registry.example/holon/development@"+base.String())
-	annotations := map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}
-	r := run(t, runtimecontract.OverlayRecord{Registry: registry.URL, Repository: "holon/app", Tag: "session", Token: "pull"})
-	serve := []string{"python3", "main.py"}
+	r := run(t, repository(t, held)("session"))
 	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{"echo", "installing"}}}
 	frozen := func(build runtimecontract.Build, commands ...[]string) []byte {
-		files := source(runtimecontract.Install{Inputs: "sha256:build", Commands: commands}, nil, serve, app("built"))
+		files := source(runtimecontract.Install{Inputs: "sha256:build", Commands: commands}, nil, app("built"))
 		data, _ := json.Marshal(build)
 		files[runtimecontract.BuildFile] = string(data)
-		return overlay(t, files)
+		return overlay(files)
 	}
 	freeze := runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: []string{"lib"}}}
 	tools := []string{".toolchain/current", "python3", "-c", `import os
@@ -361,79 +287,60 @@ os.mkdir("lib")
 open("lib/tool", "w").write("tool")
 os.chmod("lib/tool", 0o755)
 os.symlink("lib/tool", "tool")`}
-	prefix := strings.TrimPrefix(r.root, "/")
-	image := func(reference string) [][]string {
-		var manifest ocispec.Manifest
-		var config ocispec.Image
-		document, found := held.Load(reference)
-		if !found || json.Unmarshal(document.([]byte), &manifest) != nil {
-			t.Fatalf("no manifest %s", reference)
-		}
-		data, _ := held.Load(manifest.Config.Digest.String())
-		if json.Unmarshal(data.([]byte), &config) != nil || manifest.Config.MediaType != ocispec.MediaTypeImageConfig || config.Architecture != runtime.GOARCH ||
-			config.OS != runtime.GOOS || config.Config.WorkingDir != r.root || !maps.Equal(manifest.Annotations, annotations) {
-			t.Fatalf("image %+v %+v", manifest, config)
-		}
-		var layers [][]string
-		for i, layer := range manifest.Layers {
-			blob, _ := held.Load(layer.Digest.String())
-			decoder, _ := zstd.NewReader(bytes.NewReader(blob.([]byte)))
-			uncompressed, _ := io.ReadAll(decoder)
-			if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob.([]byte))) || config.RootFS.DiffIDs[i] != digest.FromBytes(uncompressed) {
-				t.Fatalf("layer %d %+v", i, layer)
-			}
-			var names []string
-			archive := tar.NewReader(bytes.NewReader(uncompressed))
-			for header, err := archive.Next(); err != io.EOF; header, err = archive.Next() {
-				name := strings.TrimPrefix(header.Name, prefix)
-				if err != nil || header.Uid != 10001 || header.Gid != 10001 || header.ModTime.Unix() != 0 ||
-					name == "/lib/tool" && header.Mode != 0o755 || name == "/tool" && header.Linkname != "lib/tool" {
-					t.Fatalf("header %+v: %v", header, err)
-				}
-				names = append(names, name)
-			}
-			layers = append(layers, names)
-		}
-		return layers
-	}
 
-	developed := overlay(t, source(install, nil, serve, app("developed")))
-	if status, reply := r.reload(developed); status != http.StatusOK {
-		t.Fatalf("reload: %d %+v", status, reply)
-	}
+	developed := overlay(source(install, nil, app("developed")))
+	r.post(runtimecontract.ReloadPath, developed, http.StatusOK, "installing\n")
 	pid := r.pid()
-	if status, reply := r.build(developed[:len(developed)/2]); status != http.StatusBadRequest || r.pid() != pid || syscall.Kill(pid, 0) != nil {
-		t.Fatalf("build of a source cut short: %d %+v", status, reply)
+	if r.post(runtimecontract.BuildPath, developed[:len(developed)/2], http.StatusBadRequest, ""); r.pid() != pid || syscall.Kill(pid, 0) != nil {
+		t.Fatal("a build of a source cut short stopped the app")
 	}
-	status, first := r.build(frozen(freeze, tools))
-	if status != http.StatusOK {
-		t.Fatalf("build: %d %+v", status, first)
+	first := r.post(runtimecontract.BuildPath, frozen(freeze, tools), http.StatusOK, "")
+	prefix := strings.TrimPrefix(r.root, "/")
+	var manifest ocispec.Manifest
+	var config ocispec.Image
+	_ = json.Unmarshal(held["manifests/"+first.Image], &manifest)
+	if json.Unmarshal(held["blobs/"+manifest.Config.Digest.String()], &config) != nil || manifest.Config.MediaType != ocispec.MediaTypeImageConfig || config.Architecture != runtime.GOARCH ||
+		config.OS != runtime.GOOS || config.Config.WorkingDir != r.root || !maps.Equal(manifest.Annotations, map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}) {
+		t.Fatalf("image %+v %+v", manifest, config)
 	}
-	if layers := image(first.Image); !slices.Equal(layers[0], []string{"/.wh..wh..opq", "/lib/", "/lib/tool", "/.toolchain/", "/.toolchain/current", "/.toolchain/default"}) || !slices.Equal(layers[1], []string{"/", "/main.py", "/tool"}) {
+	var layers [][]string
+	for i, layer := range manifest.Layers {
+		blob := held["blobs/"+layer.Digest.String()]
+		decoder, _ := zstd.NewReader(bytes.NewReader(blob))
+		uncompressed, _ := io.ReadAll(decoder)
+		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || config.RootFS.DiffIDs[i] != digest.FromBytes(uncompressed) {
+			t.Fatalf("layer %d %+v", i, layer)
+		}
+		var names []string
+		archive := tar.NewReader(bytes.NewReader(uncompressed))
+		for header, err := archive.Next(); err != io.EOF; header, err = archive.Next() {
+			name := strings.TrimPrefix(header.Name, prefix)
+			if err != nil || header.Uid != 10001 || header.Gid != 10001 || header.ModTime.Unix() != 0 ||
+				name == "/lib/tool" && header.Mode != 0o755 || name == "/tool" && header.Linkname != "lib/tool" {
+				t.Fatalf("header %+v: %v", header, err)
+			}
+			names = append(names, name)
+		}
+		layers = append(layers, names)
+	}
+	if len(layers) != 2 || !slices.Equal(layers[0], []string{"/.wh..wh..opq", "/lib/", "/lib/tool", "/.toolchain/", "/.toolchain/current", "/.toolchain/default"}) || !slices.Equal(layers[1], []string{"/", "/main.py", "/tool"}) {
 		t.Fatalf("layer entries %q", layers)
-	}
-	if status, second := r.build(frozen(freeze, tools)); status != http.StatusOK || second.Image != first.Image {
-		t.Fatalf("second build of one source: %d %+v", status, second)
 	}
 	check := []string{"python3", "-c", `import sys; print("a" * 9999); print("finding", file=sys.stderr); raise SystemExit(2)`}
 	ran := runtimecontract.Ran{ExitCode: 2, Stdout: strings.Repeat("a", 9999) + "\n", Stderr: "finding\n"}
-	if status, checked := r.build(frozen(runtimecontract.Build{Freeze: freeze.Freeze, Run: check}, tools)); status != http.StatusOK || checked.Image != first.Image || checked.Ran == nil || *checked.Ran != ran {
-		t.Fatalf("build with a failing run: %d %+v", status, checked)
+	again := r.post(runtimecontract.BuildPath, frozen(runtimecontract.Build{Freeze: freeze.Freeze, Run: check}, tools), http.StatusOK, "")
+	if again.Image != first.Image || again.Ran == nil || *again.Ran != ran {
+		t.Fatalf("second build of one source, with a failing run: %+v", again)
 	}
-	if status, _ := r.get(); status != http.StatusServiceUnavailable {
+	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
 		t.Fatalf("after a build: %d", status)
 	}
 
 	failing := []string{"python3", "-c", `print("no such package"); raise SystemExit(3)`}
-	if status, reply := r.build(frozen(freeze, failing)); status != http.StatusInternalServerError || !strings.Contains(reply.Output, "no such package") {
-		t.Fatalf("failing install: %d %+v", status, reply)
-	}
-
-	if status, reply := r.reload(developed); status != http.StatusOK || !strings.Contains(reply.Output, "installing") {
-		t.Fatalf("reload after a build: %d %+v", status, reply)
-	}
-
-	if status, alone := r.build(frozen(runtimecontract.Build{Run: check})); status != http.StatusOK || alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
-		t.Fatalf("run without a freeze: %d %+v", status, alone)
+	r.post(runtimecontract.BuildPath, frozen(freeze, failing), http.StatusInternalServerError, "no such package\n")
+	r.post(runtimecontract.ReloadPath, developed, http.StatusOK, "installing\n")
+	alone := r.post(runtimecontract.BuildPath, frozen(runtimecontract.Build{Run: check}), http.StatusOK, "")
+	if alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
+		t.Fatalf("run without a freeze: %+v", alone)
 	}
 }

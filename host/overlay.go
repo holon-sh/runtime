@@ -23,31 +23,40 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-func (s *supervisor) fetch(ctx context.Context) (bool, error) {
+// boot starts the app from the overlay the platform recorded. Without one, or while the registry does not hold it
+// yet, the app waits for the first reload.
+func (s *supervisor) boot(ctx context.Context) error {
 	var manifest ocispec.Manifest
 	tagged, err := s.get(ctx, "manifests", s.record.Tag)
 	if tagged == nil {
-		return false, err
+		return err
 	}
 	err = json.NewDecoder(tagged.Body).Decode(&manifest)
 	_ = tagged.Body.Close()
 	if err != nil || len(manifest.Layers) == 0 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()) {
-		return false, errors.New("the tag names no overlay")
+		return errors.New("the tag names no overlay")
 	}
 	blob, err := s.get(ctx, "blobs", manifest.Layers[0].Digest.String())
 	if blob == nil {
-		return false, err
+		return err
 	}
-	defer func() { _ = blob.Body.Close() }()
 	unpacked, err := s.unpack(blob.Body)
+	_ = blob.Body.Close()
 	if err == nil && unpacked != manifest.Layers[0].Digest {
 		err = errors.New("digest mismatch")
 	}
-	return err == nil, err
+	if err != nil {
+		return err
+	}
+	var reply runtimecontract.BuildReply
+	if _, err := s.launch(ctx, &reply); err != nil {
+		fmt.Fprint(os.Stderr, reply.Output)
+		fmt.Fprintln(os.Stderr, "application did not start:", err)
+	}
+	return nil
 }
 
 // unpack removes what the previous overlay wrote, keeping what the app made beside it, such as its installed
@@ -93,20 +102,19 @@ func extract(blob io.Reader, root *os.Root) ([]string, error) {
 			return written, err
 		}
 		name := filepath.Clean(header.Name)
-		if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-			return written, err
-		}
 		permissions := header.FileInfo().Mode().Perm()
-		switch header.Typeflag {
-		case tar.TypeDir:
+		err = root.MkdirAll(filepath.Dir(name), 0o755)
+		switch {
+		case err != nil:
+		case header.Typeflag == tar.TypeDir:
 			err = root.MkdirAll(name, permissions|0o700)
-		case tar.TypeReg:
+		case header.Typeflag == tar.TypeReg:
 			var file *os.File
 			if file, err = root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, permissions); err == nil {
 				_, err = io.Copy(file, archive)
 				err = errors.Join(err, file.Close())
 			}
-		case tar.TypeSymlink:
+		case header.Typeflag == tar.TypeSymlink:
 			_ = root.RemoveAll(name)
 			err = root.Symlink(header.Linkname, name)
 		default:
@@ -134,10 +142,6 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 	}
 	defer func() { _ = root.Close() }()
 	dependencies = append(dependencies, ".toolchain")
-	source := map[string]bool{path.Dir(runtimecontract.PlanFile): true}
-	for _, name := range dependencies {
-		source[name] = true
-	}
 	image := ocispec.Image{
 		Platform: ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS},
 		Config:   ocispec.ImageConfig{WorkingDir: s.root},
@@ -145,14 +149,13 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 	}
 	_, base, _ := strings.Cut(os.Getenv(runtimecontract.BaseImageEnv), "@")
 	manifest := ocispec.Manifest{
-		Versioned:   specs.Versioned{SchemaVersion: 2},
 		MediaType:   ocispec.MediaTypeImageManifest,
 		Annotations: map[string]string{ocispec.AnnotationBaseImageDigest: base},
 	}
-	for _, selected := range []struct {
-		starts   []string
-		excluded map[string]bool
-	}{{dependencies, nil}, {[]string{"."}, source}} {
+	manifest.SchemaVersion = 2
+	for _, selected := range []struct{ starts, excluded []string }{
+		{dependencies, nil}, {[]string{"."}, append(dependencies, path.Dir(runtimecontract.PlanFile))},
+	} {
 		var diffID digest.Digest
 		layer, err := s.push(ctx, token, ocispec.MediaTypeImageLayerZstd, func(w io.Writer) (err error) {
 			diffID, err = s.layer(w, root.FS(), selected.starts, selected.excluded, len(manifest.Layers) == 0)
@@ -183,18 +186,11 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 func (s *supervisor) get(ctx context.Context, kind, reference string) (*http.Response, error) {
 	request := s.request(ctx, s.record.Token, http.MethodGet, s.record.Location().JoinPath(kind, reference), nil)
 	request.Header.Set("Accept", ocispec.MediaTypeImageManifest)
-	response, err := (&http.Client{Transport: s.transport}).Do(request)
-	if err != nil {
+	response, err := s.send(request, http.StatusOK, http.StatusNotFound)
+	if err != nil || response.StatusCode == http.StatusNotFound {
 		return nil, err
 	}
-	if response.StatusCode == http.StatusOK {
-		return response, nil
-	}
-	_ = response.Body.Close()
-	if response.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	return nil, fmt.Errorf("registry answered %d", response.StatusCode)
+	return response, nil
 }
 
 func (s *supervisor) push(ctx context.Context, token, mediaType string, write func(io.Writer) error) (ocispec.Descriptor, error) {
@@ -246,19 +242,18 @@ func (s *supervisor) send(request *http.Request, statuses ...int) (*http.Respons
 	if err != nil {
 		return nil, err
 	}
-	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || request.Method != http.MethodGet {
+		_ = response.Body.Close()
+	}
 	if !slices.Contains(statuses, response.StatusCode) {
 		return nil, fmt.Errorf("registry answered %d", response.StatusCode)
 	}
 	return response, nil
 }
 
-func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts []string, excluded map[string]bool, lowest bool) (digest.Digest, error) {
+func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts, excluded []string, lowest bool) (digest.Digest, error) {
 	uncompressed := digest.SHA256.Digester()
-	encoder, err := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return "", err
-	}
+	encoder, _ := zstd.NewWriter(w, zstd.WithEncoderConcurrency(1))
 	archive := tar.NewWriter(io.MultiWriter(encoder, uncompressed.Hash()))
 	prefix := strings.TrimPrefix(s.root, "/")
 	buffer := make([]byte, 32<<10)
@@ -266,10 +261,10 @@ func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts []string, excluded ma
 		if err != nil {
 			return err
 		}
-		if excluded[name] && entry.IsDir() {
-			return fs.SkipDir
-		}
-		if excluded[name] {
+		if slices.Contains(excluded, name) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		info, err := entry.Info()
@@ -304,6 +299,7 @@ func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts []string, excluded ma
 		_, err = io.CopyBuffer(archive, io.LimitReader(file, header.Size), buffer)
 		return err
 	}
+	var err error
 	if lowest {
 		err = archive.WriteHeader(&tar.Header{
 			Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser, ModTime: time.Unix(0, 0),

@@ -80,7 +80,7 @@ func Run(ctx context.Context) error {
 		}
 	}
 	_ = server.Close()
-	s.stop()
+	s.app.Swap(nil).stop()
 	return err
 }
 
@@ -92,14 +92,18 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer func() { <-s.turn }()
-		var status int
-		var reply any
+		handle := s.reload
 		if r.URL.Path == runtimecontract.BuildPath {
-			status, reply = s.build(r)
-		} else {
-			status, reply = s.reload(r)
+			handle = s.build
 		}
-		writeReply(w, status, reply)
+		var reply runtimecontract.BuildReply
+		status, err := handle(r, &reply)
+		if err != nil {
+			reply.Error = err.Error()
+		}
+		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
 	app := s.app.Load()
@@ -111,40 +115,26 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app.proxy.ServeHTTP(w, r)
 }
 
-// boot starts the app from the overlay the platform recorded. Without one, or while the registry does not hold it
-// yet, the app waits for the first reload.
-func (s *supervisor) boot(ctx context.Context) error {
-	found, err := s.fetch(ctx)
-	if err != nil || !found {
-		return err
-	}
-	if status, reply := s.launch(ctx); status != http.StatusOK {
-		fmt.Fprint(os.Stderr, reply.Output)
-		fmt.Fprintln(os.Stderr, "application did not start:", reply.Error)
-	}
-	return nil
-}
-
 // reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
 // that does not start stays down until the next reload.
-func (s *supervisor) reload(r *http.Request) (int, runtimecontract.ReloadReply) {
+func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
 	overlay, err := io.ReadAll(r.Body)
 	if err != nil {
-		return http.StatusBadRequest, runtimecontract.ReloadReply{Error: "read source: " + err.Error()}
+		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
 	if s.app.Load() != nil && s.unpacked == digest.FromBytes(overlay) {
-		return http.StatusOK, runtimecontract.ReloadReply{}
+		return http.StatusOK, nil
 	}
-	s.stop()
+	s.app.Swap(nil).stop()
 	if _, err := s.unpack(bytes.NewReader(overlay)); err != nil {
-		return http.StatusBadRequest, runtimecontract.ReloadReply{Error: err.Error()}
+		return http.StatusBadRequest, err
 	}
-	return s.launch(r.Context())
+	return s.launch(r.Context(), reply)
 }
 
 var selectNode = [][]string{{"fnm", "use", "--install-if-missing"}}
 
-func (s *supervisor) launch(ctx context.Context) (int, runtimecontract.ReloadReply) {
+func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildReply) (int, error) {
 	var output tail
 	var plan runtimecontract.Plan
 	err := s.decode(runtimecontract.PlanFile, &plan)
@@ -159,16 +149,20 @@ func (s *supervisor) launch(ctx context.Context) (int, runtimecontract.ReloadRep
 		err = s.run(ctx, plan.Prepare, &output)
 	}
 	if err != nil {
-		return http.StatusInternalServerError, runtimecontract.ReloadReply{Error: "the install or build failed: " + err.Error(), Output: string(output)}
+		reply.Output = string(output)
+		return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
 	}
-	c, err := s.start(plan.Start)
+	address, err := loopbackAddress()
 	if err != nil {
-		return http.StatusInternalServerError, runtimecontract.ReloadReply{Error: err.Error()}
+		return http.StatusInternalServerError, err
 	}
-	status, problem := c.ready(ctx)
-	if status != http.StatusOK {
+	c, err := s.start(plan.Start, address)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if status, err := c.ready(ctx, address); err != nil {
 		c.stop()
-		return status, runtimecontract.ReloadReply{Error: problem}
+		return status, err
 	}
 	s.app.Store(c)
 	go func() {
@@ -177,19 +171,17 @@ func (s *supervisor) launch(ctx context.Context) (int, runtimecontract.ReloadRep
 			fmt.Fprintln(os.Stderr, "application exited:", c.command.ProcessState)
 		}
 	}()
-	return status, runtimecontract.ReloadReply{Output: string(output)}
+	reply.Output = string(output)
+	return http.StatusOK, nil
 }
 
-var buildEnvironment = []string{"SOURCE_DATE_EPOCH=0"}
+const buildEnvironment = "SOURCE_DATE_EPOCH=0"
 
-func (s *supervisor) build(r *http.Request) (int, runtimecontract.BuildReply) {
-	fail := func(status int, message string) (int, runtimecontract.BuildReply) {
-		return status, runtimecontract.BuildReply{ReloadReply: runtimecontract.ReloadReply{Error: message}}
-	}
+func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
 	staged := &supervisor{root: s.root + ".build"}
 	defer func() { _ = os.RemoveAll(staged.root) }()
 	if err := staged.empty(); err != nil {
-		return fail(http.StatusInternalServerError, err.Error())
+		return http.StatusInternalServerError, err
 	}
 	var plan runtimecontract.Plan
 	var build runtimecontract.Build
@@ -198,40 +190,40 @@ func (s *supervisor) build(r *http.Request) (int, runtimecontract.BuildReply) {
 		err = errors.Join(staged.decode(runtimecontract.PlanFile, &plan), staged.decode(runtimecontract.BuildFile, &build))
 	}
 	if err != nil {
-		return fail(http.StatusBadRequest, err.Error())
+		return http.StatusBadRequest, err
 	}
-	s.stop()
-	s.written, s.unpacked, s.installed = staged.written, staged.unpacked, staged.installed
+	s.app.Swap(nil).stop()
+	s.written, s.installed = staged.written, runtimecontract.Install{}
 	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
-		return fail(http.StatusInternalServerError, err.Error())
+		return http.StatusInternalServerError, err
 	}
 	var output tail
-	if err := s.run(r.Context(), slices.Concat(selectNode, plan.Install.Commands, plan.Prepare), &output, buildEnvironment...); err != nil {
-		return http.StatusInternalServerError, runtimecontract.BuildReply{ReloadReply: runtimecontract.ReloadReply{Error: "the install or build failed: " + err.Error(), Output: string(output)}}
+	if err := s.run(r.Context(), slices.Concat(selectNode, plan.Install.Commands, plan.Prepare), &output, buildEnvironment); err != nil {
+		reply.Output = string(output)
+		return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
 	}
-	var reply runtimecontract.BuildReply
+	var image digest.Digest
 	if build.Freeze != nil {
-		image, err := s.freeze(r.Context(), r.Header.Get(runtimecontract.BuildTokenHeader), build.Freeze.Dependencies)
+		image, err = s.freeze(r.Context(), r.Header.Get(runtimecontract.BuildTokenHeader), build.Freeze.Dependencies)
 		if err != nil {
-			return fail(http.StatusInternalServerError, "freeze the app: "+err.Error())
+			return http.StatusInternalServerError, fmt.Errorf("freeze the app: %w", err)
 		}
-		reply.Image = image.String()
 	}
 	if len(build.Run) != 0 {
-		command := s.command(r.Context(), build.Run, buildEnvironment...)
+		command := s.command(r.Context(), build.Run, buildEnvironment)
 		var stderr tail
 		command.Stderr = &stderr
 		stdout, err := command.Output()
 		if command.ProcessState == nil {
-			return fail(http.StatusInternalServerError, "start the run command: "+err.Error())
+			return http.StatusInternalServerError, fmt.Errorf("start the run command: %w", err)
 		}
 		reply.Ran = &runtimecontract.Ran{ExitCode: command.ProcessState.ExitCode(), Stdout: string(stdout), Stderr: string(stderr)}
 	}
-	return http.StatusOK, reply
+	reply.Image = image.String()
+	return http.StatusOK, nil
 }
 
 func (s *supervisor) empty() error {
-	s.written, s.unpacked, s.installed = nil, "", runtimecontract.Install{}
 	return errors.Join(os.RemoveAll(s.root), os.MkdirAll(s.root, 0o700), os.CopyFS(s.root, os.DirFS(os.Getenv("HOLON_SOURCE_SEED"))))
 }
 
@@ -265,38 +257,25 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 	return command
 }
 
-func (s *supervisor) stop() {
-	if c := s.app.Swap(nil); c != nil {
-		c.stop()
-	}
-}
-
 type child struct {
 	command *exec.Cmd
-	address string
 	proxy   http.Handler
 	done    chan struct{}
 }
 
-func (s *supervisor) start(argv []string) (*child, error) {
-	address, err := loopbackAddress()
-	if err != nil {
-		return nil, err
-	}
-	_, port, _ := net.SplitHostPort(address)
-	command := s.command(context.Background(), argv, "HOST=127.0.0.1", "PORT="+port)
+func (s *supervisor) start(argv []string, address string) (*child, error) {
+	target := &url.URL{Scheme: "http", Host: address}
+	command := s.command(context.Background(), argv, "HOST=127.0.0.1", "PORT="+target.Port())
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	if err := command.Start(); err != nil {
 		return nil, fmt.Errorf("start application: %w", err)
 	}
-	target := &url.URL{Scheme: "http", Host: address}
-	c := &child{command: command, address: address, done: make(chan struct{}), proxy: &httputil.ReverseProxy{
+	c := &child{command: command, done: make(chan struct{}), proxy: &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
-			for _, name := range []string{"X-Forwarded-Host", "X-Forwarded-Proto"} {
-				p.Out.Header[name] = p.In.Header[name]
-			}
+			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
+			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
 		},
 		Transport: s.transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
@@ -311,18 +290,18 @@ func (s *supervisor) start(argv []string) (*child, error) {
 }
 
 // ready waits until the app accepts connections, and fails once it exits or ctx ends first.
-func (c *child) ready(ctx context.Context) (int, string) {
+func (c *child) ready(ctx context.Context, address string) (int, error) {
 	for {
-		connection, err := new(net.Dialer).DialContext(ctx, "tcp", c.address)
+		connection, err := new(net.Dialer).DialContext(ctx, "tcp", address)
 		if err == nil {
 			_ = connection.Close()
-			return http.StatusOK, ""
+			return http.StatusOK, nil
 		}
 		select {
 		case <-c.done:
-			return http.StatusInternalServerError, "application exited before ready: " + c.command.ProcessState.String()
+			return http.StatusInternalServerError, fmt.Errorf("application exited before ready: %v", c.command.ProcessState)
 		case <-ctx.Done():
-			return http.StatusGatewayTimeout, "application did not become ready"
+			return http.StatusGatewayTimeout, errors.New("application did not become ready")
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
@@ -330,6 +309,9 @@ func (c *child) ready(ctx context.Context) (int, string) {
 
 // stop asks the app's process group to end, kills what remains of it after five seconds, and waits for the app.
 func (c *child) stop() {
+	if c == nil {
+		return
+	}
 	group := -c.command.Process.Pid
 	_ = syscall.Kill(group, syscall.SIGTERM)
 	select {
@@ -346,14 +328,7 @@ func loopbackAddress() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = listener.Close() }()
-	return listener.Addr().String(), nil
-}
-
-func writeReply(w http.ResponseWriter, status int, reply any) {
-	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(reply)
+	return listener.Addr().String(), listener.Close()
 }
 
 const tailBytes = 4 << 10
