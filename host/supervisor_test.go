@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -119,7 +118,7 @@ func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 		close(exited)
 	}()
 	t.Cleanup(func() { <-exited })
-	if _, problem := (&child{command: new(exec.Cmd), done: exited}).ready(t.Context(), r.address); problem != nil {
+	if dial(t.Context(), r.address, exited) != nil {
 		t.Fatalf("runtime exited: %v", err)
 	}
 	return r
@@ -183,7 +182,10 @@ func TestReload(t *testing.T) {
 	log, _ := os.Create(filepath.Join(t.TempDir(), "log"))
 	stdout, stderr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = log, log
-	t.Cleanup(func() { os.Stdout, os.Stderr = stdout, stderr })
+	t.Cleanup(func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		_ = log.Close()
+	})
 	r := run(t, repository(t, nil)("session"))
 	prepare := [][]string{{"echo", "prepared"}}
 	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{".toolchain/current", "echo", "installing"}, {"echo", "installed"}}}
@@ -303,11 +305,12 @@ os.symlink("lib/tool", "tool")`}
 		config.OS != runtime.GOOS || config.Config.WorkingDir != r.root || !maps.Equal(manifest.Annotations, map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}) {
 		t.Fatalf("image %+v %+v", manifest, config)
 	}
+	decoder, _ := zstd.NewReader(nil)
+	defer decoder.Close()
 	var layers [][]string
 	for i, layer := range manifest.Layers {
 		blob := held["blobs/"+layer.Digest.String()]
-		decoder, _ := zstd.NewReader(bytes.NewReader(blob))
-		uncompressed, _ := io.ReadAll(decoder)
+		uncompressed, _ := decoder.DecodeAll(blob, nil)
 		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || config.RootFS.DiffIDs[i] != digest.FromBytes(uncompressed) {
 			t.Fatalf("layer %d %+v", i, layer)
 		}

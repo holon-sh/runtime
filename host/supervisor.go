@@ -32,7 +32,7 @@ const reloadDirEnv = "HOLON_RELOAD_DIR"
 
 type supervisor struct {
 	root      string
-	transport *http.Transport
+	client    *http.Client
 	turn      chan struct{}
 	app       atomic.Pointer[child]
 	record    runtimecontract.OverlayRecord
@@ -50,7 +50,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, transport: transport, turn: make(chan struct{}, 1)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, turn: make(chan struct{}, 1)}
 	// A writable volume outlives the container, and overlays from before this boot are of no use.
 	if err := s.empty(); err != nil {
 		return err
@@ -106,13 +106,12 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
-	app := s.app.Load()
-	if app == nil {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "Application restarting", http.StatusServiceUnavailable)
+	if app := s.app.Load(); app != nil {
+		app.ServeHTTP(w, r)
 		return
 	}
-	app.proxy.ServeHTTP(w, r)
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "Application restarting", http.StatusServiceUnavailable)
 }
 
 // reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
@@ -126,7 +125,7 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 		return http.StatusOK, nil
 	}
 	s.app.Swap(nil).stop()
-	if _, err := s.unpack(bytes.NewReader(overlay)); err != nil {
+	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
 		return http.StatusBadRequest, err
 	}
 	return s.launch(r.Context(), reply)
@@ -156,21 +155,43 @@ func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildRep
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
-	c, err := s.start(plan.Start, address)
-	if err != nil {
-		return http.StatusInternalServerError, err
+	target := &url.URL{Scheme: "http", Host: address}
+	command := s.command(context.Background(), plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if err := command.Start(); err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("start application: %w", err)
 	}
-	if status, err := c.ready(ctx, address); err != nil {
-		c.stop()
-		return status, err
-	}
-	s.app.Store(c)
+	c := &child{pid: command.Process.Pid, done: make(chan struct{})}
+	ready := make(chan struct{})
+	defer close(ready)
 	go func() {
-		<-c.done
+		_ = command.Wait()
+		close(c.done)
+		<-ready
 		if s.app.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, "application exited:", c.command.ProcessState)
+			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
 		}
 	}()
+	if err := dial(ctx, address, c.done); err != nil {
+		c.stop()
+		if ctx.Err() != nil {
+			return http.StatusGatewayTimeout, errors.New("application did not become ready")
+		}
+		return http.StatusInternalServerError, fmt.Errorf("application exited before ready: %v", command.ProcessState)
+	}
+	c.ReverseProxy = &httputil.ReverseProxy{
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(target)
+			p.Out.Host = p.In.Host
+			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
+			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
+		},
+		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(w, "Application unavailable", http.StatusBadGateway)
+		},
+	}
+	s.app.Store(c)
 	reply.Output = string(output)
 	return http.StatusOK, nil
 }
@@ -185,7 +206,7 @@ func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (
 	}
 	var plan runtimecontract.Plan
 	var build runtimecontract.Build
-	_, err := staged.unpack(r.Body)
+	err := staged.unpack(r.Body)
 	if err == nil {
 		err = errors.Join(staged.decode(runtimecontract.PlanFile, &plan), staged.decode(runtimecontract.BuildFile, &build))
 	}
@@ -258,50 +279,23 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 }
 
 type child struct {
-	command *exec.Cmd
-	proxy   http.Handler
-	done    chan struct{}
+	*httputil.ReverseProxy
+	pid  int
+	done chan struct{}
 }
 
-func (s *supervisor) start(argv []string, address string) (*child, error) {
-	target := &url.URL{Scheme: "http", Host: address}
-	command := s.command(context.Background(), argv, "HOST=127.0.0.1", "PORT="+target.Port())
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
-	if err := command.Start(); err != nil {
-		return nil, fmt.Errorf("start application: %w", err)
-	}
-	c := &child{command: command, done: make(chan struct{}), proxy: &httputil.ReverseProxy{
-		Rewrite: func(p *httputil.ProxyRequest) {
-			p.SetURL(target)
-			p.Out.Host = p.In.Host
-			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
-			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
-		},
-		Transport: s.transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			http.Error(w, "Application unavailable", http.StatusBadGateway)
-		},
-	}}
-	go func() {
-		_ = command.Wait()
-		close(c.done)
-	}()
-	return c, nil
-}
-
-// ready waits until the app accepts connections, and fails once it exits or ctx ends first.
-func (c *child) ready(ctx context.Context, address string) (int, error) {
+// dial waits until address accepts connections, or fails once done closes or ctx ends.
+func dial(ctx context.Context, address string, done <-chan struct{}) error {
 	for {
-		connection, err := new(net.Dialer).DialContext(ctx, "tcp", address)
-		if err == nil {
+		if connection, err := new(net.Dialer).DialContext(ctx, "tcp", address); err == nil {
 			_ = connection.Close()
-			return http.StatusOK, nil
+			return nil
 		}
 		select {
-		case <-c.done:
-			return http.StatusInternalServerError, fmt.Errorf("application exited before ready: %v", c.command.ProcessState)
+		case <-done:
+			return errors.New("exited before ready")
 		case <-ctx.Done():
-			return http.StatusGatewayTimeout, errors.New("application did not become ready")
+			return ctx.Err()
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
@@ -312,13 +306,12 @@ func (c *child) stop() {
 	if c == nil {
 		return
 	}
-	group := -c.command.Process.Pid
-	_ = syscall.Kill(group, syscall.SIGTERM)
+	_ = syscall.Kill(-c.pid, syscall.SIGTERM)
 	select {
 	case <-c.done:
 	case <-time.After(5 * time.Second):
 	}
-	_ = syscall.Kill(group, syscall.SIGKILL)
+	_ = syscall.Kill(-c.pid, syscall.SIGKILL)
 	<-c.done
 }
 

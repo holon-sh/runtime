@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -26,28 +25,28 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// boot starts the app from the overlay the platform recorded. Without one, or while the registry does not hold it
-// yet, the app waits for the first reload.
+// boot starts the app from the overlay the platform recorded. While the registry does not hold it yet, the app waits
+// for the first reload.
 func (s *supervisor) boot(ctx context.Context) error {
-	var manifest ocispec.Manifest
-	tagged, err := s.get(ctx, "manifests", s.record.Tag)
-	if tagged == nil {
+	base := s.record.Location()
+	tagged, err := s.send(registryRequest(ctx, s.record.Token, http.MethodGet, base.JoinPath("manifests", s.record.Tag), nil), http.StatusOK, http.StatusNotFound)
+	if err != nil || tagged.StatusCode == http.StatusNotFound {
 		return err
 	}
+	var manifest ocispec.Manifest
 	err = json.NewDecoder(tagged.Body).Decode(&manifest)
 	_ = tagged.Body.Close()
 	if err != nil || len(manifest.Layers) == 0 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()) {
 		return errors.New("the tag names no overlay")
 	}
-	blob, err := s.get(ctx, "blobs", manifest.Layers[0].Digest.String())
-	if blob == nil {
+	blob, err := s.send(registryRequest(ctx, s.record.Token, http.MethodGet, base.JoinPath("blobs", manifest.Layers[0].Digest.String()), nil), http.StatusOK, http.StatusNotFound)
+	if err != nil || blob.StatusCode == http.StatusNotFound {
 		return err
 	}
-	unpacked, err := s.unpack(blob.Body)
-	_ = blob.Body.Close()
-	if err == nil && unpacked != manifest.Layers[0].Digest {
+	if err = s.unpack(blob.Body); err == nil && s.unpacked != manifest.Layers[0].Digest {
 		err = errors.New("digest mismatch")
 	}
+	_ = blob.Body.Close()
 	if err != nil {
 		return err
 	}
@@ -60,70 +59,60 @@ func (s *supervisor) boot(ctx context.Context) error {
 }
 
 // unpack removes what the previous overlay wrote, keeping what the app made beside it, such as its installed
-// dependencies, and writes overlay into the source directory. It returns the overlay's digest.
-func (s *supervisor) unpack(overlay io.Reader) (digest.Digest, error) {
+// dependencies, and writes overlay into the source directory.
+func (s *supervisor) unpack(overlay io.Reader) error {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer func() { _ = root.Close() }()
 	slices.Sort(s.written)
 	for _, name := range slices.Backward(s.written) {
 		_ = root.Remove(name)
 	}
+	s.written = nil
 	digester := digest.SHA256.Digester()
 	stream := io.TeeReader(overlay, digester.Hash())
-	if s.written, err = extract(stream, root); err == nil {
-		_, err = io.Copy(io.Discard, stream)
-	}
+	decoder, err := zstd.NewReader(stream, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
-		return "", fmt.Errorf("unpack source: %w", err)
-	}
-	s.unpacked = digester.Digest()
-	return s.unpacked, nil
-}
-
-// extract writes a zstd tar's entries under root, replacing what the app made at the same path, and returns their
-// paths.
-func extract(blob io.Reader, root *os.Root) ([]string, error) {
-	decoder, err := zstd.NewReader(blob, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
-	if err != nil {
-		return nil, err
+		return fmt.Errorf("unpack source: %w", err)
 	}
 	defer decoder.Close()
-	var written []string
-	archive := tar.NewReader(decoder)
-	for {
+	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return written, nil
+			_, err = io.Copy(io.Discard, stream)
 		}
-		if err != nil {
-			return written, err
-		}
-		name := filepath.Clean(header.Name)
-		permissions := header.FileInfo().Mode().Perm()
-		err = root.MkdirAll(filepath.Dir(name), 0o755)
-		switch {
-		case err != nil:
-		case header.Typeflag == tar.TypeDir:
-			err = root.MkdirAll(name, permissions|0o700)
-		case header.Typeflag == tar.TypeReg:
-			var file *os.File
-			if file, err = root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, permissions); err == nil {
-				_, err = io.Copy(file, archive)
-				err = errors.Join(err, file.Close())
+		if err == nil && header != nil {
+			name := filepath.Clean(header.Name)
+			perm := fs.FileMode(header.Mode).Perm()
+			if err = root.MkdirAll(filepath.Dir(name), 0o755); err == nil {
+				switch header.Typeflag {
+				case tar.TypeDir:
+					err = root.MkdirAll(name, perm|0o700)
+				case tar.TypeReg:
+					var file *os.File
+					if file, err = root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm); err == nil {
+						_, err = io.Copy(file, archive)
+						err = errors.Join(err, file.Close())
+					}
+				case tar.TypeSymlink:
+					_ = root.RemoveAll(name)
+					err = root.Symlink(header.Linkname, name)
+				default:
+					err = fmt.Errorf("unsupported entry %q", header.Name)
+				}
 			}
-		case header.Typeflag == tar.TypeSymlink:
-			_ = root.RemoveAll(name)
-			err = root.Symlink(header.Linkname, name)
-		default:
-			err = fmt.Errorf("unsupported entry %q", header.Name)
+			if err == nil {
+				s.written = append(s.written, name)
+				continue
+			}
 		}
 		if err != nil {
-			return written, err
+			return fmt.Errorf("unpack source: %w", err)
 		}
-		written = append(written, name)
+		s.unpacked = digester.Digest()
+		return nil
 	}
 }
 
@@ -167,45 +156,38 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 		manifest.Layers = append(manifest.Layers, layer)
 		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, diffID)
 	}
-	config, _ := json.Marshal(image)
-	manifest.Config, err = s.push(ctx, token, ocispec.MediaTypeImageConfig, func(w io.Writer) error {
-		_, err := w.Write(config)
-		return err
-	})
-	if err != nil {
+	if manifest.Config, err = s.push(ctx, token, ocispec.MediaTypeImageConfig, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(image)
+	}); err != nil {
 		return "", err
 	}
 	document, _ := json.Marshal(manifest)
 	reference := digest.FromBytes(document)
-	request := s.request(ctx, token, http.MethodPut, s.record.Location().JoinPath("manifests", reference.String()), bytes.NewReader(document))
+	request := registryRequest(ctx, token, http.MethodPut, s.record.Location().JoinPath("manifests", reference.String()), bytes.NewReader(document))
 	request.Header.Set(protocol.HeaderContentType, ocispec.MediaTypeImageManifest)
 	_, err = s.send(request, http.StatusCreated)
 	return reference, err
 }
 
-func (s *supervisor) get(ctx context.Context, kind, reference string) (*http.Response, error) {
-	request := s.request(ctx, s.record.Token, http.MethodGet, s.record.Location().JoinPath(kind, reference), nil)
-	request.Header.Set("Accept", ocispec.MediaTypeImageManifest)
-	response, err := s.send(request, http.StatusOK, http.StatusNotFound)
-	if err != nil || response.StatusCode == http.StatusNotFound {
-		return nil, err
-	}
-	return response, nil
-}
-
 func (s *supervisor) push(ctx context.Context, token, mediaType string, write func(io.Writer) error) (ocispec.Descriptor, error) {
-	digester := digest.SHA256.Digester()
-	var size counter
-	if err := write(io.MultiWriter(digester.Hash(), &size)); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(s.root), ".blob-*")
+	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	blob := ocispec.Descriptor{MediaType: mediaType, Digest: digester.Digest(), Size: int64(size)}
+	defer func() { _ = file.Close(); _ = os.Remove(file.Name()) }()
+	digester := digest.SHA256.Digester()
+	if err := write(io.MultiWriter(file, digester.Hash())); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	size, _ := file.Seek(0, io.SeekCurrent)
+	_, _ = file.Seek(0, io.SeekStart)
+	blob := ocispec.Descriptor{MediaType: mediaType, Digest: digester.Digest(), Size: size}
 	blobs := s.record.Location().JoinPath("blobs")
-	held, err := s.send(s.request(ctx, token, http.MethodHead, blobs.JoinPath(blob.Digest.String()), nil), http.StatusOK, http.StatusNotFound)
+	held, err := s.send(registryRequest(ctx, token, http.MethodHead, blobs.JoinPath(blob.Digest.String()), nil), http.StatusOK, http.StatusNotFound)
 	if err != nil || held.StatusCode == http.StatusOK {
 		return blob, err
 	}
-	started, err := s.send(s.request(ctx, token, http.MethodPost, blobs.JoinPath("uploads/"), nil), http.StatusAccepted)
+	started, err := s.send(registryRequest(ctx, token, http.MethodPost, blobs.JoinPath("uploads/"), nil), http.StatusAccepted)
 	var location *url.URL
 	if err == nil {
 		location, err = started.Location()
@@ -216,36 +198,32 @@ func (s *supervisor) push(ctx context.Context, token, mediaType string, write fu
 	query := location.Query()
 	query.Set("digest", blob.Digest.String())
 	location.RawQuery = query.Encode()
-	reader, writer := io.Pipe()
-	written := make(chan struct{})
-	go func() {
-		_ = writer.CloseWithError(write(writer))
-		close(written)
-	}()
-	upload := s.request(ctx, token, http.MethodPut, location, reader)
+	upload := registryRequest(ctx, token, http.MethodPut, location, file)
 	upload.ContentLength = blob.Size
 	upload.Header.Set(protocol.HeaderContentType, "application/octet-stream")
 	_, err = s.send(upload, http.StatusCreated)
-	_ = reader.Close()
-	<-written
 	return blob, err
 }
 
-func (s *supervisor) request(ctx context.Context, token, method string, target *url.URL, body io.Reader) *http.Request {
+func registryRequest(ctx context.Context, token, method string, target *url.URL, body io.Reader) *http.Request {
 	request, _ := http.NewRequestWithContext(ctx, method, target.String(), body)
 	request.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+token)
+	if method == http.MethodGet {
+		request.Header.Set("Accept", ocispec.MediaTypeImageManifest)
+	}
 	return request
 }
 
 func (s *supervisor) send(request *http.Request, statuses ...int) (*http.Response, error) {
-	response, err := (&http.Client{Transport: s.transport}).Do(request)
+	response, err := s.client.Do(request)
 	if err != nil {
 		return nil, err
 	}
-	if response.StatusCode != http.StatusOK || request.Method != http.MethodGet {
+	ok := slices.Contains(statuses, response.StatusCode)
+	if !ok || request.Method != http.MethodGet || response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
 	}
-	if !slices.Contains(statuses, response.StatusCode) {
+	if !ok {
 		return nil, fmt.Errorf("registry answered %d", response.StatusCode)
 	}
 	return response, nil
@@ -257,66 +235,54 @@ func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts, excluded []string, l
 	archive := tar.NewWriter(io.MultiWriter(encoder, uncompressed.Hash()))
 	prefix := strings.TrimPrefix(s.root, "/")
 	buffer := make([]byte, 32<<10)
-	walk := func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if slices.Contains(excluded, name) {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		header := &tar.Header{
-			Name: path.Join(prefix, name), Mode: int64(info.Mode().Perm()), Uid: appUser, Gid: appUser, ModTime: time.Unix(0, 0),
-		}
-		switch info.Mode().Type() {
-		case fs.ModeDir:
-			header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
-		case fs.ModeSymlink:
-			header.Typeflag = tar.TypeSymlink
-			header.Linkname, err = fs.ReadLink(fsys, name)
-		case 0:
-			header.Typeflag, header.Size = tar.TypeReg, info.Size()
-		default:
-			err = fmt.Errorf("unsupported entry %q", name)
-		}
-		if err == nil {
-			err = archive.WriteHeader(header)
-		}
-		if err != nil || header.Typeflag != tar.TypeReg {
-			return err
-		}
-		file, err := fsys.Open(name)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = file.Close() }()
-		_, err = io.CopyBuffer(archive, io.LimitReader(file, header.Size), buffer)
-		return err
-	}
 	var err error
 	if lowest {
-		err = archive.WriteHeader(&tar.Header{
-			Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser, ModTime: time.Unix(0, 0),
-		})
+		err = archive.WriteHeader(&tar.Header{Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser})
 	}
 	for _, start := range starts {
-		if err == nil {
-			err = fs.WalkDir(fsys, start, walk)
+		if err != nil {
+			break
 		}
+		err = fs.WalkDir(fsys, start, func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if slices.Contains(excluded, name) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			header := &tar.Header{Name: path.Join(prefix, name), Mode: int64(info.Mode().Perm()), Uid: appUser, Gid: appUser}
+			switch info.Mode().Type() {
+			case fs.ModeDir:
+				header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
+			case fs.ModeSymlink:
+				header.Typeflag = tar.TypeSymlink
+				header.Linkname, err = fs.ReadLink(fsys, name)
+			case 0:
+				header.Typeflag, header.Size = tar.TypeReg, info.Size()
+			default:
+				err = fmt.Errorf("unsupported entry %q", name)
+			}
+			if err == nil {
+				err = archive.WriteHeader(header)
+			}
+			if err != nil || header.Typeflag != tar.TypeReg {
+				return err
+			}
+			file, err := fsys.Open(name)
+			if err != nil {
+				return err
+			}
+			_, err = io.CopyBuffer(archive, io.LimitReader(file, header.Size), buffer)
+			return errors.Join(err, file.Close())
+		})
 	}
 	err = errors.Join(err, archive.Close(), encoder.Close())
 	return uncompressed.Digest(), err
-}
-
-type counter int64
-
-func (c *counter) Write(p []byte) (int, error) {
-	*c += counter(len(p))
-	return len(p), nil
 }
