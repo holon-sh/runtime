@@ -69,7 +69,7 @@ func overlay(files map[string]string) []byte {
 // repository serves what held has of holon/app, adds to it what is pushed, and returns the record of one of its tags.
 func repository(t *testing.T, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, token := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/"), "Bearer push"
+		name, token := strings.TrimPrefix(path.Clean(r.URL.Path), "/v2/holon/app/"), "Bearer push"
 		if r.Method == http.MethodGet {
 			token = "Bearer pull"
 		}
@@ -82,7 +82,7 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 		switch {
 		case r.Header.Get("Authorization") != token:
 			w.WriteHeader(http.StatusUnauthorized)
-		case r.Method == http.MethodPost && name == "blobs/uploads/":
+		case r.Method == http.MethodPost && name == "blobs/uploads":
 			w.Header().Set("Location", "/upload?_state=started")
 			w.WriteHeader(http.StatusAccepted)
 		case r.Method == http.MethodPut && path.Base(name) == digest.FromBytes(data).String() &&
@@ -90,6 +90,8 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 			held[name] = data
 			w.WriteHeader(http.StatusCreated)
 		case found:
+			w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
+			w.Header().Set("Content-Length", strconv.Itoa(len(stored)))
 			_, _ = w.Write(stored)
 		default:
 			http.NotFound(w, r)
@@ -239,7 +241,7 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	held := map[string][]byte{}
 	record := repository(t, held)
 	tag := func(session, reference string, blob []byte) {
-		held["manifests/"+session] = []byte(`{"layers":[{"mediaType":"` + runtimecontract.OverlayMediaType + `","digest":"` + reference + `"}]}`)
+		held["manifests/"+session] = []byte(`{"layers":[{"mediaType":"` + runtimecontract.OverlayMediaType + `","digest":"` + reference + `","size":` + strconv.Itoa(len(blob)) + `}]}`)
 		held["blobs/"+reference] = blob
 	}
 	recorded := overlay(source(runtimecontract.Install{}, [][]string{{"echo", "prepared"}}, app("recorded")))

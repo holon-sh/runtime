@@ -25,6 +25,7 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/opencontainers/go-digest"
+	"oras.land/oras-go/v2/errdef"
 )
 
 // reloadDirEnv names the directory the development image unpacks the app's source into.
@@ -70,7 +71,9 @@ func Run(ctx context.Context) error {
 	served := make(chan error, 1)
 	s.turn <- struct{}{}
 	go func() { served <- server.Serve(listener) }()
-	err = s.boot(ctx)
+	if err = s.boot(ctx); errors.Is(err, errdef.ErrNotFound) {
+		err = nil
+	}
 	<-s.turn
 	if err == nil {
 		select {
@@ -121,13 +124,15 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
-	if s.app.Load() != nil && s.unpacked == digest.FromBytes(overlay) {
+	named := digest.FromBytes(overlay)
+	if s.app.Load() != nil && s.unpacked == named {
 		return http.StatusOK, nil
 	}
 	s.app.Swap(nil).stop()
 	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
 		return http.StatusBadRequest, err
 	}
+	s.unpacked = named
 	return s.launch(r.Context(), reply)
 }
 
