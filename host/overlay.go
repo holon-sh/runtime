@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,33 +22,32 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/registry"
+	"oras.land/oras-go/v2/registry/remote"
 )
 
-// boot starts the app from the overlay the platform recorded. While the registry does not hold it yet, the app waits
-// for the first reload.
+// boot starts the app from the overlay the platform recorded. It returns errdef.ErrNotFound while the registry does not
+// hold it yet.
 func (s *supervisor) boot(ctx context.Context) error {
-	base := s.record.Location()
-	tagged, err := s.send(registryRequest(ctx, s.record.Token, http.MethodGet, base.JoinPath("manifests", s.record.Tag), nil), http.StatusOK, http.StatusNotFound)
-	if err != nil || tagged.StatusCode == http.StatusNotFound {
-		return err
-	}
-	var manifest ocispec.Manifest
-	err = json.NewDecoder(tagged.Body).Decode(&manifest)
-	_ = tagged.Body.Close()
-	if err != nil || len(manifest.Layers) == 0 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()) {
-		return errors.New("the tag names no overlay")
-	}
-	blob, err := s.send(registryRequest(ctx, s.record.Token, http.MethodGet, base.JoinPath("blobs", manifest.Layers[0].Digest.String()), nil), http.StatusOK, http.StatusNotFound)
-	if err != nil || blob.StatusCode == http.StatusNotFound {
-		return err
-	}
-	if err = s.unpack(blob.Body); err == nil && s.unpacked != manifest.Layers[0].Digest {
-		err = errors.New("digest mismatch")
-	}
-	_ = blob.Body.Close()
+	repository := s.repository(s.record.Token)
+	_, document, err := oras.FetchBytes(ctx, repository, s.record.Tag, oras.DefaultFetchBytesOptions)
 	if err != nil {
 		return err
 	}
+	var manifest ocispec.Manifest
+	if json.Unmarshal(document, &manifest) != nil || len(manifest.Layers) == 0 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()) {
+		return errors.New("the tag names no overlay")
+	}
+	overlay, err := content.FetchAll(ctx, repository, manifest.Layers[0])
+	if err != nil {
+		return err
+	}
+	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
+		return err
+	}
+	s.unpacked = manifest.Layers[0].Digest
 	var reply runtimecontract.BuildReply
 	if _, err := s.launch(ctx, &reply); err != nil {
 		fmt.Fprint(os.Stderr, reply.Output)
@@ -71,9 +69,7 @@ func (s *supervisor) unpack(overlay io.Reader) error {
 		_ = root.Remove(name)
 	}
 	s.written = nil
-	digester := digest.SHA256.Digester()
-	stream := io.TeeReader(overlay, digester.Hash())
-	decoder, err := zstd.NewReader(stream, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	decoder, err := zstd.NewReader(overlay, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
 		return fmt.Errorf("unpack source: %w", err)
 	}
@@ -81,9 +77,10 @@ func (s *supervisor) unpack(overlay io.Reader) error {
 	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			_, err = io.Copy(io.Discard, stream)
+			_, err = io.Copy(io.Discard, overlay)
+			return err
 		}
-		if err == nil && header != nil {
+		if err == nil {
 			name := filepath.Clean(header.Name)
 			perm := fs.FileMode(header.Mode).Perm()
 			if err = root.MkdirAll(filepath.Dir(name), 0o755); err == nil {
@@ -108,11 +105,7 @@ func (s *supervisor) unpack(overlay io.Reader) error {
 				continue
 			}
 		}
-		if err != nil {
-			return fmt.Errorf("unpack source: %w", err)
-		}
-		s.unpacked = digester.Digest()
-		return nil
+		return fmt.Errorf("unpack source: %w", err)
 	}
 }
 
@@ -130,6 +123,7 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 		return "", err
 	}
 	defer func() { _ = root.Close() }()
+	repository := s.repository(token)
 	dependencies = append(dependencies, ".toolchain")
 	image := ocispec.Image{
 		Platform: ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS},
@@ -146,7 +140,7 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 		{dependencies, nil}, {[]string{"."}, append(dependencies, path.Dir(runtimecontract.PlanFile))},
 	} {
 		var diffID digest.Digest
-		layer, err := s.push(ctx, token, ocispec.MediaTypeImageLayerZstd, func(w io.Writer) (err error) {
+		layer, err := s.push(ctx, repository, ocispec.MediaTypeImageLayerZstd, func(w io.Writer) (err error) {
 			diffID, err = s.layer(w, root.FS(), selected.starts, selected.excluded, len(manifest.Layers) == 0)
 			return err
 		})
@@ -156,20 +150,17 @@ func (s *supervisor) freeze(ctx context.Context, token string, dependencies []st
 		manifest.Layers = append(manifest.Layers, layer)
 		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, diffID)
 	}
-	if manifest.Config, err = s.push(ctx, token, ocispec.MediaTypeImageConfig, func(w io.Writer) error {
+	if manifest.Config, err = s.push(ctx, repository, ocispec.MediaTypeImageConfig, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(image)
 	}); err != nil {
 		return "", err
 	}
 	document, _ := json.Marshal(manifest)
-	reference := digest.FromBytes(document)
-	request := registryRequest(ctx, token, http.MethodPut, s.record.Location().JoinPath("manifests", reference.String()), bytes.NewReader(document))
-	request.Header.Set(protocol.HeaderContentType, ocispec.MediaTypeImageManifest)
-	_, err = s.send(request, http.StatusCreated)
-	return reference, err
+	pushed, err := oras.PushBytes(ctx, repository, ocispec.MediaTypeImageManifest, document)
+	return pushed.Digest, err
 }
 
-func (s *supervisor) push(ctx context.Context, token, mediaType string, write func(io.Writer) error) (ocispec.Descriptor, error) {
+func (s *supervisor) push(ctx context.Context, repository *remote.Repository, mediaType string, write func(io.Writer) error) (ocispec.Descriptor, error) {
 	file, err := os.CreateTemp(filepath.Dir(s.root), ".blob-*")
 	if err != nil {
 		return ocispec.Descriptor{}, err
@@ -182,51 +173,31 @@ func (s *supervisor) push(ctx context.Context, token, mediaType string, write fu
 	size, _ := file.Seek(0, io.SeekCurrent)
 	_, _ = file.Seek(0, io.SeekStart)
 	blob := ocispec.Descriptor{MediaType: mediaType, Digest: digester.Digest(), Size: size}
-	blobs := s.record.Location().JoinPath("blobs")
-	held, err := s.send(registryRequest(ctx, token, http.MethodHead, blobs.JoinPath(blob.Digest.String()), nil), http.StatusOK, http.StatusNotFound)
-	if err != nil || held.StatusCode == http.StatusOK {
+	held, err := repository.Exists(ctx, blob)
+	if err != nil || held {
 		return blob, err
 	}
-	started, err := s.send(registryRequest(ctx, token, http.MethodPost, blobs.JoinPath("uploads/"), nil), http.StatusAccepted)
-	var location *url.URL
-	if err == nil {
-		location, err = started.Location()
-	}
-	if err != nil {
-		return blob, err
-	}
-	query := location.Query()
-	query.Set("digest", blob.Digest.String())
-	location.RawQuery = query.Encode()
-	upload := registryRequest(ctx, token, http.MethodPut, location, file)
-	upload.ContentLength = blob.Size
-	upload.Header.Set(protocol.HeaderContentType, "application/octet-stream")
-	_, err = s.send(upload, http.StatusCreated)
-	return blob, err
+	return blob, repository.Push(ctx, blob, file)
 }
 
-func registryRequest(ctx context.Context, token, method string, target *url.URL, body io.Reader) *http.Request {
-	request, _ := http.NewRequestWithContext(ctx, method, target.String(), body)
-	request.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+token)
-	if method == http.MethodGet {
-		request.Header.Set("Accept", ocispec.MediaTypeImageManifest)
+func (s *supervisor) repository(token string) *remote.Repository {
+	base := s.record.Location()
+	return &remote.Repository{
+		Client:    bearerClient{s.client, token},
+		Reference: registry.Reference{Registry: base.Host, Repository: s.record.Repository},
+		PlainHTTP: base.Scheme == "http",
 	}
-	return request
 }
 
-func (s *supervisor) send(request *http.Request, statuses ...int) (*http.Response, error) {
-	response, err := s.client.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	ok := slices.Contains(statuses, response.StatusCode)
-	if !ok || request.Method != http.MethodGet || response.StatusCode != http.StatusOK {
-		_ = response.Body.Close()
-	}
-	if !ok {
-		return nil, fmt.Errorf("registry answered %d", response.StatusCode)
-	}
-	return response, nil
+type bearerClient struct {
+	*http.Client
+	token string
+}
+
+func (c bearerClient) Do(request *http.Request) (*http.Response, error) {
+	request = request.Clone(request.Context())
+	request.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+c.token)
+	return c.Client.Do(request)
 }
 
 func (s *supervisor) layer(w io.Writer, fsys fs.FS, starts, excluded []string, lowest bool) (digest.Digest, error) {
