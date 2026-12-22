@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/holon-sh/protocol v0.0.1-dev.21
-	github.com/klauspost/compress v1.19.2
+	github.com/klauspost/compress v1.20.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 )
