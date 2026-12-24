@@ -120,16 +120,23 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
 // that does not start stays down until the next reload.
 func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
-	overlay, err := io.ReadAll(r.Body)
+	overlay, err := os.CreateTemp(filepath.Dir(s.root), ".blob-*")
 	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	defer func() { _ = overlay.Close() }()
+	_ = os.Remove(overlay.Name())
+	digester := digest.SHA256.Digester()
+	if _, err := io.Copy(io.MultiWriter(overlay, digester.Hash()), r.Body); err != nil {
 		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
-	named := digest.FromBytes(overlay)
+	named := digester.Digest()
 	if s.app.Load() != nil && s.unpacked == named {
 		return http.StatusOK, nil
 	}
 	s.app.Swap(nil).stop()
-	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
+	_, _ = overlay.Seek(0, io.SeekStart)
+	if err := s.unpack(overlay); err != nil {
 		return http.StatusBadRequest, err
 	}
 	s.unpacked = named
