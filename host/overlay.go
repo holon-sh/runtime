@@ -47,9 +47,8 @@ func (s *supervisor) boot(ctx context.Context) error {
 	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
 		return err
 	}
-	s.unpacked = manifest.Layers[0].Digest
 	var reply runtimecontract.BuildReply
-	if _, err := s.launch(ctx, &reply); err != nil {
+	if _, err := s.launch(ctx, manifest.Layers[0].Digest, &reply); err != nil {
 		fmt.Fprint(os.Stderr, reply.Output)
 		fmt.Fprintln(os.Stderr, "application did not start:", err)
 	}

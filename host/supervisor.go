@@ -38,7 +38,6 @@ type supervisor struct {
 	app       atomic.Pointer[child]
 	record    runtimecontract.OverlayRecord
 	written   []string
-	unpacked  digest.Digest
 	installed runtimecontract.Install
 }
 
@@ -131,7 +130,7 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
 	named := digester.Digest()
-	if s.app.Load() != nil && s.unpacked == named {
+	if app := s.app.Load(); app != nil && app.source == named {
 		return http.StatusOK, nil
 	}
 	s.app.Swap(nil).stop()
@@ -139,13 +138,12 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 	if err := s.unpack(overlay); err != nil {
 		return http.StatusBadRequest, err
 	}
-	s.unpacked = named
-	return s.launch(r.Context(), reply)
+	return s.launch(r.Context(), named, reply)
 }
 
 var selectNode = [][]string{{"fnm", "use", "--install-if-missing"}}
 
-func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildReply) (int, error) {
+func (s *supervisor) launch(ctx context.Context, source digest.Digest, reply *runtimecontract.BuildReply) (int, error) {
 	var output tail
 	var plan runtimecontract.Plan
 	err := s.decode(runtimecontract.PlanFile, &plan)
@@ -169,7 +167,7 @@ func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildRep
 	}
 	target := &url.URL{Scheme: "http", Host: address}
 	running, cancel := context.WithCancel(context.Background())
-	c := &child{cancel: cancel, done: make(chan struct{})}
+	c := &child{source: source, cancel: cancel, done: make(chan struct{})}
 	command := s.command(running, plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
@@ -296,6 +294,7 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 
 type child struct {
 	*httputil.ReverseProxy
+	source digest.Digest
 	cancel context.CancelFunc
 	done   chan struct{}
 }
