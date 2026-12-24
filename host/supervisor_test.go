@@ -198,22 +198,23 @@ func TestReload(t *testing.T) {
 	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["first", "app.example", "session.example"]` {
 		t.Fatalf("first source: %d %s", status, body)
 	}
-	pid := r.pid()
+	replaced := r.pid()
 	r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "")
 	second := overlay(source(install, prepare, app("second")))
 	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
-	if syscall.Kill(pid, 0) == nil {
-		t.Fatal("the first app still runs")
-	}
 	if _, err := os.Stat(filepath.Join(r.root, "old")); err == nil {
 		t.Fatal("what only an earlier overlay wrote is still there")
 	}
-	if err := syscall.Kill(r.pid(), syscall.SIGKILL); err != nil {
-		t.Fatal(err)
+	exited := r.pid()
+	if leader, err := syscall.Getpgid(exited); err != nil || syscall.Kill(leader, syscall.SIGKILL) != nil {
+		t.Fatal("the second app does not run")
 	}
 	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
 	}
 	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
+	if syscall.Kill(replaced, 0) == nil || syscall.Kill(exited, 0) == nil {
+		t.Fatal("an earlier app still runs")
+	}
 
 	failing := runtimecontract.Install{Inputs: install.Inputs, Commands: [][]string{
 		{"python3", "-c", `import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr); raise SystemExit(3)`}, {"echo", "after"},
