@@ -161,21 +161,19 @@ func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildRep
 		return http.StatusInternalServerError, err
 	}
 	target := &url.URL{Scheme: "http", Host: address}
-	command := s.command(context.Background(), plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
+	running, cancel := context.WithCancel(context.Background())
+	c := &child{cancel: cancel, done: make(chan struct{})}
+	command := s.command(running, plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
+	command.WaitDelay = 5 * time.Second
 	if err := command.Start(); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("start application: %w", err)
 	}
-	c := &child{pid: command.Process.Pid, done: make(chan struct{})}
-	ready := make(chan struct{})
-	defer close(ready)
 	go func() {
 		_ = command.Wait()
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		close(c.done)
-		<-ready
-		if s.app.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
-		}
 	}()
 	if err := dial(ctx, address, c.done); err != nil {
 		c.stop()
@@ -197,6 +195,12 @@ func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildRep
 		},
 	}
 	s.app.Store(c)
+	go func() {
+		<-c.done
+		if s.app.CompareAndSwap(c, nil) {
+			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
+		}
+	}()
 	reply.Output = string(output)
 	return http.StatusOK, nil
 }
@@ -285,8 +289,8 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 
 type child struct {
 	*httputil.ReverseProxy
-	pid  int
-	done chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // dial waits until address accepts connections, or fails once done closes or ctx ends.
@@ -308,16 +312,10 @@ func dial(ctx context.Context, address string, done <-chan struct{}) error {
 
 // stop asks the app's process group to end, kills what remains of it after five seconds, and waits for the app.
 func (c *child) stop() {
-	if c == nil {
-		return
+	if c != nil {
+		c.cancel()
+		<-c.done
 	}
-	_ = syscall.Kill(-c.pid, syscall.SIGTERM)
-	select {
-	case <-c.done:
-	case <-time.After(5 * time.Second):
-	}
-	_ = syscall.Kill(-c.pid, syscall.SIGKILL)
-	<-c.done
 }
 
 // loopbackAddress reserves a free loopback port for the app.
