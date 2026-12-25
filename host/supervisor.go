@@ -13,8 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,17 +36,13 @@ type supervisor struct {
 	app atomic.Pointer[child]
 	// staging has room for the overlays that may lie beside the source directory at once.
 	staging chan struct{}
-	// waiting are the jobs whose overlays are staged and that the loop has yet to take, in that order. came tells the
-	// loop of a new one.
-	waiting []*job
-	came    chan struct{}
-	// back is the overlay the pod is bringing back by itself, empty until it has read which, and nil while it does what
-	// a request asks. The loop alone changes it.
-	back *runtimecontract.Reload
-	// mu guards waiting and back.
-	mu sync.Mutex
-	// The loop alone changes the source directory, the app, and the fields below.
-	held tree
+	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
+	// the app, and the fields below. waiting counts those that it has yet to take.
+	asked   chan *job
+	waiting atomic.Int32
+	held    tree
+	// returning says that the pod is going back to its record by itself, and not doing what a request asks.
+	returning bool
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
 	// of. It does not change.
 	seeded []string
@@ -63,11 +57,15 @@ type job struct {
 	// build is what a build asks for, and nil for a reload.
 	build *runtimecontract.Build
 	next  *staged
-	// free removes the staged overlay and lets another request stage its own.
-	free func()
-	// joined says that the job asks for the very overlay the pod is bringing back, and is answered with that.
-	joined bool
-	done   chan answer
+	done  chan answer
+}
+
+// why returns err, or that asked ended if it has: whatever failed then, that is the reason.
+func (asked *job) why(err error) error {
+	if err != nil && asked.ctx.Err() != nil {
+		return errEnded
+	}
+	return err
 }
 
 type answer struct {
@@ -88,10 +86,8 @@ var (
 	// errUnusable marks a volume on which the supervisor could neither change the source directory nor start it again.
 	errUnusable = errors.New("the source directory is unusable")
 	errEnded    = fault{errors.New("the request ended, or the pod is stopping"), http.StatusServiceUnavailable}
-	// errGaveWay ends the pod's return to its record when a request waits, and errReplaced is for who waited for that
-	// return and got another save's app.
-	errGaveWay  = errors.New("a request came")
-	errReplaced = errors.New("a later save replaced this one before its app accepted connections")
+	// errGaveWay ends the pod's return to its record when a request waits.
+	errGaveWay = errors.New("a request came")
 )
 
 var (
@@ -111,7 +107,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, staging: make(chan struct{}, 4), came: make(chan struct{}, 1)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, staging: make(chan struct{}, 4), asked: make(chan *job)}
 	seeded, err := os.ReadDir(os.Getenv(seedEnv))
 	if err != nil {
 		return err
@@ -153,112 +149,88 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 	for boot, runs := true, false; ; boot = false {
 		var again <-chan time.Time
 		if !runs && s.app.Load() == nil {
-			back, a := s.restore(ctx)
-			unread := status(a.err) == http.StatusBadGateway
+			err := s.restore(ctx)
+			unread := status(err) == http.StatusBadGateway
 			switch {
 			case ctx.Err() != nil:
 				return ctx.Err()
-			case errors.Is(a.err, errUnusable) || boot && unread:
-				return fmt.Errorf("recorded overlay: %w", a.err)
-			case errors.Is(a.err, errGaveWay):
+			case errors.Is(err, errUnusable) || boot && unread:
+				return fmt.Errorf("recorded overlay: %w", err)
+			case errors.Is(err, errGaveWay):
 				// Whoever it gave way to may have left.
-				again = time.After(0)
-			case unread:
-				again = time.After(returnPause)
-			default:
-				s.settle(back, a)
-			}
-			if a.err != nil && !errors.Is(a.err, errGaveWay) {
-				fmt.Fprintln(os.Stderr, "the recorded overlay does not run:", a.err)
+				again = time.After(20 * time.Millisecond)
+			case err != nil:
+				fmt.Fprintln(os.Stderr, "the recorded overlay does not run:", err)
+				if unread {
+					again = time.After(returnPause)
+				}
 			}
 		}
-		next, err := s.take(ctx, served, again)
-		if next != nil {
-			runs, err = s.do(ctx, next)
-		}
-		if err != nil {
-			return err
-		}
-	}
-}
-
-// take returns the job that has waited longest, once there is one, or nothing when again comes first. Those that the
-// pod's return answers are not its to take.
-func (s *supervisor) take(ctx context.Context, served <-chan error, again <-chan time.Time) (*job, error) {
-	for {
-		s.mu.Lock()
-		i := slices.IndexFunc(s.waiting, func(asked *job) bool { return !asked.joined })
-		if i >= 0 {
-			next := s.waiting[i]
-			s.waiting = slices.Delete(s.waiting, i, i+1)
-			s.mu.Unlock()
-			return next, nil
-		}
-		s.mu.Unlock()
 		select {
-		case <-s.came:
+		case next := <-s.asked:
+			s.waiting.Add(-1)
+			var err error
+			if runs, err = s.do(ctx, next); err != nil {
+				return err
+			}
 		case <-again:
-			return nil, nil
 		case err := <-served:
-			return nil, err
+			return err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 }
 
 // restore reloads the overlay this pod recorded, which is the last one it started and recorded. It is the least of what
-// the pod does. It gives way to a request for anything else: at once where that costs nothing, or else at the end of
-// the tool that is running, if someone still waits then. A tool is not cut short for a request, whose caller may be
-// gone by the time the pod has started again from the toolchains. returnLimit bounds it all instead.
-func (s *supervisor) restore(ctx context.Context) (back runtimecontract.Reload, a answer) {
+// the pod does. It gives way to any request, which goes on from what is there: at once where that costs nothing, or else
+// at the end of the tool that is running, if someone still waits then. A tool is not cut short for a request, whose
+// caller may be gone by the time the pod has started again from the toolchains. returnLimit bounds it all instead.
+func (s *supervisor) restore(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, returnLimit, fmt.Errorf("it did not start within %s", returnLimit))
 	defer cancel()
-	s.join(func() { s.back = new(runtimecontract.Reload) })
-	defer s.join(func() { s.back = nil })
+	s.returning = true
+	defer func() { s.returning = false }()
 	var next *staged
-	if a.err = s.unasked(ctx, func(ctx context.Context) error {
+	var back *runtimecontract.Reload
+	if err := s.unasked(ctx, func(ctx context.Context) error {
 		place, err := where()
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
 		repository := s.repository(place, place.Repository, place.Token)
-		recorded, err := recorded(ctx, repository, place.Tag)
-		if err != nil {
+		if back, err = recorded(ctx, repository, place.Tag); err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
-		if recorded != nil {
-			back = *recorded
-			s.join(func() { s.back = recorded })
+		if back != nil {
 			next, err = s.stage(ctx, repository, back.Source, recipe.Development)
 		}
 		return err
-	}); a.err != nil || next == nil {
-		return back, a
+	}); err != nil || next == nil {
+		return err
 	}
 	defer func() { _ = remove(next.dir) }()
-	if a.err = s.reload(ctx, next, back, &a.reply); a.err == nil {
-		return back, answer{}
+	var reply runtimecontract.BuildReply
+	err := s.reload(ctx, next, *back, &reply)
+	if err != nil && !errors.Is(err, errGaveWay) {
+		fmt.Fprint(os.Stderr, reply.Output)
 	}
-	if !errors.Is(a.err, errGaveWay) {
-		fmt.Fprint(os.Stderr, a.reply.Output)
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-	if ctx.Err() != nil {
-		a.err = context.Cause(ctx)
-	}
-	return back, a
+	return err
 }
 
 // unasked does a step that costs nothing to do again. While the pod returns to its record, the step ends as soon as a
-// request waits that the return gives way to.
+// request waits.
 func (s *supervisor) unasked(ctx context.Context, step func(context.Context) error) error {
-	if s.back == nil {
+	if !s.returning {
 		return step(ctx)
 	}
 	ctx, end := context.WithCancelCause(ctx)
 	defer end(nil)
 	go func() {
-		for !s.wanted() {
+		for s.waiting.Load() == 0 {
 			select {
 			case <-ctx.Done():
 				return
@@ -272,45 +244,6 @@ func (s *supervisor) unasked(ctx context.Context, step func(context.Context) err
 		return errGaveWay
 	}
 	return err
-}
-
-// wanted reports whether a request waits for anything else than the pod's return.
-func (s *supervisor) wanted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.ContainsFunc(s.waiting, func(asked *job) bool { return !asked.joined })
-}
-
-// join changes who waits, or what the pod brings back. Who then waits for that very overlay joins the pod's return: they
-// need no files of their own, and must not keep others from staging theirs.
-func (s *supervisor) join(change func()) {
-	var joins []*job
-	s.mu.Lock()
-	change()
-	for _, asked := range s.waiting {
-		if s.back != nil && asked.reload == *s.back && asked.build == nil && !asked.joined {
-			asked.joined, joins = true, append(joins, asked)
-		}
-	}
-	s.mu.Unlock()
-	for _, asked := range joins {
-		asked.free()
-	}
-}
-
-// settle answers who joined the pod's return, now that it or a save is through with runs: with a if that is what they
-// asked for.
-func (s *supervisor) settle(runs runtimecontract.Reload, a answer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.waiting = slices.DeleteFunc(s.waiting, func(asked *job) bool {
-		if asked.joined && asked.reload == runs {
-			asked.done <- a
-		} else if asked.joined {
-			asked.done <- answer{err: errReplaced}
-		}
-		return asked.joined
-	})
 }
 
 // do answers a request whose overlay is staged, and reports whether that overlay's app runs. A reload that starts it is
@@ -342,14 +275,8 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	if errors.Is(a.err, errUnusable) {
 		err = a.err
 	}
-	if a.err != nil && asked.ctx.Err() != nil {
-		// Whatever failed then, that is the reason.
-		a.err = errEnded
-	}
+	a.err = asked.why(a.err)
 	asked.done <- a
-	if runs {
-		s.settle(runtimecontract.Reload{Source: asked.reload.Source, Page: asked.reload.Page}, answer{})
-	}
 	return runs, err
 }
 
@@ -409,44 +336,22 @@ func (s *supervisor) ask(r *http.Request) answer {
 	}
 	select {
 	case s.staging <- struct{}{}:
+		defer func() { <-s.staging }()
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
-	asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload.Source, profile)
-	asked.free = sync.OnceFunc(func() {
-		if asked.next != nil {
-			_ = remove(asked.next.dir)
-		}
-		<-s.staging
-	})
-	defer asked.free()
-	if err != nil && asked.ctx.Err() != nil {
-		err = errEnded
+	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload.Source, profile); err != nil {
+		return answer{err: asked.why(err)}
 	}
-	if err != nil {
-		return answer{err: err}
-	}
-	s.join(func() { s.waiting = append(s.waiting, asked) })
+	defer func() { _ = remove(asked.next.dir) }()
+	s.waiting.Add(1)
 	select {
-	case s.came <- struct{}{}:
-	default:
-	}
-	select {
-	case a := <-asked.done:
-		return a
+	case s.asked <- asked:
+		return <-asked.done
 	case <-asked.ctx.Done():
-	}
-	s.mu.Lock()
-	i := slices.Index(s.waiting, asked)
-	if i >= 0 {
-		s.waiting = slices.Delete(s.waiting, i, i+1)
-	}
-	s.mu.Unlock()
-	if i >= 0 {
+		s.waiting.Add(-1)
 		return answer{err: errEnded}
 	}
-	// The loop has it, and answers.
-	return <-asked.done
 }
 
 // reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections.

@@ -881,7 +881,7 @@ func TestARequestDuringThePodsReturn(t *testing.T) {
 		page                           bool
 		asked                          []byte
 	}{
-		{"for the overlay it is bringing back waits for it", "recorded", "x\n", "x\n", true, recorded},
+		{"for the overlay it is bringing back goes on from there", "recorded", "x\nx\n", "x\n", true, recorded},
 		{"for another one waits for no more than the tool that runs", "other", "x\n", "nothing", false, other},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -941,101 +941,96 @@ if not os.path.exists("slow"):
 		}
 		r.poll("recorded")
 	})
-	// wait has so many wait for the recorded overlay, and returns their answers once they do.
-	wait := func(t *testing.T, r *running, many int, ask func(context.Context, []byte) string, recorded []byte) chan string {
-		replies := make(chan string, many)
-		for range many {
-			go func() { replies <- ask(during(t, 15*time.Second), recorded) }()
-		}
-		time.Sleep(300 * time.Millisecond)
-		// The return's own overlay is staged until its install is done. Theirs would be a copy of it each.
-		if staged := r.staged(); len(staged) > 1 {
-			t.Errorf("%d overlays are staged", len(staged))
-		}
-		return replies
-	}
-	// waiting is the lock of an install that ends when the test that holds it says so.
-	const waiting = "#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n"
-	hold := func(t *testing.T) (installs string, end func()) {
-		installs = filepath.Join(t.TempDir(), "installs")
+	t.Run("for the overlay whose app it waits for installs nothing again", func(t *testing.T) {
+		installs := filepath.Join(t.TempDir(), "installs")
 		t.Setenv("INSTALLS", installs)
-		return installs, func() { _ = os.WriteFile(installs+".end", nil, 0o600) }
-	}
-	t.Run("replaces an app that never listens, however many wait for that", func(t *testing.T) {
+		once := "import os, time\nif not os.path.exists('slow'):\n    open('slow', 'w').close()\n    time.sleep(600)\n"
+		recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\n", once+app("recorded"), false))
+		r, ask := returning(t, recorded)
+		r.wait("the recorded app", func() bool { return r.holds("slow") != "nothing" })
+		if reply := ask(during(t, 5*time.Second), recorded); !strings.HasPrefix(reply, "200 ") {
+			t.Fatalf("reload: %s", reply)
+		}
+		if ran := at(installs); ran != "x\n" {
+			t.Fatalf("installs %q", ran)
+		}
+	})
+	t.Run("for an app that never listens holds up others no longer than its caller waits", func(t *testing.T) {
 		silent := overlay(source("one", "import time\nopen('started', 'w').close()\ntime.sleep(600)", false))
 		r, ask := returning(t, silent)
 		r.wait("the recorded app", func() bool { return r.holds("started") != "nothing" })
-		waits := wait(t, r, 5, ask, silent)
-		if reply := ask(during(t, 3*time.Second), other); !strings.HasPrefix(reply, "200 ") {
-			t.Fatalf("reload: %s", reply)
-		}
+		// More of them than can be staged at once.
 		for range 5 {
-			if reply := <-waits; !strings.HasPrefix(reply, `500 {"error":"a later save`) {
-				t.Errorf("who waited for the recorded app was answered %q", reply)
-			}
+			go ask(during(t, time.Second), silent)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if reply := ask(during(t, 5*time.Second), other); !strings.HasPrefix(reply, "200 ") {
+			t.Fatalf("reload: %s", reply)
 		}
 		r.serves("other")
 	})
 	for _, test := range []struct {
 		name string
-		ask  func(r *running, held map[string][]byte, recorded string) string
+		// asked are the requests that come while the return installs, by what they ask for, and the last one's app is
+		// the one that runs. A build and a save that fails leave that to the return.
+		asked  []string
+		serves string
 	}{
-		{"for a build of that overlay leaves who waits for the return to the next one", func(r *running, _ map[string][]byte, recorded string) string {
-			reply := r.ask(r.t.Context(), runtimecontract.BuildPath, build(recorded, runtimecontract.Build{Run: []string{"echo", "built"}}))
-			if !strings.Contains(reply, `built\n`) {
-				return "not built: " + reply
-			}
-			return reply
-		}},
-		{"for a save that fails does too", func(r *running, held map[string][]byte, _ string) string {
-			failed := r.ask(r.t.Context(), runtimecontract.ReloadPath, reload(save(held, overlay(source("one", "raise SystemExit(1)", false))), false))
-			return strings.Replace(failed, "500 ", "200 ", 1)
-		}},
-		{"for the same overlay with its hook is what they wait for", func(r *running, _ map[string][]byte, recorded string) string {
-			hooked, _ := json.Marshal(runtimecontract.Reload{Source: recorded, Hook: true})
-			return r.ask(r.t.Context(), runtimecontract.ReloadPath, hooked)
-		}},
+		{"and a build after it are both served", []string{"recorded", "build"}, "recorded"},
+		{"and a save that fails after it too", []string{"recorded", "fails"}, "recorded"},
+		{"and one with its hook after it too", []string{"recorded", "hook"}, "recorded"},
+		{"for another save and then for the recorded one", []string{"other", "recorded"}, "recorded"},
+		{"that finds as many waiting as can be staged", []string{"recorded", "recorded", "recorded", "recorded", "other"}, "other"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			installs, end := hold(t)
-			recorded := overlay(source(waiting, app("recorded"), false))
+			installs := filepath.Join(t.TempDir(), "installs")
+			t.Setenv("INSTALLS", installs)
+			recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n", app("recorded"), false))
 			held := map[string][]byte{}
-			source := digest.FromBytes(recorded).String()
+			source, fails := save(held, recorded), save(held, overlay(source("one", "raise SystemExit(1)", false)))
 			tagged(held, "session", source, recorded)
-			registry := repository(t, held)
-			r := run(t, registry("session"))
-			r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
-			waits := wait(t, r, 2, func(ctx context.Context, asked []byte) string {
-				return r.ask(ctx, runtimecontract.ReloadPath, reload(digest.FromBytes(asked).String(), false))
-			}, recorded)
-			time.AfterFunc(300*time.Millisecond, end)
-			if reply := test.ask(r, held, source); !strings.HasPrefix(reply, "200 ") {
-				t.Errorf("answered %q", reply)
+			hook, _ := json.Marshal(runtimecontract.Reload{Source: source, Hook: true})
+			requests := map[string]struct {
+				path   string
+				body   []byte
+				answer string
+			}{
+				"recorded": {runtimecontract.ReloadPath, reload(source, false), "200 "},
+				"other":    {runtimecontract.ReloadPath, reload(save(held, other), false), "200 "},
+				"hook":     {runtimecontract.ReloadPath, hook, "200 "},
+				"fails":    {runtimecontract.ReloadPath, reload(fails, false), `500 {"error":"application exited`},
+				"build":    {runtimecontract.BuildPath, build(source, runtimecontract.Build{}), "200 "},
 			}
-			for range 2 {
-				if reply := <-waits; !strings.HasPrefix(reply, "200 ") {
-					t.Errorf("who waited for the recorded app was answered %q", reply)
+			r := run(t, repository(t, held)("session"))
+			r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
+			replies := make([]chan string, len(test.asked))
+			for i, asked := range test.asked {
+				replies[i] = make(chan string, 1)
+				go func() { replies[i] <- r.ask(during(t, 15*time.Second), requests[asked].path, requests[asked].body) }()
+				// They come one after another. The return's own overlay is staged too.
+				r.wait("the request to be staged", func() bool { return len(r.staged()) == min(i+1, 4)+1 })
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err := os.WriteFile(installs+".end", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for i, asked := range test.asked {
+				if reply := <-replies[i]; !strings.HasPrefix(reply, requests[asked].answer) {
+					t.Errorf("%s was answered %q", asked, reply)
 				}
 			}
-			r.serves("recorded")
+			r.poll(test.serves)
+			if test.serves == "other" {
+				return
+			}
+			// The pod starts from it next time too.
+			holding.Lock()
+			defer holding.Unlock()
+			if tag := string(held["manifests/session"]); !strings.Contains(tag, source) {
+				t.Errorf("recorded %s", tag)
+			}
 		})
 	}
-	t.Run("for the overlay it is bringing back fails with it", func(t *testing.T) {
-		installs, end := hold(t)
-		broken := overlay(source(waiting+"echo no such package\nexit 3\n", app("recorded"), false))
-		r, ask := returning(t, broken)
-		r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
-		waits := wait(t, r, 5, ask, broken)
-		end()
-		for range 5 {
-			if reply := <-waits; !strings.HasPrefix(reply, `500 {"error":"the install`) || !strings.Contains(reply, "no such package") {
-				t.Errorf("answered %q", reply)
-			}
-		}
-		if ran := at(installs); ran != "x\n" {
-			t.Errorf("installs %q", ran)
-		}
-	})
 	t.Run("follows a tool that hangs once the return's time is up", func(t *testing.T) {
 		limit := returnLimit
 		returnLimit = time.Second
@@ -1080,6 +1075,38 @@ func TestAPodOutlastsItsRegistry(t *testing.T) {
 }
 
 // TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
+func TestASaveNeedsNothingOfThePodsOwnToken(t *testing.T) {
+	held := map[string][]byte{}
+	recorded := save(held, overlay(source("one", app("recorded"), false)))
+	var refused atomic.Bool
+	fetching := make(chan struct{}, 1)
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if refused.Load() && r.Header.Get("Authorization") == "Bearer pull" && strings.HasSuffix(r.URL.Path, "/blobs/"+recorded) {
+			select {
+			case fetching <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(300 * time.Millisecond):
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	r.post(runtimecontract.ReloadPath, reload(recorded, false), http.StatusOK, "uv sync\n")
+	refused.Store(true)
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", "raise SystemExit(1)", false))), false), http.StatusInternalServerError, "")
+	<-fetching
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if reply := r.ask(ctx, runtimecontract.ReloadPath, reload(recorded, false)); !strings.HasPrefix(reply, "200 ") {
+		t.Fatalf("reload: %s", reply)
+	}
+	r.serves("recorded")
+}
+
 func TestWhoeverWaitsIsAnswered(t *testing.T) {
 	held := map[string][]byte{}
 	next := save(held, overlay(source("one", app("next"), false)))
@@ -1090,7 +1117,7 @@ func TestWhoeverWaitsIsAnswered(t *testing.T) {
 		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, installs) }()
 		r.wait("the install", func() bool { return r.holds("half-installed") != "nothing" })
 		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, waits) }()
-		r.wait("the second overlay to be staged", func() bool { return len(r.staged()) == 1 })
+		r.wait("the second overlay to be staged", func() bool { return len(r.staged()) == 2 })
 		return replies
 	}
 	t.Run("because it is stopped", func(t *testing.T) {
