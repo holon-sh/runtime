@@ -304,7 +304,9 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			find = s.front
 		}
-		s.forward(w, r, find)
+		if !mcp || r.Method != http.MethodPost || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
+			s.forward(w, r, find)
+		}
 		return
 	}
 	a := s.ask(r)
@@ -327,6 +329,9 @@ func (s *supervisor) front() *child {
 
 // forward has the child that find returns answer r.
 func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func() *child) {
+	// Unless told otherwise, the server closes r's body as soon as an answer begins. A proxy that has yet to see the body
+	// end takes that for a failure, and cuts the answer short.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	if c := s.await(r.Context(), find); c != nil {
 		c.ServeHTTP(w, r)
 		return
