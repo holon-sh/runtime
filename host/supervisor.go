@@ -476,6 +476,11 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 		failed, exited := errors.AsType[*exec.ExitError](err)
 		if err != nil && !exited {
 			s.held.torn = true
+			// No result goes back of a command that was cut short or killed, so the end of what it printed does.
+			var printed tail
+			_, _ = printed.Write(stdout.Bytes())
+			_, _ = printed.Write([]byte(stderr.String()))
+			reply.Output = printed.String()
 			return fmt.Errorf("the run command: %w", err)
 		}
 		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}

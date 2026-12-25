@@ -55,6 +55,8 @@ func (s *supervisor) finish(ctx context.Context, phase string, argv []string, st
 	before := begin(phase)
 	passed, err := start(command, stdout, stderr)
 	if err != nil {
+		// Nothing writes to stdout or stderr once a step has failed, whose caller may read them then.
+		passed()
 		return err
 	}
 	err = command.Wait()
