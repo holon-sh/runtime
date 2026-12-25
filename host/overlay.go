@@ -63,12 +63,23 @@ type entry struct {
 	held string
 }
 
-// staged is an overlay unpacked beside the source directory, with the recipe of its project.
-type staged struct {
+// unpacked is an overlay in a directory of its own beside the source directory.
+type unpacked struct {
 	overlay ocispec.Descriptor
-	profile recipe.Profile
 	dir     string
 	entries map[string]entry
+	// implied are the directories among entries that the overlay does not name itself, but only something in them.
+	implied map[string]bool
+	// removed are the paths that the overlay takes away, with all below them, from the one that it lies over.
+	removed map[string]bool
+}
+
+// staged is the overlay of a save or a build, with the recipe of its project.
+type staged struct {
+	unpacked
+	// base is the overlay that a save lies over, if it does. The entries are those of both.
+	base    ocispec.Descriptor
+	profile recipe.Profile
 	steps   recipe.Recipe
 	// install is the key of what the overlay's install produces.
 	install digest.Digest
@@ -77,47 +88,29 @@ type staged struct {
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
-// stage unpacks overlay source of repository into a directory of its own beside the source directory, and reads its
-// recipe there. Nothing the app runs from changes and no other request is held up, so an overlay that is refused
-// costs nothing. The caller removes the directory.
-func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, source string, profile recipe.Profile) (_ *staged, err error) {
-	dir, err := os.MkdirTemp(s.beside(), "next-")
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUnusable, err)
+// stage unpacks the overlay of repository that asked names into a directory of its own beside the source directory, and
+// reads its recipe there. One that lies over a base makes the directory that a whole overlay of the same files makes, and
+// nothing after this can tell them apart. Nothing the app runs from changes and no other request is held up, so an
+// overlay that is refused costs nothing. The caller removes the directory.
+func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, profile recipe.Profile) (_ *staged, err error) {
+	next := &staged{profile: profile}
+	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != ""); err != nil {
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
-			_ = remove(dir)
+			_ = remove(next.dir)
 		}
 	}()
-	root, err := os.OpenRoot(dir)
+	root, err := os.OpenRoot(next.dir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnusable, err)
 	}
 	defer func() { _ = root.Close() }()
-	described, blob, err := repository.Blobs().FetchReference(ctx, source)
-	if errors.Is(err, errdef.ErrNotFound) {
-		return nil, fault{errors.New("the app's repository holds no such source"), http.StatusNotFound}
-	}
-	if err != nil {
-		return nil, fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
-	}
-	defer func() { _ = blob.Close() }()
-	next := &staged{overlay: described, profile: profile, dir: dir, entries: map[string]entry{}}
-	// Bytes that are not the ones the digest names say nothing about the overlay: that is the registry's fault, or
-	// the network's, and not the caller's.
-	verified := content.NewVerifyReader(blob, described)
-	unpacked := next.unpack(root, verified)
-	if _, err = io.Copy(io.Discard, verified); err == nil {
-		err = verified.Verify()
-	}
-	switch {
-	case errors.Is(unpacked, syscall.ENOSPC):
-		return nil, fmt.Errorf("%w: %w", errUnusable, unpacked)
-	case err != nil:
-		return nil, fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
-	case unpacked != nil:
-		return nil, fault{fmt.Errorf("unpack source: %w", unpacked), http.StatusBadRequest}
+	if asked.Base != "" {
+		if err = s.complete(ctx, repository, next, root, asked.Base); err != nil {
+			return nil, err
+		}
 	}
 	for _, name := range s.seeded {
 		if _, held := next.entries[name]; held {
@@ -133,7 +126,77 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, s
 	return next, nil
 }
 
-func (next *staged) unpack(root *os.Root, overlay io.Reader) error {
+// complete adds to next, whose directory is root, what its overlay leaves of the base named. The pod keeps the last base
+// that a save lay over for those to come. They copy its files, because the app's tools can write to whatever a save
+// brings. A request over another base fetches that one itself, so that none waits for what another fetches.
+func (s *supervisor) complete(ctx context.Context, repository *remote.Repository, next *staged, root *os.Root, named string) error {
+	s.basing.RLock()
+	if s.base.overlay.Digest.String() == named {
+		defer s.basing.RUnlock()
+		next.base = s.base.overlay
+		return next.fill(root, s.base)
+	}
+	s.basing.RUnlock()
+	base, err := s.fetch(ctx, repository, "base", named, false)
+	if err != nil {
+		return err
+	}
+	next.base = base.overlay
+	err = next.fill(root, base)
+	// Nobody copies from the one before by the time this has the lock, nor starts to after.
+	s.basing.Lock()
+	base, s.base = s.base, base
+	s.basing.Unlock()
+	_ = remove(base.dir)
+	return err
+}
+
+// fetch unpacks the overlay named of repository into a directory of its own beside the source directory. What it is to
+// the request, a source or a base, tells the errors apart. Only one that lies over another can hold whiteouts.
+func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, what, named string, over bool) (_ unpacked, err error) {
+	dir, err := os.MkdirTemp(s.beside(), what+"-")
+	if err != nil {
+		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, err)
+	}
+	defer func() {
+		if err != nil {
+			_ = remove(dir)
+		}
+	}()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, err)
+	}
+	defer func() { _ = root.Close() }()
+	described, blob, err := repository.Blobs().FetchReference(ctx, named)
+	if errors.Is(err, errdef.ErrNotFound) {
+		return unpacked{}, fault{fmt.Errorf("the app's repository holds no such %s", what), http.StatusNotFound}
+	}
+	if err != nil {
+		return unpacked{}, fault{fmt.Errorf("fetch %s: %w", what, err), http.StatusBadGateway}
+	}
+	defer func() { _ = blob.Close() }()
+	described.MediaType = runtimecontract.OverlayMediaType
+	next := unpacked{overlay: described, dir: dir, entries: map[string]entry{}, implied: map[string]bool{}, removed: map[string]bool{}}
+	// Bytes that are not the ones the digest names say nothing about the overlay: that is the registry's fault, or
+	// the network's, and not the caller's.
+	verified := content.NewVerifyReader(blob, described)
+	refused := next.unpack(root, verified, over)
+	if _, err = io.Copy(io.Discard, verified); err == nil {
+		err = verified.Verify()
+	}
+	switch {
+	case errors.Is(refused, syscall.ENOSPC):
+		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, refused)
+	case err != nil:
+		return unpacked{}, fault{fmt.Errorf("fetch %s: %w", what, err), http.StatusBadGateway}
+	case refused != nil:
+		return unpacked{}, fault{fmt.Errorf("unpack %s: %w", what, refused), http.StatusBadRequest}
+	}
+	return next, nil
+}
+
+func (u *unpacked) unpack(root *os.Root, overlay io.Reader, over bool) error {
 	decoder, err := zstd.NewReader(overlay, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
 		return err
@@ -151,48 +214,107 @@ func (next *staged) unpack(root *os.Root, overlay io.Reader) error {
 		if !filepath.IsLocal(name) {
 			return fmt.Errorf("%q is outside the source", header.Name)
 		}
-		// A path's directories come with it.
-		dir := filepath.Dir(name)
-		if header.Typeflag == tar.TypeDir {
-			dir = name
-		}
-		for at := dir; at != "."; at = filepath.Dir(at) {
-			there, held := next.entries[at]
-			if held && !there.mode.IsDir() {
-				return fmt.Errorf("%q is in %s, which is not a directory", header.Name, at)
-			}
-			if !held {
-				next.entries[at] = entry{mode: fs.ModeDir | 0o755}
-			}
-		}
-		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return err
+		dir, last := filepath.Split(name)
+		if removed, whiteout := strings.CutPrefix(last, runtimecontract.WhiteoutPrefix); over && whiteout {
+			u.removed[dir+removed] = true
+			continue
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if name != "." {
-				next.entries[name] = entry{mode: fs.ModeDir | perm | 0o700}
+				err = u.put(root, name, entry{mode: fs.ModeDir | perm | 0o700}, nil)
 			}
 		case tar.TypeReg:
-			file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-			if err != nil {
-				return err
-			}
 			sum := digest.SHA256.Digester()
-			_, err = io.Copy(io.MultiWriter(file, sum.Hash()), archive)
-			if err = errors.Join(err, file.Chmod(perm), file.Close()); err != nil {
-				return err
-			}
-			next.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
+			err = u.put(root, name, entry{mode: perm}, io.TeeReader(archive, sum.Hash()))
+			// The digest is of what put has read by now.
+			u.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
 		case tar.TypeSymlink:
-			if err := root.Symlink(header.Linkname, name); err != nil {
-				return err
-			}
-			next.entries[name] = entry{mode: fs.ModeSymlink, held: header.Linkname}
+			err = u.put(root, name, entry{mode: fs.ModeSymlink, held: header.Linkname}, nil)
 		default:
-			return fmt.Errorf("unsupported entry %q", header.Name)
+			err = fmt.Errorf("unsupported entry %q", header.Name)
+		}
+		if err != nil {
+			return err
 		}
 	}
+}
+
+// put has u hold brought at name, in its directory, which is root. The bytes of a file come from content.
+func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Reader) error {
+	// A path's directories come with it.
+	dir := filepath.Dir(name)
+	if brought.mode.IsDir() {
+		dir = name
+	}
+	for at := dir; at != "."; at = filepath.Dir(at) {
+		there, held := u.entries[at]
+		if held && !there.mode.IsDir() {
+			return fmt.Errorf("%q is in %s, which is not a directory", name, at)
+		}
+		if !held {
+			u.entries[at], u.implied[at] = entry{mode: fs.ModeDir | 0o755}, true
+		}
+	}
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	switch brought.mode.Type() {
+	case fs.ModeDir:
+		delete(u.implied, name)
+	case fs.ModeSymlink:
+		if err := root.Symlink(brought.held, name); err != nil {
+			return err
+		}
+	default:
+		file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, brought.mode)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(file, content)
+		if err = errors.Join(err, file.Chmod(brought.mode), file.Close()); err != nil {
+			return err
+		}
+	}
+	u.entries[name] = brought
+	return nil
+}
+
+// fill puts into u, whose directory is root, what base holds and u neither replaces nor removes. A directory that base
+// does not name comes with what is left in it, and not without.
+func (u *unpacked) fill(root *os.Root, base unpacked) error {
+	for name, below := range base.entries {
+		if base.implied[name] || u.hides(name, below) {
+			continue
+		}
+		var file *os.File
+		var err error
+		if below.mode.IsRegular() {
+			file, err = os.Open(filepath.Join(base.dir, name))
+		}
+		if err == nil {
+			err = u.put(root, name, below, file)
+			_ = file.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: copy the base: %w", errUnusable, err)
+		}
+	}
+	return nil
+}
+
+// hides reports whether u replaces or removes below, which the overlay under it holds at name. A directory that u only
+// has something in is still the one below.
+func (u *unpacked) hides(name string, below entry) bool {
+	if _, held := u.entries[name]; held && !(u.implied[name] && below.mode.IsDir()) {
+		return true
+	}
+	for at := name; at != "."; at = filepath.Dir(at) {
+		if there, held := u.entries[at]; u.removed[at] || held && !there.mode.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // apply makes the source directory hold next's overlay, or its project alone for an install, beside what the app's tools
@@ -647,12 +769,15 @@ func (s *supervisor) layer(w io.Writer, kept []string, upper bool) (digest.Diges
 	return uncompressed.Digest(), err
 }
 
-// record tags overlay as the one this pod runs for reload, which is what the pod starts from next time.
-func record(ctx context.Context, repository *remote.Repository, tag string, overlay ocispec.Descriptor, reload runtimecontract.Reload) error {
-	overlay.MediaType = runtimecontract.OverlayMediaType
+// record tags next as what this pod runs for reload, which is what the pod starts from next time.
+func record(ctx context.Context, repository *remote.Repository, tag string, next *staged, reload runtimecontract.Reload) error {
+	layers := []ocispec.Descriptor{next.overlay}
+	if reload.Base != "" {
+		layers = []ocispec.Descriptor{next.base, next.overlay}
+	}
 	manifest := ocispec.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
-		ArtifactType: runtimecontract.OverlayMediaType, Config: ocispec.DescriptorEmptyJSON, Layers: []ocispec.Descriptor{overlay},
+		ArtifactType: runtimecontract.OverlayMediaType, Config: ocispec.DescriptorEmptyJSON, Layers: layers,
 		Annotations: map[string]string{ocispec.AnnotationCreated: time.Now().UTC().Format(time.RFC3339)},
 	}
 	if reload.Page {
@@ -673,7 +798,7 @@ func record(ctx context.Context, repository *remote.Repository, tag string, over
 	return err
 }
 
-// recorded reads the overlay tagged in repository, or nothing if none is.
+// recorded reads what is tagged in repository, an overlay or one over another, or nothing if nothing is.
 func recorded(ctx context.Context, repository *remote.Repository, tag string) (*runtimecontract.Reload, error) {
 	_, document, err := oras.FetchBytes(ctx, repository, tag, oras.DefaultFetchBytesOptions)
 	var manifest ocispec.Manifest
@@ -682,11 +807,16 @@ func recorded(ctx context.Context, repository *remote.Repository, tag string) (*
 		return nil, nil
 	case err != nil:
 		return nil, err
-	case json.Unmarshal(document, &manifest) != nil || len(manifest.Layers) != 1 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()):
+	case json.Unmarshal(document, &manifest) != nil || len(manifest.Layers) == 0 || len(manifest.Layers) > 2 ||
+		slices.ContainsFunc(manifest.Layers, func(layer ocispec.Descriptor) bool { return !protocol.ValidDigest(layer.Digest.String()) }):
 		return nil, errors.New("the tag names no overlay")
 	}
-	return &runtimecontract.Reload{
-		Source: manifest.Layers[0].Digest.String(),
-		Page:   manifest.Annotations[runtimecontract.PageAnnotation] == "true", Mount: manifest.Annotations[runtimecontract.MountAnnotation],
-	}, nil
+	back := &runtimecontract.Reload{
+		Page: manifest.Annotations[runtimecontract.PageAnnotation] == "true", Mount: manifest.Annotations[runtimecontract.MountAnnotation],
+	}
+	if len(manifest.Layers) == 2 {
+		back.Base = manifest.Layers[0].Digest.String()
+	}
+	back.Source = manifest.Layers[len(manifest.Layers)-1].Digest.String()
+	return back, nil
 }
