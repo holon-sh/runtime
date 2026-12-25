@@ -34,7 +34,7 @@ var errCut = errors.New("cut short")
 // step that failed: a reload goes on from what one left, as in a working directory, but a build must not ship it.
 func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Writer) error {
 	for _, argv := range commands {
-		if s.back != nil && s.wanted(*s.back) {
+		if s.back != nil && s.wanted() {
 			return errGaveWay
 		}
 		if err := s.finish(ctx, argv, output, output); err != nil {
