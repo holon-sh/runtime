@@ -336,8 +336,6 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	var output tail
 	err := s.prepare(ctx, ctx, next, asked.Page, false, &output)
 	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
-		// Pruning takes the install apart, so no later request goes on from it.
-		s.held.torn = true
 		err = s.run(ctx, ctx, next.steps.Prune, &output)
 	}
 	if err != nil {
