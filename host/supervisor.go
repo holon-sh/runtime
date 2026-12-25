@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -30,17 +31,20 @@ const (
 )
 
 type supervisor struct {
-	root   string
-	client *http.Client
-	// app is the running app, which requests are proxied to.
-	app atomic.Pointer[child]
-	// idle says that the pod does nothing until it is asked, so that no app is coming unless a request waits. The loop
-	// alone changes it.
+	root string
+	// client reaches the registry and the children, and control the page server's socket.
+	client, control *http.Client
+	// app is the running app, and page the running development server of its page. Requests are proxied to them.
+	app, page atomic.Pointer[child]
+	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
+	paged atomic.Bool
+	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
+	// loop alone changes it.
 	idle atomic.Bool
 	// staging has room for the overlays that may lie beside the source directory at once.
 	staging chan struct{}
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
-	// the app, and the fields below. waiting counts those that it has yet to take.
+	// the children, and the fields below. waiting counts those that it has yet to take.
 	asked   chan *job
 	waiting atomic.Int32
 	held    tree
@@ -102,7 +106,9 @@ var (
 )
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
-// the app's own. The app starts from the overlay this pod's session recorded, or else from the first reload.
+// the app's own. The app starts from the overlay this pod's session recorded, or else from the first reload. Where a
+// reload says at which path browsers load the app's page, Run can start the page's development server beside the app,
+// and proxies the requests for the page to that.
 func Run(ctx context.Context) error {
 	root := os.Getenv(reloadDirEnv)
 	if !filepath.IsAbs(root) {
@@ -110,7 +116,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, staging: make(chan struct{}, 4), asked: make(chan *job)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
 	seeded, err := os.ReadDir(os.Getenv(seedEnv))
 	if err != nil {
 		return err
@@ -140,8 +146,14 @@ func Run(ctx context.Context) error {
 	closing, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = server.Shutdown(closing)
-	s.app.Swap(nil).stop()
+	s.stop()
 	return err
+}
+
+// stop leaves no child running.
+func (s *supervisor) stop() {
+	s.app.Swap(nil).stop()
+	s.page.Swap(nil).stop()
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -253,7 +265,7 @@ func (s *supervisor) unasked(ctx context.Context, step func(context.Context) err
 
 // do answers a request whose overlay is staged, and reports whether that overlay's app runs. A reload that starts it is
 // recorded before it is answered, by the pod and in the pod's one order of things, so the record and the pod never name
-// different overlays. An app that already runs was recorded when it started.
+// different overlays. One that already runs was recorded then.
 func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) {
 	var a answer
 	repository := s.repository(asked.place, asked.place.Repository, asked.token)
@@ -262,7 +274,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		a.err = asked.ctx.Err()
 	case asked.build != nil:
 		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
-	case app != nil && app.running == asked.reload:
+	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
@@ -271,7 +283,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload.Page); err != nil {
+		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload); err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
 			s.app.Swap(nil).stop()
 		}
@@ -287,12 +299,12 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
-		if app := s.await(r.Context()); app != nil {
-			app.ServeHTTP(w, r)
-			return
+		find := s.app.Load
+		mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
+		if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			find = s.front
 		}
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
+		s.forward(w, r, find)
 		return
 	}
 	a := s.ask(r)
@@ -305,14 +317,32 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// await returns the running app. Without one it waits for the app that the loop is bringing, and returns nothing once
-// none is coming or ctx ends.
-func (s *supervisor) await(ctx context.Context) *child {
-	// The loop stores the app it brought before it is idle, and is no longer idle before it takes who waits, so this
+// front returns the running child that serves the page.
+func (s *supervisor) front() *child {
+	if s.paged.Load() {
+		return s.page.Load()
+	}
+	return s.app.Load()
+}
+
+// forward has the child that find returns answer r.
+func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func() *child) {
+	if c := s.await(r.Context(), find); c != nil {
+		c.ServeHTTP(w, r)
+		return
+	}
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
+}
+
+// await returns the running child that find returns. Without one it waits for the child that the loop is bringing, and
+// returns nothing once none is coming or ctx ends.
+func (s *supervisor) await(ctx context.Context, find func() *child) *child {
+	// The loop stores the child it brought before it is idle, and is no longer idle before it takes who waits, so this
 	// reads the three in the other order.
 	for coming := true; ; coming = s.waiting.Load() != 0 || !s.idle.Load() {
-		if app := s.app.Load(); app != nil || !coming {
-			return app
+		if c := find(); c != nil || !coming {
+			return c
 		}
 		select {
 		case <-ctx.Done():
@@ -376,19 +406,26 @@ func (s *supervisor) ask(r *http.Request) answer {
 	}
 }
 
-// reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections.
-// An overlay whose install or build fails, or whose app does not start, leaves no app, and the loop then returns to
-// the overlay the pod recorded. The app's hook runs only where asked, which the pod's own return never does.
+// reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections,
+// or has the app run on where prepare leaves it running. An overlay whose install or build fails, or whose app or page
+// server does not start, leaves no app, and the loop then returns to the overlay the pod recorded. The app's hook runs
+// only where asked, which the pod's own return never does.
 func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, asked.Page, asked.Hook, &output)
+	err := s.prepare(ctx, next, asked, &output)
+	asked.Hook = false
 	if err == nil {
 		reply.Output = output.String()
+		if app := s.app.Load(); app != nil {
+			app.running = asked
+			return nil
+		}
 		err = s.unasked(ctx, func(ctx context.Context) error {
-			return s.launch(ctx, runtimecontract.Reload{Source: asked.Source, Page: asked.Page}, next.steps.Start, &output)
+			return s.launch(ctx, asked, next.steps.Start, &output)
 		})
 	}
 	if err != nil {
+		s.app.Swap(nil).stop()
 		reply.Output = output.String()
 	}
 	return err
@@ -398,7 +435,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 // an image and runs a command there. It leaves no app.
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, asked.Page, false, &output)
+	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
 	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
 		err = s.run(ctx, next.steps.Prune, &output)
 	}
@@ -436,14 +473,24 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 // comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
 // seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
 // that starting there would only repeat the install before.
-func (s *supervisor) prepare(ctx context.Context, next *staged, page, hook bool, output io.Writer) error {
-	s.app.Swap(nil).stop()
+//
+// Where the page has a development server, that takes the place of the page's build, and runs on until an install
+// replaces it. The app then runs on too, and no step is due, if the page is all that changed.
+func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) error {
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(next)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
 	due := fresh || !resumed && (next.steps.Open || next.install != s.held.installed)
+	changes, app := since(s.held.entries, next.entries), s.app.Load()
+	// A build that resumes finds no child running, since what it goes on from is a build too.
+	if due {
+		s.stop()
+	} else if asked.Hook || !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
+		s.app.Swap(nil).stop()
+	}
 	if !fresh && !resumed {
 		if err := s.apply(next, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
+			s.stop()
 			fresh, due = true, true
 		}
 	}
@@ -478,12 +525,18 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, page, hook bool,
 	}
 	s.held.entries = next.entries
 	_ = remove(next.dir)
+	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
+		return err
+	}
+	if s.app.Load() != nil {
+		return nil
+	}
 	var after [][]string
-	if page {
+	if asked.Page && !s.paged.Load() {
 		after = append(after, next.steps.Build...)
 	}
 	after = append(after, next.steps.Compile...)
-	if hook && next.steps.Hook != nil {
+	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
 	return s.run(ctx, after, output)
