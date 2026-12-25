@@ -379,11 +379,11 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 // prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
 // due: the install when what decides it changed, or cannot be known without installing, then the page's build where
 // asked, the server's, and the hook where asked. The directory is a working directory, which the app's tools go on
-// from. It starts from the seed again for the other profile, for a build whose install is another one than the build
-// before it left there, and after a step that left nothing to go on from.
+// from. It starts from the seed again for the other profile, for a build of another source, and after a step that left
+// nothing to go on from.
 func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hook bool, output io.Writer) error {
 	s.app.Swap(nil).stop()
-	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && s.held.installed != next.install
+	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && s.held.source != next.overlay.Digest
 	if !fresh {
 		if err := s.apply(next); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
@@ -397,7 +397,7 @@ func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hoo
 		}
 	}
 	due := next.installs(s.held)
-	s.held = tree{profile: next.profile, entries: next.entries, installed: s.held.installed}
+	s.held = tree{source: next.overlay.Digest, profile: next.profile, entries: next.entries, installed: s.held.installed}
 	if due {
 		s.held.installed = ""
 		if err := s.run(ctx, tools, next.steps.Install, output); err != nil {

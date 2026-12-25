@@ -35,6 +35,7 @@ import (
 
 // tree is what the source directory holds: an overlay's files, and beside them what the app's tools made there.
 type tree struct {
+	source  digest.Digest
 	profile recipe.Profile
 	// entries are the paths the overlay brought, and what it brought there.
 	entries map[string]entry

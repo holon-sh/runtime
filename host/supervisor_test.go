@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -50,19 +53,16 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
 }
 
 // tools stand in for the development image's toolchains. Each prints how it was called and leaves what the real one
-// leaves: uv a virtual environment whose python starts the server from a process of its own, npm its modules and the
-// page. uv fails on a lockfile that says so.
+// leaves: uv a virtual environment whose python starts the server from a process of its own, npm its modules, a mark
+// in the lockfile and the page, and go the server. An install first runs a uv.lock that is a script, and the page's
+// build ends with the script page, if there is one.
 var tools = map[string]string{
 	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
 	"uv": `#!/bin/sh
 echo "uv $*"
-if grep -q unknown uv.lock; then python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'; exit 3; fi
 case "$*" in *--locked*) epoch=0;; *) epoch=unset;; esac
 test "${SOURCE_DATE_EPOCH-unset}" = "$epoch" || exit 4
-if grep -q daemon uv.lock; then setsid sleep 600 > /dev/null 2>&1 & fi
-if grep -q straggler uv.lock; then (sleep 1; echo late > finished-late) > /dev/null 2>&1 & fi
-if grep -q slow uv.lock; then echo half > half-installed; sleep 600; fi
-if grep -q special uv.lock; then mkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("lib/socket")'; fi
+case $(head -n 1 uv.lock) in '#!'*) sh uv.lock || exit;; esac
 mkdir -p .venv/bin lib && cp uv.lock .venv/installed && stat -c %Y pyproject.toml > .venv/stamped && printf tool > lib/tool && chmod 755 lib/tool && ln -sfn lib/tool tool
 cat > .venv/bin/python <<'EOF'
 #!/bin/sh
@@ -72,8 +72,30 @@ exec python3 -c "import subprocess, sys; raise SystemExit(subprocess.run(['pytho
 EOF
 chmod 755 .venv/bin/python
 `,
-	"npm": "#!/bin/sh\necho \"npm $*\"\ncase $1 in install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null || true;; run) mkdir -p dist && echo page > dist/index.html;; esac\n",
+	"npm": `#!/bin/sh
+echo "npm $*"
+case $1 in
+install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null; ! test -f package-lock.json || echo installed >> package-lock.json;;
+run) mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
+esac
+`,
+	"go": `#!/bin/sh
+echo "go $1"
+mkdir -p .holon && { echo '#!/usr/bin/env python3'; cat server.go; } > .holon/server && chmod 755 .holon/server
+`,
 }
+
+// These locks are of installs that go wrong, or that leave something behind.
+const (
+	unknown = `#!/bin/sh
+python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'
+exit 3
+`
+	daemon    = "#!/bin/sh\nsetsid sleep 600 > /dev/null 2>&1 &\n"
+	straggler = "#!/bin/sh\n(sleep 1; echo late > finished-late) > /dev/null 2>&1 &\n"
+	slow      = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
+	special   = "#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n"
+)
 
 // source is a Python project locked to lock that serves main, with a page to build if page.
 func source(lock, main string, page bool) map[string]string {
@@ -84,7 +106,8 @@ func source(lock, main string, page bool) map[string]string {
 	return files
 }
 
-// overlay packs files, of which one whose content starts with "-> " is a link to what follows.
+// overlay packs files, of which one whose content starts with "-> " is a link to what follows, and one that starts with
+// "#!" is executable.
 func overlay(files map[string]string) []byte {
 	var compressed bytes.Buffer
 	encoder, _ := zstd.NewWriter(&compressed)
@@ -94,7 +117,11 @@ func overlay(files map[string]string) []byte {
 			_ = archive.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target})
 			continue
 		}
-		_ = archive.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(files[name]))})
+		mode := int64(0o644)
+		if strings.HasPrefix(files[name], "#!") {
+			mode = 0o755
+		}
+		_ = archive.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(files[name]))})
 		_, _ = archive.Write([]byte(files[name]))
 	}
 	_, _ = archive.Close(), encoder.Close()
@@ -126,6 +153,8 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 		case r.Method == http.MethodPost && name == "blobs/uploads":
 			w.Header().Set("Location", "/upload?_state=started")
 			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut && manifest && slices.ContainsFunc(named(data), func(blob string) bool { return held["blobs/"+blob] == nil }):
+			http.Error(w, "the manifest names a blob this repository lacks", http.StatusBadRequest)
 		case r.Method == http.MethodPut && manifest && path.Dir(name) == "manifests":
 			held[name], held["manifests/"+digest.FromBytes(data).String()] = data, data
 			w.WriteHeader(http.StatusCreated)
@@ -149,6 +178,27 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 	return func(tag string) runtimecontract.OverlayRecord {
 		return runtimecontract.OverlayRecord{Registry: registry.URL, Repository: "holon/app", Tag: tag, Token: "pull"}
 	}
+}
+
+// named returns the digests of the blobs that an image's manifest names.
+func named(document []byte) []string {
+	var manifest ocispec.Manifest
+	_ = json.Unmarshal(document, &manifest)
+	blobs := []string{manifest.Config.Digest.String()}
+	for _, layer := range manifest.Layers {
+		blobs = append(blobs, layer.Digest.String())
+	}
+	return blobs
+}
+
+// behind returns record with its registry behind handle, which hands to the registry what it does not answer itself.
+func behind(t *testing.T, record runtimecontract.OverlayRecord, handle func(w http.ResponseWriter, r *http.Request, registry http.Handler)) runtimecontract.OverlayRecord {
+	target, _ := url.Parse(record.Registry)
+	registry := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handle(w, r, registry) }))
+	t.Cleanup(proxy.Close)
+	record.Registry = proxy.URL
+	return record
 }
 
 // holding guards what a registry holds: the pod reads it on its own after a request that left no app running.
@@ -260,24 +310,86 @@ type running struct {
 	t       *testing.T
 	address string
 	root    string
-	calls   string
+	seed    string
+	// stop ends the supervisor, and err is what it returned once exited is closed.
+	stop   context.CancelFunc
+	exited chan struct{}
+	err    error
 }
 
 // run starts the supervisor from record and returns once it listens.
 func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Helper()
 	r := setup(t, record)
-	var err error
-	exited := make(chan struct{})
+	ctx, stop := context.WithCancel(t.Context())
+	r.stop, r.exited = stop, make(chan struct{})
 	go func() {
-		err = Run(t.Context())
-		close(exited)
+		r.err = Run(ctx)
+		close(r.exited)
 	}()
-	t.Cleanup(func() { <-exited })
-	if dial(t.Context(), r.address, exited) != nil {
-		t.Fatalf("runtime exited: %v", err)
+	t.Cleanup(func() { stop(); <-r.exited })
+	if dial(t.Context(), r.address, r.exited) != nil {
+		t.Fatalf("runtime exited: %v", r.err)
 	}
 	return r
+}
+
+// exits fails the test unless the supervisor returns by itself, or after stop, within limit.
+func (r *running) exits(limit time.Duration) error {
+	r.t.Helper()
+	select {
+	case <-r.exited:
+		return r.err
+	case <-time.After(limit):
+		r.t.Fatalf("the supervisor still runs after %s", limit)
+		return nil
+	}
+}
+
+// within fails the test unless what do does takes less than limit.
+func (r *running) within(limit time.Duration, do func()) {
+	r.t.Helper()
+	began := time.Now()
+	if do(); time.Since(began) > limit {
+		r.t.Fatalf("took %s, want less than %s", time.Since(began), limit)
+	}
+}
+
+// wait returns once the test's own condition holds.
+func (r *running) wait(what string, holds func() bool) {
+	r.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !holds(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("%s: not within 20 s", what)
+		}
+	}
+}
+
+// holds returns what is at name in the source directory: the content of a file, "-> " and the target of a link,
+// "a directory", or "nothing".
+func (r *running) holds(name string) string {
+	return at(filepath.Join(r.root, name))
+}
+
+func at(path string) string {
+	there, err := os.Lstat(path)
+	switch {
+	case err != nil:
+		return "nothing"
+	case there.IsDir():
+		return "a directory"
+	case there.Mode().Type() == os.ModeSymlink:
+		target, _ := os.Readlink(path)
+		return "-> " + target
+	}
+	content, _ := os.ReadFile(path)
+	return string(content)
+}
+
+// staged returns the overlays that lie beside the source directory.
+func (r *running) staged() []string {
+	left, _ := filepath.Glob(filepath.Join(r.root+".staging", "*"))
+	return left
 }
 
 func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
@@ -302,7 +414,7 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Setenv("PORT", port)
 	t.Setenv(reloadDirEnv, root)
 	t.Setenv(runtimecontract.OverlayFileEnv, file)
-	return &running{t: t, address: address, root: root}
+	return &running{t: t, address: address, root: root, seed: seed}
 }
 
 func (r *running) send(method, path string, body []byte) (int, string) {
@@ -318,6 +430,22 @@ func (r *running) send(method, path string, body []byte) (int, string) {
 	defer func() { _ = response.Body.Close() }()
 	data, _ := io.ReadAll(response.Body)
 	return response.StatusCode, string(data)
+}
+
+// ask sends body to path until ctx ends, and returns the status and the reply, or how the request failed.
+func (r *running) ask(ctx context.Context, path string, body []byte) string {
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+path, bytes.NewReader(body))
+	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err.Error()
+	}
+	defer func() { _ = response.Body.Close() }()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		return err.Error()
+	}
+	return strconv.Itoa(response.StatusCode) + " " + string(data)
 }
 
 // post sends body to path and returns the reply, whose status and output must be as given, with an error unless it is
@@ -410,7 +538,7 @@ func TestReload(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(filepath.Dir(r.root), "escaped")); err == nil {
 			t.Fatalf("%s: wrote outside the source directory", name)
 		}
-		if left, _ := filepath.Glob(filepath.Join(r.root+".staging", "*")); len(left) != 0 {
+		if left := r.staged(); len(left) != 0 {
 			t.Fatalf("%s: left what it staged: %v", name, left)
 		}
 		r.serves("second")
@@ -418,7 +546,7 @@ func TestReload(t *testing.T) {
 
 	// A save that fails leaves the pod on the overlay it recorded, and a later one goes on from the working directory.
 	for range 2 {
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	}
 	r.poll("second")
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", app("renewed"), false))), false), http.StatusOK, "uv sync\n")
@@ -551,7 +679,7 @@ func TestBuild(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.root, "dist")); err == nil {
 		t.Fatal("what a build made is in the directory a reload runs from")
 	}
-	r.post(runtimecontract.BuildPath, build(project("unknown"), freeze), http.StatusInternalServerError, "no such package\n")
+	r.post(runtimecontract.BuildPath, build(project(unknown), freeze), http.StatusInternalServerError, "no such package\n")
 	r.poll("developed")
 	alone := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Run: check}), http.StatusOK, "")
 	if alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
@@ -565,7 +693,7 @@ func TestADeploymentBuildsInOnePod(t *testing.T) {
 	held := map[string][]byte{}
 	runtimeImage(t, held)
 	r := run(t, repository(t, held)("session"))
-	deployed := save(held, overlay(source("straggler", app("deployed"), true)))
+	deployed := save(held, overlay(source(straggler, app("deployed"), true)))
 	contract := r.post(runtimecontract.BuildPath, build(deployed, runtimecontract.Build{Run: []string{"cat", "finished-late"}}), http.StatusOK, "")
 	if contract.Ran == nil || contract.Ran.Stdout != "late\n" {
 		t.Fatalf("the install was over before what it started was: %+v", contract.Ran)
@@ -606,7 +734,7 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 		t.Fatalf("reply %+v", reply)
 	}
 	r.poll("recorded")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	r.poll("recorded")
 	if source, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() {
 		t.Fatalf("a save that failed was recorded: %s", source)
@@ -614,7 +742,7 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 
 	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
 	scripted := func(schema string) []byte {
-		files := source("daemon", app(schema), false)
+		files := source(daemon, app(schema), false)
 		files["package.json"], files["schema.json"] = `{"scripts":{"postinstall":"generate"}}`, schema
 		return reload(save(held, overlay(files)), false)
 	}
@@ -628,7 +756,7 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 	r.serves("second schema")
 
 	// A save that cannot be recorded is not kept: the pod and its record never name different overlays.
-	unrecorded := reload(save(held, overlay(source("daemon", app("unrecorded"), false))), false)
+	unrecorded := reload(save(held, overlay(source(daemon, app("unrecorded"), false))), false)
 	request, _ := http.NewRequest(http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(unrecorded))
 	request.Header.Set(runtimecontract.RegistryTokenHeader, "pull")
 	response, err := http.DefaultClient.Do(request)
@@ -639,12 +767,152 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 	r.poll("second schema")
 
 	// A request that is refused costs the pod's return to its record nothing, however many there are.
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	for range 20 {
 		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
 		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
 	}
 	r.poll("second schema")
+	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
+}
+
+// TestASaveWhoseRecordFails is of the registry's faults at the one moment that matters: the app runs, and the session's
+// tag is written.
+func TestASaveWhoseRecordFails(t *testing.T) {
+	held := map[string][]byte{}
+	const works, refuses, losesTheAnswer, hangs = 0, 1, 2, 3
+	var registryNow atomic.Int32
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/manifests/session") {
+			switch registryNow.Load() {
+			case refuses:
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			case losesTheAnswer:
+				registry.ServeHTTP(httptest.NewRecorder(), r)
+				panic(http.ErrAbortHandler)
+			case hangs:
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+				return
+			}
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	first, second, third := save(held, overlay(source("one", app("first"), false))), save(held, overlay(source("one", app("second"), false))), save(held, overlay(source("one", app("third"), false)))
+	r.post(runtimecontract.ReloadPath, reload(first, false), http.StatusOK, "uv sync\n")
+
+	// The save started, so nothing is wrong with it, and it can be sent again.
+	registryNow.Store(refuses)
+	r.post(runtimecontract.ReloadPath, reload(second, false), http.StatusBadGateway, "")
+	r.poll("first")
+	registryNow.Store(works)
+	r.post(runtimecontract.ReloadPath, reload(second, false), http.StatusOK, "")
+	r.serves("second")
+
+	// The tag names the save, whatever its caller was told, so the pod returns to it, and sending it again is no work.
+	registryNow.Store(losesTheAnswer)
+	r.post(runtimecontract.ReloadPath, reload(third, false), http.StatusBadGateway, "")
+	r.poll("third")
+	registryNow.Store(works)
+	app := r.pid()
+	r.post(runtimecontract.ReloadPath, reload(third, false), http.StatusOK, "")
+	if r.serves("third"); r.pid() != app {
+		t.Fatal("a save that already ran was started again")
+	}
+
+	registryNow.Store(hangs)
+	go r.ask(t.Context(), runtimecontract.ReloadPath, reload(first, false))
+	r.poll("first")
+	r.stop()
+	_ = r.exits(3 * time.Second)
+}
+
+func TestAHookRunsWhereAsked(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("one", app("hooked"), false)
+	files["hooks/pre-deploy"] = "#!/bin/sh\necho ran >> hooked\n"
+	saved := save(held, overlay(files))
+	r.post(runtimecontract.ReloadPath, reload(saved, false), http.StatusOK, "uv sync\n")
+	if hooked := r.holds("hooked"); hooked != "nothing" {
+		t.Fatalf("a hook nobody asked for: %s", hooked)
+	}
+	// Also when the overlay already runs.
+	asked, _ := json.Marshal(runtimecontract.Reload{Source: saved, Hook: true})
+	r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
+	r.serves("hooked")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", "raise SystemExit(4)", false))), false), http.StatusInternalServerError, "")
+	r.poll("hooked")
+	if hooked := r.holds("hooked"); hooked != "ran\n" {
+		t.Fatalf("the hook asked for once: %q", hooked)
+	}
+}
+
+func TestARequestDuringThePodsReturn(t *testing.T) {
+	recorded := overlay(source("#!/bin/sh\necho x >> installs\nsleep 1\n", `open("starts", "a").write("x\n")`+"\n"+app("recorded"), false))
+	other := overlay(source("one", app("other"), false))
+	for _, test := range []struct {
+		name, serves, installs, starts string
+		asked                          []byte
+	}{
+		{"for the overlay it is bringing back waits for it", "recorded", "x\n", "x\n", recorded},
+		{"for another one does not wait for its app", "other", "x\n", "nothing", other},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			held := map[string][]byte{}
+			tagged(held, "session", digest.FromBytes(recorded).String(), recorded)
+			r := run(t, repository(t, held)("session"))
+			r.wait("the pod's own install", func() bool { return r.holds("installs") != "nothing" })
+			if status, reply := r.send(http.MethodPost, runtimecontract.ReloadPath, reload(save(held, test.asked), false)); status != http.StatusOK {
+				t.Fatalf("reload: %d %s", status, reply)
+			}
+			r.serves(test.serves)
+			if installs, starts := r.holds("installs"), r.holds("starts"); installs != test.installs || starts != test.starts {
+				t.Fatalf("installs %q, starts %q", installs, starts)
+			}
+		})
+	}
+}
+
+// TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
+func TestWhoeverWaitsIsAnswered(t *testing.T) {
+	held := map[string][]byte{}
+	next := save(held, overlay(source("one", app("next"), false)))
+	installs, waits := reload(save(held, overlay(source(slow, app("slow"), false))), false), reload(next, false)
+	registry := repository(t, held)
+	both := func(r *running) (replies chan string) {
+		replies = make(chan string, 2)
+		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, installs) }()
+		r.wait("the install", func() bool { return r.holds("half-installed") != "nothing" })
+		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, waits) }()
+		r.wait("the second overlay to be staged", func() bool { return len(r.staged()) == 2 })
+		return replies
+	}
+	t.Run("because it is stopped", func(t *testing.T) {
+		r := run(t, registry("stopped"))
+		replies := both(r)
+		r.stop()
+		_ = r.exits(3 * time.Second)
+		for range 2 {
+			if reply := <-replies; !strings.HasPrefix(reply, `503 {"error":`) && !strings.HasPrefix(reply, `500 {"error":`) {
+				t.Fatalf("answered %q", reply)
+			}
+		}
+	})
+	t.Run("because the source directory is unusable", func(t *testing.T) {
+		r := run(t, registry("unusable"))
+		r.post(runtimecontract.ReloadPath, waits, http.StatusOK, "uv sync\n")
+		if err := os.RemoveAll(r.seed); err != nil {
+			t.Fatal(err)
+		}
+		if reply := r.ask(t.Context(), runtimecontract.BuildPath, build(next, runtimecontract.Build{})); !strings.HasPrefix(reply, `500 {"error":"the source directory is unusable`) {
+			t.Fatalf("answered %q", reply)
+		}
+		if err := r.exits(3 * time.Second); !errors.Is(err, errUnusable) {
+			t.Fatalf("Run = %v", err)
+		}
+	})
 }
 
 func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
@@ -692,12 +960,12 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	}
 
 	// What an install leaves running outside its process group does not hold the pod.
-	files["uv.lock"], files["server.py"] = "daemon", app("after a daemon")
+	files["uv.lock"], files["server.py"] = daemon, app("after a daemon")
 	post(files, "uv sync\n")
 	r.serves("after a daemon")
 
 	// An install that is cut short leaves nothing to go on from: the next start is from the seed.
-	files["uv.lock"] = "slow"
+	files["uv.lock"] = slow
 	slow := reload(save(held, overlay(files)), false)
 	ctx, cancel := context.WithCancel(t.Context())
 	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(slow))
@@ -726,7 +994,7 @@ func TestBuildFreezesWhatToolsLeave(t *testing.T) {
 	held := map[string][]byte{}
 	runtimeImage(t, held)
 	r := run(t, repository(t, held)("session"))
-	special := save(held, overlay(source("special", app("built"), false)))
+	special := save(held, overlay(source(special, app("built"), false)))
 	reply := r.post(runtimecontract.BuildPath, build(special, runtimecontract.Build{Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
 	_, _, _, kinds := frozen(t, r, held, reply.Image)
 	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
