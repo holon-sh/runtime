@@ -886,7 +886,7 @@ func TestWhoeverWaitsIsAnswered(t *testing.T) {
 		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, installs) }()
 		r.wait("the install", func() bool { return r.holds("half-installed") != "nothing" })
 		go func() { replies <- r.ask(r.t.Context(), runtimecontract.ReloadPath, waits) }()
-		r.wait("the second overlay to be staged", func() bool { return len(r.staged()) == 2 })
+		r.wait("the second overlay to be staged", func() bool { return len(r.staged()) == 1 })
 		return replies
 	}
 	t.Run("because it is stopped", func(t *testing.T) {

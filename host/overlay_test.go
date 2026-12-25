@@ -237,3 +237,111 @@ func TestStagedOverlaysAreBounded(t *testing.T) {
 	}
 	r.serves("served")
 }
+
+// TestABuildGoesOnFromTheInstallBeforeIt is of the two requests of a deployment, where the second installs again unless
+// that would come to the same.
+func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// run is the first build's command, and next what the second's overlay changes.
+		run      string
+		next     func(files map[string]string)
+		installs string
+		want     []string
+		unwanted []string
+	}{
+		{"what the first ran made things", "mkdir -p lib/cache .venv/__pycache__ made; echo x > made/x; echo x > lib/cache/x; ln -s made link", nil,
+			"x\n", []string{"/lib/tool"}, []string{"/made/", "/made/x", "/lib/cache/", "/.venv/__pycache__/", "/link"}},
+		{"the CLI packed other files of its own", "true", func(files map[string]string) {
+			delete(files, ".holon/check.json")
+			files["generated/types.ts"], files["holon/client.py"] = "", ""
+		}, "x\n", []string{"/generated/types.ts", "/holon/client.py"}, []string{"/.holon/", "/.holon/check.json"}},
+		{"a file of the project differs", "true", func(files map[string]string) { files["VERSION"] = "2" }, "x\nx\n", []string{"/VERSION"}, nil},
+		{"the project has another file", "true", func(files map[string]string) { files["extra"] = "" }, "x\nx\n", []string{"/extra"}, nil},
+		{"the project lacks a file", "true", func(files map[string]string) { delete(files, "VERSION") }, "x\nx\n", nil, []string{"/VERSION"}},
+		{"the first's command wrote to what the install left", "printf loot > lib/tool", nil, "x\nx\n", nil, nil},
+		{"and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
+		{"it removed something", "rm lib/tool", nil, "x\nx\n", []string{"/lib/tool"}, nil},
+		{"it changed a mode", "chmod 700 lib", nil, "x\nx\n", nil, nil},
+		{"it changed the project", "echo 2 > VERSION", nil, "x\nx\n", nil, nil},
+		{"it put a link in the place of a directory", "mv lib moved; ln -s moved lib", nil, "x\nx\n", []string{"/lib/", "/lib/tool"}, []string{"/moved/"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			installs := filepath.Join(t.TempDir(), "installs")
+			t.Setenv("INSTALLS", installs)
+			held := map[string][]byte{}
+			runtimeImage(t, held)
+			r := run(t, repository(t, held)("session"))
+			files := source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)
+			files["VERSION"], files[".holon/check.json"] = "1", "{}"
+			first := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Run: []string{"sh", "-c", test.run}}), http.StatusOK, "")
+			if first.Ran == nil || first.Ran.ExitCode != 0 {
+				t.Fatalf("%+v", first.Ran)
+			}
+			if test.next != nil {
+				test.next(files)
+			}
+			second := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Freeze: &runtimecontract.Freeze{}, Run: []string{"cat", "lib/tool", "VERSION"}}), http.StatusOK, "")
+			if ran := at(installs); ran != test.installs {
+				t.Errorf("installs %q, want %q", ran, test.installs)
+			}
+			if want := "tool" + files["VERSION"]; second.Ran == nil || second.Ran.Stdout != want {
+				t.Errorf("%+v, want %s", second.Ran, want)
+			}
+			_, _, layers, _ := frozen(t, r, held, second.Image)
+			names := slices.Concat(layers...)
+			for _, name := range test.want {
+				if !slices.Contains(names, name) {
+					t.Errorf("the image lacks %s", name)
+				}
+			}
+			for _, name := range test.unwanted {
+				if slices.Contains(names, name) {
+					t.Errorf("the image holds %s", name)
+				}
+			}
+		})
+	}
+}
+
+// TestAnInstallOfScriptsIsNotGoneOnFrom is of a project whose install runs scripts of its own, which may read anything.
+func TestAnInstallOfScriptsIsNotGoneOnFrom(t *testing.T) {
+	held := map[string][]byte{}
+	installs := filepath.Join(t.TempDir(), "installs")
+	t.Setenv("INSTALLS", installs)
+	r := run(t, repository(t, held)("session"))
+	files := source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)
+	files["package.json"] = `{"scripts":{"postinstall":"generate"}}`
+	built := save(held, overlay(files))
+	for range 2 {
+		r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Run: []string{"touch", "made"}}), http.StatusOK, "")
+	}
+	if ran := at(installs); ran != "x\nx\n" {
+		t.Fatalf("installs %q", ran)
+	}
+}
+
+// TestAChangeRightAfterAnInstallShows is of a write so soon after the scan that, on a volume with a coarse clock, the
+// file's change time is what it was.
+func TestAChangeRightAfterAnInstallShows(t *testing.T) {
+	s := &supervisor{root: filepath.Join(t.TempDir(), "source")}
+	path := filepath.Join(s.root, "file")
+	if err := errors.Join(os.Mkdir(s.beside(), 0o700), os.Mkdir(s.root, 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		if err := os.WriteFile(path, []byte("tool"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s.held.left = s.scan()
+		if !s.resume(new(staged)) {
+			t.Fatalf("%d: what did not change is taken for changed", i)
+		}
+		if err := os.WriteFile(path, []byte("loot"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if s.resume(new(staged)) {
+			t.Fatalf("%d: a change was missed", i)
+		}
+	}
+}

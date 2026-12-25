@@ -26,6 +26,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sys/unix"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
@@ -35,14 +36,27 @@ import (
 
 // tree is what the source directory holds: an overlay's files, and beside them what the app's tools made there.
 type tree struct {
-	source  digest.Digest
 	profile recipe.Profile
 	// entries are the paths the overlay brought, and what it brought there.
 	entries map[string]entry
 	// installed is the key of the install that last ran to its end there.
 	installed digest.Digest
+	// left is what a build's install left there, by path, and nil where that is not known.
+	left map[string]trace
 	// torn says that a step left the directory in no state to go on from.
 	torn bool
+}
+
+// trace tells what is at a path from anything put there later, and from the same file once it was changed: no process
+// can set a change time. A directory's is left out, because it is of its entries.
+type trace struct {
+	mode    uint32
+	inode   uint64
+	size    int64
+	changed unix.Timespec
+	// held is the content of a file that changed too shortly before it was traced for a later change to show in its
+	// change time.
+	held string
 }
 
 // entry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
@@ -251,6 +265,94 @@ func (s *supervisor) apply(next *staged) error {
 		}
 	}
 	return nil
+}
+
+// traceOf returns the trace of what is at path, with its content if that is asked for and it has any.
+func traceOf(path string, content bool) (trace, error) {
+	var there unix.Stat_t
+	if err := unix.Lstat(path, &there); err != nil {
+		return trace{}, err
+	}
+	t, kind := trace{mode: uint32(there.Mode), inode: there.Ino}, there.Mode&unix.S_IFMT
+	if kind != unix.S_IFDIR {
+		t.size, t.changed = there.Size, there.Ctim
+	}
+	if content && (kind == unix.S_IFREG || kind == unix.S_IFLNK) {
+		t.held = read(path).held
+	}
+	return t, nil
+}
+
+// scan traces every path in the source directory. It returns nothing if it cannot.
+func (s *supervisor) scan() map[string]trace {
+	// A file made now has the time that the volume's clock, which is coarse, gives to a change made now.
+	clock, err := os.CreateTemp(s.beside(), "clock-")
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = clock.Close(); _ = os.Remove(clock.Name()) }()
+	now, err := traceOf(clock.Name(), false)
+	left := map[string]trace{}
+	if err == nil {
+		err = filepath.WalkDir(s.root, func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			t, err := traceOf(path, false)
+			if err == nil && t.changed.Nano() >= now.changed.Nano() {
+				t, err = traceOf(path, true)
+			}
+			left[path] = t
+			return err
+		})
+	}
+	if err != nil {
+		return nil
+	}
+	return left
+}
+
+// madeByCLI are the directories of a project that the CLI fills when it packs an overlay, each time as it needs.
+var madeByCLI = []string{".holon", "generated", "holon"}
+
+// resume puts the source directory back to how the build before left it after its install, and reports whether next's
+// build can go on from there. It can where a build from the seed would come to the same: the install is the same and
+// runs none of the project's scripts, the project's own files are the same, and nothing the install left has changed
+// since. What was made since is removed. Otherwise the directory is left in no particular state.
+func (s *supervisor) resume(next *staged) bool {
+	if s.held.left == nil || next.installs(s.held) {
+		return false
+	}
+	alike := func(one, other map[string]entry) bool {
+		for name, brought := range one {
+			top, _, _ := strings.Cut(name, "/")
+			if there, both := other[name]; both && there != brought || !both && !slices.Contains(madeByCLI, top) {
+				return false
+			}
+		}
+		return true
+	}
+	if !alike(next.entries, s.held.entries) || !alike(s.held.entries, next.entries) {
+		return false
+	}
+	found := 0
+	return filepath.WalkDir(s.root, func(path string, there fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		left, held := s.held.left[path]
+		if !held {
+			if err := remove(path); err != nil || !there.IsDir() {
+				return err
+			}
+			return fs.SkipDir
+		}
+		found++
+		if now, err := traceOf(path, left.held != ""); err != nil || now != left {
+			return fmt.Errorf("%s changed: %w", path, err)
+		}
+		return nil
+	}) == nil && found == len(s.held.left)
 }
 
 // read returns the file or link at path as an overlay would hold it, or nothing if it cannot be read.

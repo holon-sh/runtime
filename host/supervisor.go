@@ -344,8 +344,8 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	var output tail
 	err := s.prepare(ctx, ctx, next, asked.Page, false, &output)
 	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
-		// Pruning takes the install apart, so a later request installs again.
-		s.held.installed = ""
+		// Pruning takes the install apart, so no later request goes on from it.
+		s.held.torn = true
 		err = s.run(ctx, ctx, next.steps.Prune, &output)
 	}
 	if err != nil {
@@ -378,12 +378,12 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 
 // prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
 // due: the install when what decides it changed, or cannot be known without installing, then the page's build where
-// asked, the server's, and the hook where asked. The directory is a working directory, which the app's tools go on
-// from. It starts from the seed again for the other profile, for a build of another source, and after a step that left
-// nothing to go on from.
+// asked, the server's, and the hook where asked. For reloads the directory is a working directory, which the app's tools
+// go on from. It starts from the seed again for the other profile, after a step that left nothing to go on from, and for
+// a build, unless resume finds that starting there would only repeat the install before.
 func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hook bool, output io.Writer) error {
 	s.app.Swap(nil).stop()
-	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && s.held.source != next.overlay.Digest
+	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && !s.resume(next)
 	if !fresh {
 		if err := s.apply(next); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
@@ -396,14 +396,19 @@ func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hoo
 			return fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
+	// The files there are links to the staged ones, whose removal shows as a change of them.
+	_ = remove(next.dir)
 	due := next.installs(s.held)
-	s.held = tree{source: next.overlay.Digest, profile: next.profile, entries: next.entries, installed: s.held.installed}
+	s.held = tree{profile: next.profile, entries: next.entries, installed: s.held.installed}
 	if due {
 		s.held.installed = ""
 		if err := s.run(ctx, tools, next.steps.Install, output); err != nil {
 			return err
 		}
 		s.held.installed = next.install
+	}
+	if next.profile == recipe.Deployment {
+		s.held.left = s.scan()
 	}
 	var after [][]string
 	if page {
