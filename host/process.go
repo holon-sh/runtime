@@ -105,26 +105,28 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 }
 
 // start starts command and passes what it prints on to stdout and stderr. The command writes to pipes of the
-// supervisor's, so its exit is known at once, whatever it left holding them. passed returns when all that was printed
-// before it was called is passed on, or five seconds later if stdout or stderr takes nothing more.
+// supervisor's: exec's own would keep Wait until the last process that holds them has ended. passed returns when all
+// that was printed is passed on. A process that outlives the command and still holds a pipe finds it closed soon after.
 func start(command *exec.Cmd, stdout, stderr io.Writer) (passed func(), err error) {
 	var passing sync.WaitGroup
 	var readers []*os.File
-	onto := func(to io.Writer) *os.File {
+	pipe := func(to io.Writer) *os.File {
 		reader, writer, failed := os.Pipe()
 		if failed != nil {
 			err = failed
 			return nil
 		}
 		readers = append(readers, reader)
-		passing.Add(1)
-		go pass(to, reader, passing.Done)
+		passing.Go(func() {
+			_, _ = io.Copy(to, reader)
+			_ = reader.Close()
+		})
 		return writer
 	}
-	out := onto(stdout)
+	out := pipe(stdout)
 	errs := out
 	if stderr != stdout {
-		errs = onto(stderr)
+		errs = pipe(stderr)
 	}
 	if err == nil {
 		command.Stdout, command.Stderr = out, errs
@@ -134,42 +136,10 @@ func start(command *exec.Cmd, stdout, stderr io.Writer) (passed func(), err erro
 	_ = errs.Close()
 	return func() {
 		for _, reader := range readers {
-			_ = reader.SetReadDeadline(time.Now())
+			_ = reader.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		}
-		done := make(chan struct{})
-		go func() { passing.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
+		passing.Wait()
 	}, err
-}
-
-// pass writes what comes through the pipe to to, until the pipe is closed or reader gets a deadline. At a deadline it
-// writes what the pipe holds then. What comes later is of a process that outlived the one that was started, which
-// must not block on a full pipe.
-func pass(to io.Writer, reader *os.File, passed func()) {
-	defer func() { _ = reader.Close() }()
-	// A pipe holds no more than this.
-	buffer := make([]byte, 64<<10)
-	for {
-		n, err := reader.Read(buffer)
-		_, _ = to.Write(buffer[:n])
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			_ = reader.SetReadDeadline(time.Time{})
-			if pipe, err := reader.SyscallConn(); err == nil {
-				_ = pipe.Read(func(fd uintptr) bool { n, _ = syscall.Read(int(fd), buffer); return true })
-				_, _ = to.Write(buffer[:max(n, 0)])
-			}
-			passed()
-			_, _ = io.Copy(io.Discard, reader)
-			return
-		}
-		if err != nil {
-			passed()
-			return
-		}
-	}
 }
 
 const tailBytes = 4 << 10
@@ -234,7 +204,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	if err := dial(ctx, address, c.done); err != nil {
 		c.stop()
 		if ctx.Err() != nil {
-			return fault{errors.New("application did not become ready"), http.StatusGatewayTimeout}
+			return errEnded
 		}
 		return fmt.Errorf("application exited before ready: %v", command.ProcessState)
 	}

@@ -828,11 +828,33 @@ func TestASaveWhoseRecordFails(t *testing.T) {
 	_ = r.exits(3 * time.Second)
 }
 
+// TestAnAppThatExitsIsNotStartedAgain is of one that has exited by the time its save is recorded.
+func TestAnAppThatExitsIsNotStartedAgain(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/manifests/session") {
+			time.Sleep(300 * time.Millisecond)
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	exiting := `import os, socket
+open("starts", "a").write("x\n")
+socket.create_server((os.environ["HOST"], int(os.environ["PORT"]))).accept()
+`
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", exiting, false))), false), http.StatusOK, "uv sync\n")
+	time.Sleep(500 * time.Millisecond)
+	if starts := r.holds("starts"); starts != "x\n" {
+		t.Fatalf("starts %q", starts)
+	}
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("next"), false))), false), http.StatusOK, "")
+	r.serves("next")
+}
+
 func TestAHookRunsWhereAsked(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	files := source("one", app("hooked"), false)
-	files["hooks/pre-deploy"] = "#!/bin/sh\necho ran >> hooked\n"
+	files["hooks/pre-deploy"] = "#!/bin/sh\necho ran >> hooked\n! test -e failing\n"
 	saved := save(held, overlay(files))
 	r.post(runtimecontract.ReloadPath, reload(saved, false), http.StatusOK, "uv sync\n")
 	if hooked := r.holds("hooked"); hooked != "nothing" {
@@ -847,6 +869,12 @@ func TestAHookRunsWhereAsked(t *testing.T) {
 	if hooked := r.holds("hooked"); hooked != "ran\n" {
 		t.Fatalf("the hook asked for once: %q", hooked)
 	}
+	// A hook that fails says nothing against the overlay, which started without it.
+	if err := os.WriteFile(filepath.Join(r.root, "failing"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.post(runtimecontract.ReloadPath, asked, http.StatusInternalServerError, "")
+	r.poll("hooked")
 }
 
 func TestARequestDuringThePodsReturn(t *testing.T) {

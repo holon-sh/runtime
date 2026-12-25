@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -44,8 +43,6 @@ type supervisor struct {
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
 	// of. It does not change.
 	seeded []string
-	// unstartable is the reload that last failed by itself. The pod does not return to it unasked.
-	unstartable runtimecontract.Reload
 }
 
 // job is a reload or a build that was asked for, with its overlay staged.
@@ -101,9 +98,6 @@ func Run(ctx context.Context) error {
 	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty()); err != nil {
 		return err
 	}
-	if _, err := where(); err != nil {
-		return err
-	}
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", ":"+cmp.Or(os.Getenv("PORT"), "3000"))
 	if err != nil {
 		return err
@@ -126,14 +120,15 @@ func Run(ctx context.Context) error {
 	return err
 }
 
-// loop is the one owner of the source directory and the app. It does what is asked, one request at a time, and
-// whenever nothing is asked and no app runs, it returns to the overlay the pod recorded. It ends with the server, or
-// over something it cannot put right in place: the container then starts again from nothing.
+// loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
+// after a request that left no app running, it returns to the overlay the pod recorded, once. An app that exits by
+// itself it leaves to the next request. It ends with the server, or over something it cannot put right in place: the
+// container then starts again from nothing.
 func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
-	for {
+	for started := false; ; {
 		var next *job
-		if s.app.Load() == nil {
-			var err error
+		var err error
+		if !started && s.app.Load() == nil {
 			if next, err = s.restore(ctx); err != nil {
 				return err
 			}
@@ -147,7 +142,7 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 				return ctx.Err()
 			}
 		}
-		if err := s.do(ctx, next); err != nil {
+		if started, err = s.do(ctx, next); err != nil {
 			return err
 		}
 	}
@@ -188,7 +183,7 @@ func (s *supervisor) restore(ctx context.Context) (*job, error) {
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
-		if recorded == nil || *recorded == s.unstartable {
+		if recorded == nil {
 			return nil
 		}
 		last.Store(recorded)
@@ -207,15 +202,15 @@ func (s *supervisor) restore(ctx context.Context) (*job, error) {
 	if errors.Is(err, errUnusable) || status(err) == http.StatusBadGateway {
 		return nil, fmt.Errorf("recorded overlay: %w", err)
 	}
-	s.unstartable = *last.Load()
 	fmt.Fprint(os.Stderr, reply.Output)
 	fmt.Fprintln(os.Stderr, "application did not start:", err)
 	return nil, nil
 }
 
-// do answers a request whose overlay is staged. A reload that starts is recorded before it is answered, by the pod
-// and in the pod's one order of things, so the record and the pod never name different overlays.
-func (s *supervisor) do(ctx context.Context, asked *job) error {
+// do answers a request whose overlay is staged, and reports whether it started that overlay's app. A reload that starts
+// is recorded before it is answered, by the pod and in the pod's one order of things, so the record and the pod never
+// name different overlays.
+func (s *supervisor) do(ctx context.Context, asked *job) (started bool, err error) {
 	var a answer
 	repository := s.repository(asked.place, asked.place.Repository, asked.token)
 	switch {
@@ -224,24 +219,22 @@ func (s *supervisor) do(ctx context.Context, asked *job) error {
 	case asked.build != nil:
 		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
 	default:
-		if a.err = s.reload(asked.ctx, asked.ctx, asked.next, asked.reload, &a.reply); a.err == nil {
-			s.unstartable = runtimecontract.Reload{}
-			// The app runs, whether or not who asked for it is still there.
-			recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-			if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload.Page); err != nil {
-				a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
-				s.app.Swap(nil).stop()
-			}
-			cancel()
-		} else if asked.ctx.Err() == nil {
-			s.unstartable = runtimecontract.Reload{Source: asked.reload.Source, Page: asked.reload.Page}
+		if a.err = s.reload(asked.ctx, asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
+			break
 		}
+		// The app runs, whether or not who asked for it is still there.
+		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
+		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload.Page); err != nil {
+			a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
+			s.app.Swap(nil).stop()
+		}
+		cancel()
 	}
 	asked.done <- a
 	if errors.Is(a.err, errUnusable) {
-		return a.err
+		return false, a.err
 	}
-	return nil
+	return a.err == nil && asked.build == nil, nil
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -260,7 +253,6 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := json.Marshal(a.reply)
 	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status(a.err))
 	_, _ = w.Write(data)
 }

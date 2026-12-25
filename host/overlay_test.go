@@ -2,6 +2,7 @@ package host
 
 import (
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -9,9 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -343,5 +346,29 @@ func TestAChangeRightAfterAnInstallShows(t *testing.T) {
 		if s.resume(new(staged)) {
 			t.Fatalf("%d: a change was missed", i)
 		}
+	}
+}
+
+// full is a registry whose blob ends in the error that a write to a full volume gives. Filling a volume takes root.
+type full struct{}
+
+func (f full) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{Request: r, StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: 1 << 20, Body: io.NopCloser(f)}, nil
+}
+
+func (f full) Read([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
+	s := &supervisor{root: filepath.Join(t.TempDir(), "source"), client: &http.Client{Transport: full{}}}
+	if err := os.Mkdir(s.beside(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	record := runtimecontract.OverlayRecord{Registry: "https://registry.example", Repository: "holon/app", Tag: "session", Token: "pull"}
+	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), "sha256:"+strings.Repeat("0", 64), recipe.Development)
+	if !errors.Is(err, errUnusable) || status(err) != http.StatusInternalServerError {
+		t.Fatalf("status %d: %v", status(err), err)
+	}
+	if left, _ := os.ReadDir(s.beside()); len(left) != 0 {
+		t.Fatalf("left what it staged: %v", left)
 	}
 }

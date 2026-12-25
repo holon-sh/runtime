@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
@@ -54,9 +55,6 @@ type trace struct {
 	inode   uint64
 	size    int64
 	changed unix.Timespec
-	// held is the content of a file that changed too shortly before it was traced for a later change to show in its
-	// change time.
-	held string
 }
 
 // entry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
@@ -87,34 +85,30 @@ func (s *supervisor) beside() string { return s.root + ".staging" }
 // stage unpacks overlay source of repository into a directory of its own beside the source directory, and reads its
 // recipe there. Nothing the app runs from changes and no other request is held up, so an overlay that is refused
 // costs nothing. The caller removes the directory.
-func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, source string, profile recipe.Profile) (*staged, error) {
+func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, source string, profile recipe.Profile) (_ *staged, err error) {
 	dir, err := os.MkdirTemp(s.beside(), "next-")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnusable, err)
 	}
-	next := &staged{profile: profile, dir: dir, entries: map[string]entry{}}
-	if err := s.fill(ctx, next, repository, source); err != nil {
-		_ = remove(dir)
-		return nil, err
-	}
-	return next, nil
-}
-
-func (s *supervisor) fill(ctx context.Context, next *staged, repository *remote.Repository, source string) error {
-	root, err := os.OpenRoot(next.dir)
+	defer func() {
+		if err != nil {
+			_ = remove(dir)
+		}
+	}()
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errUnusable, err)
+		return nil, fmt.Errorf("%w: %w", errUnusable, err)
 	}
 	defer func() { _ = root.Close() }()
 	described, blob, err := repository.Blobs().FetchReference(ctx, source)
 	if errors.Is(err, errdef.ErrNotFound) {
-		return fault{errors.New("the app's repository holds no such source"), http.StatusNotFound}
+		return nil, fault{errors.New("the app's repository holds no such source"), http.StatusNotFound}
 	}
 	if err != nil {
-		return fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
+		return nil, fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
 	}
 	defer func() { _ = blob.Close() }()
-	next.overlay = described
+	next := &staged{overlay: described, profile: profile, dir: dir, entries: map[string]entry{}}
 	// Bytes that are not the ones the digest names say nothing about the overlay: that is the registry's fault, or
 	// the network's, and not the caller's.
 	verified := content.NewVerifyReader(blob, described)
@@ -124,24 +118,24 @@ func (s *supervisor) fill(ctx context.Context, next *staged, repository *remote.
 	}
 	switch {
 	case errors.Is(unpacked, syscall.ENOSPC):
-		return fmt.Errorf("%w: %w", errUnusable, unpacked)
+		return nil, fmt.Errorf("%w: %w", errUnusable, unpacked)
 	case err != nil:
-		return fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
+		return nil, fault{fmt.Errorf("fetch source: %w", err), http.StatusBadGateway}
 	case unpacked != nil:
-		return fault{fmt.Errorf("unpack source: %w", unpacked), http.StatusBadRequest}
+		return nil, fault{fmt.Errorf("unpack source: %w", unpacked), http.StatusBadRequest}
 	}
 	for _, name := range s.seeded {
 		if _, held := next.entries[name]; held {
-			return fault{fmt.Errorf("the source holds %s, which is where the pod keeps its toolchains", name), http.StatusBadRequest}
+			return nil, fault{fmt.Errorf("the source holds %s, which is where the pod keeps its toolchains", name), http.StatusBadRequest}
 		}
 	}
 	if next.steps, err = recipe.Read(root.FS(), next.profile); err == nil {
-		next.install, err = installKey(root.FS(), next.steps, next.profile)
+		next.install, err = installKey(root.FS(), next.steps)
 	}
 	if err != nil {
-		return fault{err, http.StatusBadRequest}
+		return nil, fault{err, http.StatusBadRequest}
 	}
-	return nil
+	return next, nil
 }
 
 func (next *staged) unpack(root *os.Root, overlay io.Reader) error {
@@ -267,49 +261,44 @@ func (s *supervisor) apply(next *staged) error {
 	return nil
 }
 
-// traceOf returns the trace of what is at path, with its content if that is asked for and it has any.
-func traceOf(path string, content bool) (trace, error) {
+func traceOf(path string) (trace, error) {
 	var there unix.Stat_t
 	if err := unix.Lstat(path, &there); err != nil {
 		return trace{}, err
 	}
-	t, kind := trace{mode: uint32(there.Mode), inode: there.Ino}, there.Mode&unix.S_IFMT
-	if kind != unix.S_IFDIR {
+	t := trace{mode: uint32(there.Mode), inode: there.Ino}
+	if there.Mode&unix.S_IFMT != unix.S_IFDIR {
 		t.size, t.changed = there.Size, there.Ctim
-	}
-	if content && (kind == unix.S_IFREG || kind == unix.S_IFLNK) {
-		t.held = read(path).held
 	}
 	return t, nil
 }
 
 // scan traces every path in the source directory. It returns nothing if it cannot.
 func (s *supervisor) scan() map[string]trace {
-	// A file made now has the time that the volume's clock, which is coarse, gives to a change made now.
-	clock, err := os.CreateTemp(s.beside(), "clock-")
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = clock.Close(); _ = os.Remove(clock.Name()) }()
-	now, err := traceOf(clock.Name(), false)
-	left := map[string]trace{}
-	if err == nil {
-		err = filepath.WalkDir(s.root, func(path string, _ fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			t, err := traceOf(path, false)
-			if err == nil && t.changed.Nano() >= now.changed.Nano() {
-				t, err = traceOf(path, true)
-			}
-			left[path] = t
+	left, latest := map[string]trace{}, int64(0)
+	err := filepath.WalkDir(s.root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
 			return err
-		})
+		}
+		t, err := traceOf(path)
+		left[path], latest = t, max(latest, t.changed.Nano())
+		return err
+	})
+	// A volume's clock can be coarse, and a change now would then leave a file the change time it has. Once a new file
+	// is younger than all of them, it cannot.
+	for tries := 0; err == nil && tries < 100; tries++ {
+		clock, err := os.CreateTemp(s.beside(), "clock-")
+		if err != nil {
+			return nil
+		}
+		now, err := traceOf(clock.Name())
+		_, _ = clock.Close(), os.Remove(clock.Name())
+		if err == nil && now.changed.Nano() > latest {
+			return left
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if err != nil {
-		return nil
-	}
-	return left
+	return nil
 }
 
 // madeByCLI are the directories of a project that the CLI fills when it packs an overlay, each time as it needs.
@@ -348,7 +337,7 @@ func (s *supervisor) resume(next *staged) bool {
 			return fs.SkipDir
 		}
 		found++
-		if now, err := traceOf(path, left.held != ""); err != nil || now != left {
+		if now, err := traceOf(path); err != nil || now != left {
 			return fmt.Errorf("%s changed: %w", path, err)
 		}
 		return nil
@@ -388,11 +377,10 @@ func remove(name string) error {
 	return os.RemoveAll(name)
 }
 
-// installKey names what steps' install starts from: its commands, the profile they are for, and the bytes of the
-// files that decide their result.
-func installKey(source fs.FS, steps recipe.Recipe, profile recipe.Profile) (digest.Digest, error) {
+// installKey names what steps' install starts from: its commands, and the bytes of the files that decide their result.
+func installKey(source fs.FS, steps recipe.Recipe) (digest.Digest, error) {
 	key := digest.SHA256.Digester()
-	_ = json.NewEncoder(key.Hash()).Encode([]any{profile, steps.Install})
+	_ = json.NewEncoder(key.Hash()).Encode(steps.Install)
 	for _, name := range steps.Inputs {
 		data, err := fs.ReadFile(source, name)
 		if err != nil {
