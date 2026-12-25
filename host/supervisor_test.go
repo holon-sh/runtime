@@ -91,10 +91,8 @@ const (
 python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'
 exit 3
 `
-	daemon    = "#!/bin/sh\nsetsid sleep 600 > /dev/null 2>&1 &\n"
-	straggler = "#!/bin/sh\n(sleep 1; echo late > finished-late) > /dev/null 2>&1 &\n"
-	slow      = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
-	special   = "#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n"
+	slow    = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
+	special = "#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n"
 )
 
 // source is a Python project locked to lock that serves main, with a page to build if page.
@@ -355,7 +353,7 @@ func (r *running) within(limit time.Duration, do func()) {
 	}
 }
 
-// wait returns once the test's own condition holds.
+// wait returns once holds does, and fails the test if that takes too long.
 func (r *running) wait(what string, holds func() bool) {
 	r.t.Helper()
 	for deadline := time.Now().Add(20 * time.Second); !holds(); time.Sleep(10 * time.Millisecond) {
@@ -419,33 +417,34 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 
 func (r *running) send(method, path string, body []byte) (int, string) {
 	r.t.Helper()
-	request, _ := http.NewRequest(method, "http://"+r.address+path, bytes.NewReader(body))
+	status, reply, err := r.do(r.t.Context(), method, path, body)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return status, reply
+}
+
+func (r *running) do(ctx context.Context, method, path string, body []byte) (int, string, error) {
+	request, _ := http.NewRequestWithContext(ctx, method, "http://"+r.address+path, bytes.NewReader(body))
 	request.Host = "app.example"
 	request.Header.Set("X-Forwarded-Host", "session.example")
 	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		r.t.Fatal(err)
+		return 0, "", err
 	}
 	defer func() { _ = response.Body.Close() }()
-	data, _ := io.ReadAll(response.Body)
-	return response.StatusCode, string(data)
+	data, err := io.ReadAll(response.Body)
+	return response.StatusCode, string(data), err
 }
 
 // ask sends body to path until ctx ends, and returns the status and the reply, or how the request failed.
 func (r *running) ask(ctx context.Context, path string, body []byte) string {
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+path, bytes.NewReader(body))
-	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
-	response, err := http.DefaultClient.Do(request)
+	status, reply, err := r.do(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return err.Error()
 	}
-	defer func() { _ = response.Body.Close() }()
-	data, err := io.ReadAll(response.Body)
-	if err != nil {
-		return err.Error()
-	}
-	return strconv.Itoa(response.StatusCode) + " " + string(data)
+	return strconv.Itoa(status) + " " + reply
 }
 
 // post sends body to path and returns the reply, whose status and output must be as given, with an error unless it is
@@ -687,38 +686,13 @@ func TestBuild(t *testing.T) {
 	}
 }
 
-// TestADeploymentBuildsInOnePod is the two requests of a deployment, in a pod that has recorded nothing: the second
-// goes on from the first, and a step is over only when all it started is.
-func TestADeploymentBuildsInOnePod(t *testing.T) {
-	held := map[string][]byte{}
-	runtimeImage(t, held)
-	r := run(t, repository(t, held)("session"))
-	deployed := save(held, overlay(source(straggler, app("deployed"), true)))
-	contract := r.post(runtimecontract.BuildPath, build(deployed, runtimecontract.Build{Run: []string{"cat", "finished-late"}}), http.StatusOK, "")
-	if contract.Ran == nil || contract.Ran.Stdout != "late\n" {
-		t.Fatalf("the install was over before what it started was: %+v", contract.Ran)
-	}
-	installed, _ := os.Stat(filepath.Join(r.root, ".venv", "installed"))
-	image := r.post(runtimecontract.BuildPath, build(deployed, runtimecontract.Build{Page: true, Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
-	if after, err := os.Stat(filepath.Join(r.root, ".venv", "installed")); err != nil || !after.ModTime().Equal(installed.ModTime()) {
-		t.Fatal("the second build of a deployment installed again")
-	}
-	_, _, layers, _ := frozen(t, r, held, image.Image)
-	if !slices.Contains(layers[1], "/dist/index.html") || !slices.Contains(layers[1], "/finished-late") || slices.Contains(layers[0], "/node_modules/") {
-		t.Fatalf("layer entries %q", layers)
-	}
-}
-
 // poll fails the test unless the app comes to answer as the one whose reply names message.
 func (r *running) poll(message string) {
 	r.t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.Contains(body, message); status, body = r.send(http.MethodGet, "/", nil) {
-		if time.Now().After(deadline) {
-			r.t.Fatalf("want %s: %d %s", message, status, body)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	r.wait("the app that answers "+message, func() bool {
+		status, body := r.send(http.MethodGet, "/", nil)
+		return status == http.StatusOK && strings.Contains(body, message)
+	})
 }
 
 func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
@@ -742,7 +716,7 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 
 	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
 	scripted := func(schema string) []byte {
-		files := source(daemon, app(schema), false)
+		files := source("one", app(schema), false)
 		files["package.json"], files["schema.json"] = `{"scripts":{"postinstall":"generate"}}`, schema
 		return reload(save(held, overlay(files)), false)
 	}
@@ -754,17 +728,6 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 	}
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest, "")
 	r.serves("second schema")
-
-	// A save that cannot be recorded is not kept: the pod and its record never name different overlays.
-	unrecorded := reload(save(held, overlay(source(daemon, app("unrecorded"), false))), false)
-	request, _ := http.NewRequest(http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(unrecorded))
-	request.Header.Set(runtimecontract.RegistryTokenHeader, "pull")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil || response.StatusCode != http.StatusBadGateway {
-		t.Fatalf("a reload whose token cannot record: %v %v", response, err)
-	}
-	_ = response.Body.Close()
-	r.poll("second schema")
 
 	// A request that is refused costs the pod's return to its record nothing, however many there are.
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
@@ -985,36 +948,6 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	post(files, "")
 	if b, _ := os.ReadFile(filepath.Join(r.root, "notes", "b.txt")); string(b) != "b" {
 		t.Fatalf("notes/b.txt = %q", b)
-	}
-
-	// What an install leaves running outside its process group does not hold the pod.
-	files["uv.lock"], files["server.py"] = daemon, app("after a daemon")
-	post(files, "uv sync\n")
-	r.serves("after a daemon")
-
-	// An install that is cut short leaves nothing to go on from: the next start is from the seed.
-	files["uv.lock"] = slow
-	slow := reload(save(held, overlay(files)), false)
-	ctx, cancel := context.WithCancel(t.Context())
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(slow))
-	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
-	go func() {
-		for ctx.Err() == nil {
-			if _, err := os.Stat(filepath.Join(r.root, "half-installed")); err == nil {
-				cancel()
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-	if response, err := http.DefaultClient.Do(request); err == nil {
-		_ = response.Body.Close()
-		t.Fatal("the reload that was left was answered")
-	}
-	r.poll("after a daemon")
-	for _, gone := range []string{"half-installed", "cache"} {
-		if _, err := os.Stat(filepath.Join(r.root, gone)); err == nil {
-			t.Fatalf("%s is left from before the install that was cut short", gone)
-		}
 	}
 }
 

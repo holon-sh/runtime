@@ -106,13 +106,16 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	files := source("one", app("first"), true)
-	files["package-lock.json"] = "locked\n"
+	files["package-lock.json"], files["link"] = "locked\n", "-> server.py"
 	first := files["package.json"]
 	for _, manifest := range []string{first, `{"dependencies":{"another":"1.0.0"}}`, first} {
 		files["package.json"] = manifest
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
 		if lock := r.holds("package-lock.json"); lock != "locked\ninstalled\n" {
 			t.Fatalf("installed from another lockfile than the save's: %q", lock)
+		}
+		if link := r.holds("link"); link != "-> server.py" {
+			t.Fatalf("link %q", link)
 		}
 	}
 	// A save that installs nothing leaves the lockfile to the install before it.

@@ -85,12 +85,15 @@ func TestAStepEndsWithItsRequest(t *testing.T) {
 			r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("recorded"), false))), false), http.StatusOK, "uv sync\n")
 			ctx, leave := context.WithCancel(t.Context())
 			defer leave()
-			go r.ask(ctx, runtimecontract.ReloadPath, reload(save(held, overlay(source("#!/bin/sh\n"+test.install+"\n", app("next"), false))), false))
+			go r.ask(ctx, runtimecontract.ReloadPath, reload(save(held, overlay(source("#!/bin/sh\necho half > half-installed\n"+test.install+"\n", app("next"), false))), false))
 			r.wait("the install", func() bool { return process() != 0 })
 			leave()
 			r.within(4*time.Second, func() { r.poll("recorded") })
 			if alive(process()) {
 				t.Fatal("the install outlives its request")
+			}
+			if half := r.holds("half-installed"); half != "nothing" {
+				t.Fatal("the pod went on from an install that was cut short")
 			}
 		})
 	}
