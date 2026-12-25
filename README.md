@@ -1,7 +1,7 @@
 # runtime
 
 `docker buildx build --platform linux/amd64,linux/arm64 -f development/Dockerfile .` builds the development image: the
-runtime, Node 24, fnm, pnpm, and uv with Python 3.13 and 3.15.
+runtime, Go 1.27, Node 24, fnm, pnpm, and uv with Python 3.13 and 3.15.
 
 ## Community
 
