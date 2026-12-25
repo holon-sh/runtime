@@ -915,12 +915,15 @@ func TestARequestDuringThePodsReturn(t *testing.T) {
 		return ctx
 	}
 	t.Run("whose caller leaves costs it nothing", func(t *testing.T) {
-		r, ask := returning(t, overlay(source("#!/bin/sh\necho x >> installs\nsleep 1\n", app("recorded"), true)))
-		r.wait("the pod's own install", func() bool { return r.holds("installs") != "nothing" })
+		// Beside the source directory, which a return that starts over empties.
+		installs := filepath.Join(t.TempDir(), "installs")
+		t.Setenv("INSTALLS", installs)
+		r, ask := returning(t, overlay(source("#!/bin/sh\necho x >> $INSTALLS\nsleep 1\n", app("recorded"), true)))
+		r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
 		ask(briefly(t), other)
 		r.poll("recorded")
-		if installs := r.holds("installs"); installs != "x\n" {
-			t.Fatalf("installs %q", installs)
+		if ran := at(installs); ran != "x\n" {
+			t.Fatalf("installs %q", ran)
 		}
 	})
 	t.Run("replaces an app that never listens, whoever waits for that", func(t *testing.T) {
@@ -945,6 +948,7 @@ func TestARequestDuringThePodsReturn(t *testing.T) {
 		returnLimit = time.Second
 		t.Cleanup(func() { returnLimit = limit })
 		r, ask := returning(t, overlay(source(slow, app("recorded"), false)))
+		r.wait("the pod's own install", func() bool { return r.holds("half-installed") != "nothing" })
 		r.within(5*time.Second, func() {
 			if reply := ask(t.Context(), other); !strings.HasPrefix(reply, "200 ") {
 				t.Fatalf("reload: %s", reply)
