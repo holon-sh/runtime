@@ -9,6 +9,8 @@ ARG TARGETARCH
 ADD --checksum=sha256:4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599 https://github.com/Schniz/fnm/releases/download/v1.39.0/fnm-arm64.zip /fnm-arm64.zip
 ADD --checksum=sha256:7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224 https://github.com/Schniz/fnm/releases/download/v1.39.0/fnm-linux.zip /fnm-amd64.zip
 RUN unzip -q /fnm-$TARGETARCH.zip -d /out && chmod 0755 /out/fnm
+# The standard library, compiled as for a Go app. Of the flags of that build, only -trimpath matters to the compiler.
+RUN GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go install -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH std
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -34,11 +36,15 @@ USER 10001:10001
 ENTRYPOINT ["tini", "-g", "--"]
 
 # development is runtime with what builds an app: Go, uv, fnm, pnpm and the supervisor. Its tools keep their files on the
-# pod's volume, and install development dependencies too.
+# pod's volume, and install development dependencies too. The volume starts empty, and the first build of a Go app on it
+# would compile the standard library, so the image holds that compiled, and [GODEBUG] has Go read it from there.
+#
+# [GODEBUG]: https://pkg.go.dev/cmd/go#hdr-Compile_and_install_packages_and_dependencies
 FROM ${RUNTIME_IMAGE} AS development
 ARG RUNTIME_IMAGE
 USER root
 COPY --from=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 /usr/local/go /usr/local/go
+COPY --from=build /out/pkg /usr/local/go/pkg
 COPY --from=uv /uv /uvx /usr/local/bin/
 COPY --from=build /out/fnm /usr/local/bin/
 RUN npm install -g pnpm@10.34.9 && rm -rf /root/.npm /tmp/node-compile-cache /tmp/.npm
@@ -48,11 +54,13 @@ ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IM
     HOME=/app NODE_ENV= \
     FNM_DIR=/app/source/.toolchain/node FNM_MULTISHELL_PATH=/app/source/.toolchain/node/current FNM_VERSION_FILE_STRATEGY=recursive \
     UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 \
-    GOPATH=/app/.cache/go GOMODCACHE=/app/.cache/go/pkg/mod GOCACHE=/app/.cache/go-build GOTMPDIR=/app CGO_ENABLED=0 \
+    GOPATH=/app/.cache/go GOMODCACHE=/app/.cache/go/pkg/mod GOCACHE=/app/.cache/go-build GOTMPDIR=/app \
+    CGO_ENABLED=0 GODEBUG=installgoroot=all \
     npm_config_cache=/app/.cache/npm npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false \
     PATH=/usr/local/go/bin:$PATH
 RUN --mount=type=tmpfs,target=/app cp -a $HOLON_SOURCE_SEED $HOLON_RELOAD_DIR && cd $HOLON_RELOAD_DIR && fnm use --install-if-missing \
- && test "$(command -v node)" = $FNM_MULTISHELL_PATH/bin/node && test "$(command -v go)" = /usr/local/go/bin/go && go version
+ && test "$(command -v node)" = $FNM_MULTISHELL_PATH/bin/node && test "$(command -v go)" = /usr/local/go/bin/go \
+ && test "$(go list -trimpath -f '{{.Stale}}' std | sort -u)" = false
 COPY --from=build /out/holon-mcp-runtime /
 USER 10001:10001
 # tini is the pod's init: it reaps what an app or an install leaves behind when its process group is killed.
