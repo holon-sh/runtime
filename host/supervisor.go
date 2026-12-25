@@ -1,6 +1,7 @@
 package host
 
 import (
+	"archive/tar"
 	"bytes"
 	"cmp"
 	"context"
@@ -32,12 +33,14 @@ import (
 const reloadDirEnv = "HOLON_RELOAD_DIR"
 
 type supervisor struct {
-	root      string
-	client    *http.Client
-	turn      chan struct{}
-	app       atomic.Pointer[child]
-	record    runtimecontract.OverlayRecord
-	written   []string
+	root   string
+	client *http.Client
+	turn   chan struct{}
+	app    atomic.Pointer[child]
+	record runtimecontract.OverlayRecord
+	// source names what the source directory holds of the overlays, and is empty while that is unknown.
+	source    digest.Digest
+	written   map[string]bool
 	installed runtimecontract.Install
 }
 
@@ -87,17 +90,13 @@ func Run(ctx context.Context) error {
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && (r.URL.Path == runtimecontract.ReloadPath || r.URL.Path == runtimecontract.BuildPath) {
+	if handle := s.change(r); handle != nil {
 		select {
 		case s.turn <- struct{}{}:
 		case <-r.Context().Done():
 			return
 		}
 		defer func() { <-s.turn }()
-		handle := s.reload
-		if r.URL.Path == runtimecontract.BuildPath {
-			handle = s.build
-		}
 		var reply runtimecontract.BuildReply
 		status, err := handle(r, &reply)
 		if err != nil {
@@ -127,8 +126,24 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app.ServeHTTP(w, r)
 }
 
+// change returns what handles a request to change the app, one of which runs at a time, or nil for any other request.
+func (s *supervisor) change(r *http.Request) func(*http.Request, *runtimecontract.BuildReply) (int, error) {
+	if r.Method != http.MethodPost {
+		return nil
+	}
+	switch r.URL.Path {
+	case runtimecontract.ReloadPath:
+		return s.reload
+	case runtimecontract.SyncPath:
+		return s.sync
+	case runtimecontract.BuildPath:
+		return s.build
+	}
+	return nil
+}
+
 // reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
-// that does not start stays down until the next reload.
+// that does not start stays down until the next reload or sync.
 func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
 	overlay, err := os.CreateTemp(filepath.Dir(s.root), ".blob-*")
 	if err != nil {
@@ -140,21 +155,47 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 	if _, err := io.Copy(io.MultiWriter(overlay, digester.Hash()), r.Body); err != nil {
 		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
-	named := digester.Digest()
-	if app := s.app.Load(); app != nil && app.source == named {
-		return http.StatusOK, nil
+	if named := digester.Digest(); named != s.source {
+		s.app.Swap(nil).stop()
+		_, _ = overlay.Seek(0, io.SeekStart)
+		if err := s.unpack(overlay, named); err != nil {
+			return http.StatusBadRequest, err
+		}
 	}
-	s.app.Swap(nil).stop()
-	_, _ = overlay.Seek(0, io.SeekStart)
-	if err := s.unpack(overlay); err != nil {
-		return http.StatusBadRequest, err
+	return s.launch(r.Context(), reply)
+}
+
+// sync replaces the app as reload does, with the source that the posted overlay of changed files makes of the one held.
+func (s *supervisor) sync(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
+	overlay, err := decompress(r.Body)
+	if err != nil {
+		return http.StatusInternalServerError, err
 	}
-	return s.launch(r.Context(), named, reply)
+	defer overlay.Close()
+	archive := tar.NewReader(overlay)
+	change, err := readSync(archive)
+	if err != nil {
+		return http.StatusBadRequest, fmt.Errorf("read the sync: %w", err)
+	}
+	if source := digest.Digest(change.Source); source != s.source {
+		if s.source == "" || digest.Digest(change.Base) != s.source {
+			return http.StatusConflict, errors.New("the runtime does not hold the source that the sync changes")
+		}
+		if err := s.apply(archive, change.Removed, source); err != nil {
+			return http.StatusBadRequest, err
+		}
+		s.app.Swap(nil).stop()
+	}
+	return s.launch(r.Context(), reply)
 }
 
 var selectNode = [][]string{{"fnm", "use", "--install-if-missing"}}
 
-func (s *supervisor) launch(ctx context.Context, source digest.Digest, reply *runtimecontract.BuildReply) (int, error) {
+// launch starts the app from the source held, if there is one and the app does not run already.
+func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildReply) (int, error) {
+	if s.source == "" || s.app.Load() != nil {
+		return http.StatusOK, nil
+	}
 	var output tail
 	var plan runtimecontract.Plan
 	err := s.decode(runtimecontract.PlanFile, &plan)
@@ -178,7 +219,7 @@ func (s *supervisor) launch(ctx context.Context, source digest.Digest, reply *ru
 	}
 	target := &url.URL{Scheme: "http", Host: address}
 	running, cancel := context.WithCancel(context.Background())
-	c := &child{source: source, cancel: cancel, done: make(chan struct{})}
+	c := &child{cancel: cancel, done: make(chan struct{})}
 	command := s.command(running, plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
@@ -231,7 +272,7 @@ func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (
 	}
 	var plan runtimecontract.Plan
 	var build runtimecontract.Build
-	err := staged.unpack(r.Body)
+	err := staged.unpack(r.Body, "")
 	if err == nil {
 		err = errors.Join(staged.decode(runtimecontract.PlanFile, &plan), staged.decode(runtimecontract.BuildFile, &build))
 	}
@@ -239,7 +280,7 @@ func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (
 		return http.StatusBadRequest, err
 	}
 	s.app.Swap(nil).stop()
-	s.written, s.installed = staged.written, runtimecontract.Install{}
+	s.source, s.written, s.installed = "", staged.written, runtimecontract.Install{}
 	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
 		return http.StatusInternalServerError, err
 	}
@@ -305,7 +346,6 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 
 type child struct {
 	*httputil.ReverseProxy
-	source digest.Digest
 	cancel context.CancelFunc
 	done   chan struct{}
 }

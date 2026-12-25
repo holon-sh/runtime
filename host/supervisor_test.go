@@ -55,15 +55,27 @@ func source(install runtimecontract.Install, prepare [][]string, main string) ma
 }
 
 func overlay(files map[string]string) []byte {
+	return pack(slices.Sorted(maps.Keys(files)), files)
+}
+
+func pack(names []string, files map[string]string) []byte {
 	var compressed bytes.Buffer
 	encoder, _ := zstd.NewWriter(&compressed)
 	archive := tar.NewWriter(encoder)
-	for _, name := range slices.Sorted(maps.Keys(files)) {
+	for _, name := range names {
 		_ = archive.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(files[name]))})
 		_, _ = archive.Write([]byte(files[name]))
 	}
 	_, _ = archive.Close(), encoder.Close()
 	return compressed.Bytes()
+}
+
+// synced is the overlay of a sync that writes files.
+func synced(change runtimecontract.Sync, files map[string]string) []byte {
+	data, _ := json.Marshal(change)
+	entries := map[string]string{runtimecontract.SyncFile: string(data)}
+	maps.Copy(entries, files)
+	return pack(slices.Concat([]string{runtimecontract.SyncFile}, slices.Sorted(maps.Keys(files))), entries)
 }
 
 // repository serves what held has of holon/app, adds to it what is pushed, and returns the record of one of its tags.
@@ -201,6 +213,24 @@ func (r *running) waitFor(name string) {
 	}
 }
 
+// holds fails the test unless the source directory has exactly those of files whose contents are not empty.
+func (r *running) holds(files map[string]string) {
+	r.t.Helper()
+	for name, want := range files {
+		if data, err := os.ReadFile(filepath.Join(r.root, name)); string(data) != want || (err == nil) != (want != "") {
+			r.t.Fatalf("%s holds %q (%v), want %q", name, data, err, want)
+		}
+	}
+}
+
+// answers fails the test unless the app that serves is the one named message.
+func (r *running) answers(message string) {
+	r.t.Helper()
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.HasPrefix(body, `["`+message+`"`) {
+		r.t.Fatalf("the app answers %d %s, want %q", status, body, message)
+	}
+}
+
 func TestReload(t *testing.T) {
 	log, _ := os.Create(filepath.Join(t.TempDir(), "log"))
 	stdout, stderr := os.Stdout, os.Stderr
@@ -293,6 +323,94 @@ func TestRequestsWaitWhileTheAppIsReplaced(t *testing.T) {
 	}
 }
 
+func TestSync(t *testing.T) {
+	r := run(t, repository(t, nil)("session"))
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{}, nil), http.StatusOK, "")
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Source: "second"}, nil), http.StatusConflict, "")
+	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
+		t.Fatalf("with no source: %d", status)
+	}
+
+	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{"echo", "installed"}}}
+	prepare := [][]string{{"echo", "prepared"}}
+	files := source(install, prepare, app("first"))
+	files["old/"], files["old/module.py"], files["kept.py"] = "", "old", "kept"
+	reloaded := overlay(files)
+	base := digest.FromBytes(reloaded).String()
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusOK, "installed\nprepared\n")
+	first := r.pid()
+	for _, refused := range []runtimecontract.Sync{{}, {Base: "other", Source: "second", Removed: []string{"kept.py"}}} {
+		r.post(runtimecontract.SyncPath, synced(refused, map[string]string{"main.py": app("refused")}), http.StatusConflict, "")
+	}
+	r.post(runtimecontract.SyncPath, overlay(map[string]string{"main.py": app("refused")}), http.StatusBadRequest, "")
+	r.holds(map[string]string{"main.py": files["main.py"], "kept.py": "kept"})
+
+	second := synced(runtimecontract.Sync{Base: base, Source: "second", Removed: []string{"old/module.py", "never.py"}},
+		map[string]string{"main.py": app("second"), "new/module.py": "new"})
+	r.post(runtimecontract.SyncPath, second, http.StatusOK, "prepared\n")
+	r.answers("second")
+	r.holds(map[string]string{"old/module.py": "", "kept.py": "kept", "new/module.py": "new", runtimecontract.SyncFile: ""})
+	replaced := r.pid()
+	r.post(runtimecontract.SyncPath, second, http.StatusOK, "")
+	if first == replaced || r.pid() != replaced {
+		t.Fatalf("the app's process: %d, then %d, then %d after the same sync", first, replaced, r.pid())
+	}
+
+	broken := map[string]string{"main.py": "raise SystemExit(4)"}
+	for range 2 {
+		r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "second", Source: "broken"}, broken), http.StatusInternalServerError, "")
+	}
+	renewed := source(runtimecontract.Install{Inputs: "sha256:two", Commands: install.Commands}, prepare, app("renewed"))
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "broken", Source: "renewed"}, renewed), http.StatusOK, "installed\nprepared\n")
+	r.answers("renewed")
+
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "renewed", Source: "impossible"},
+		map[string]string{"extra.py": "extra", "main.py/below": "a file"}), http.StatusBadRequest, "")
+	for _, held := range []string{"renewed", "impossible"} {
+		r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: held, Source: "next"}, nil), http.StatusConflict, "")
+	}
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusOK, "installed\nprepared\n")
+	r.answers("first")
+	r.holds(map[string]string{"old/module.py": "old", "new/module.py": "", "extra.py": ""})
+}
+
+func TestSyncReplacesAFileInOneStep(t *testing.T) {
+	r := run(t, repository(t, nil)("session"))
+	files := source(runtimecontract.Install{}, nil, app("first"))
+	files["module.py"] = "old"
+	reloaded := overlay(files)
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusOK, "")
+
+	body, sent := io.Pipe()
+	replied := make(chan int, 1)
+	go func() {
+		status := 0
+		if response, err := http.Post("http://"+r.address+runtimecontract.SyncPath, runtimecontract.OverlayMediaType, body); err == nil {
+			_, status = response.Body.Close(), response.StatusCode
+		}
+		replied <- status
+	}()
+	encoder, _ := zstd.NewWriter(sent)
+	archive := tar.NewWriter(encoder)
+	change, _ := json.Marshal(runtimecontract.Sync{Base: digest.FromBytes(reloaded).String(), Source: "second"})
+	renewed := strings.Repeat("new", 1<<20)
+	_ = archive.WriteHeader(&tar.Header{Name: runtimecontract.SyncFile, Mode: 0o644, Size: int64(len(change))})
+	_, _ = archive.Write(change)
+	_ = archive.WriteHeader(&tar.Header{Name: "module.py", Mode: 0o644, Size: int64(len(renewed))})
+	_, _ = io.WriteString(archive, renewed[:len(renewed)/2])
+	_ = encoder.Flush()
+	time.Sleep(200 * time.Millisecond)
+	r.holds(map[string]string{"module.py": "old"})
+	_, _ = io.WriteString(archive, renewed[len(renewed)/2:])
+	if err := errors.Join(archive.Close(), encoder.Close(), sent.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if status := <-replied; status != http.StatusOK {
+		t.Fatalf("sync: %d", status)
+	}
+	r.holds(map[string]string{"module.py": renewed})
+}
+
 func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	held := map[string][]byte{}
 	record := repository(t, held)
@@ -308,9 +426,10 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	t.Run("its session's tag, which a reload of the same overlay leaves running", func(t *testing.T) {
 		r := run(t, record("recorded"))
 		r.post(runtimecontract.ReloadPath, recorded, http.StatusOK, "")
-		if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.Contains(body, "recorded") {
-			t.Fatalf("recorded source: %d %s", status, body)
-		}
+		r.answers("recorded")
+		change := runtimecontract.Sync{Base: digest.FromBytes(recorded).String(), Source: "changed"}
+		r.post(runtimecontract.SyncPath, synced(change, map[string]string{"main.py": app("changed")}), http.StatusOK, "prepared\n")
+		r.answers("changed")
 	})
 	for _, session := range []string{"tampered", "malformed"} {
 		t.Run(session, func(t *testing.T) {

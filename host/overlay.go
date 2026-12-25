@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -16,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -44,40 +47,101 @@ func (s *supervisor) boot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.unpack(bytes.NewReader(overlay)); err != nil {
+	if err := s.unpack(bytes.NewReader(overlay), manifest.Layers[0].Digest); err != nil {
 		return err
 	}
 	var reply runtimecontract.BuildReply
-	if _, err := s.launch(ctx, manifest.Layers[0].Digest, &reply); err != nil {
+	if _, err := s.launch(ctx, &reply); err != nil {
 		fmt.Fprint(os.Stderr, reply.Output)
 		fmt.Fprintln(os.Stderr, "application did not start:", err)
 	}
 	return nil
 }
 
-// unpack removes what the previous overlay wrote, keeping what the app made beside it, such as its installed
-// dependencies, and writes overlay into the source directory.
-func (s *supervisor) unpack(overlay io.Reader) error {
+// unpack removes what earlier overlays wrote, keeping what the app made beside it, such as its installed dependencies,
+// and writes overlay into the source directory, which then holds source.
+func (s *supervisor) unpack(overlay io.Reader, source digest.Digest) error {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	slices.Sort(s.written)
-	for _, name := range slices.Backward(s.written) {
-		_ = root.Remove(name)
-	}
-	s.written = nil
-	decoder, err := zstd.NewReader(overlay, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	s.source = ""
+	_ = remove(root, maps.Keys(s.written))
+	s.written = map[string]bool{}
+	decoder, err := decompress(overlay)
 	if err != nil {
 		return fmt.Errorf("unpack source: %w", err)
 	}
 	defer decoder.Close()
-	for archive := tar.NewReader(decoder); ; {
+	if err := s.extract(root, tar.NewReader(decoder)); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, overlay); err != nil {
+		return err
+	}
+	s.source = source
+	return nil
+}
+
+// readSync reads the entry that begins the overlay of a sync and says what the overlay changes.
+func readSync(archive *tar.Reader) (change runtimecontract.Sync, err error) {
+	header, err := archive.Next()
+	if err != nil {
+		return change, err
+	}
+	if header.Name != runtimecontract.SyncFile {
+		return change, fmt.Errorf("the first entry is %q instead of %q", header.Name, runtimecontract.SyncFile)
+	}
+	data, err := io.ReadAll(archive)
+	if err == nil {
+		err = protocol.DecodeJSONStrict(data, &change)
+	}
+	return change, err
+}
+
+// apply turns the source held into source: it deletes the files removed names and writes those left in archive. A
+// failure part way leaves neither source, so only a reload can follow.
+func (s *supervisor) apply(archive *tar.Reader, removed []string, source digest.Digest) error {
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	s.source = ""
+	if err := remove(root, slices.Values(removed)); err != nil {
+		return fmt.Errorf("remove source: %w", err)
+	}
+	for _, name := range removed {
+		delete(s.written, filepath.Clean(name))
+	}
+	if err := s.extract(root, archive); err != nil {
+		return err
+	}
+	s.source = source
+	return nil
+}
+
+func decompress(overlay io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(overlay, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+}
+
+// remove deletes the files and directories that names lists, except directories that still hold what the app made.
+func remove(root *os.Root, names iter.Seq[string]) (err error) {
+	for _, name := range slices.Backward(slices.Sorted(names)) {
+		if failure := root.Remove(name); !errors.Is(failure, fs.ErrNotExist) && !errors.Is(failure, syscall.ENOTEMPTY) {
+			err = errors.Join(err, failure)
+		}
+	}
+	return err
+}
+
+// extract writes the entries left in archive.
+func (s *supervisor) extract(root *os.Root, archive *tar.Reader) error {
+	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			_, err = io.Copy(io.Discard, overlay)
-			return err
+			return nil
 		}
 		if err == nil {
 			name := filepath.Clean(header.Name)
@@ -87,11 +151,7 @@ func (s *supervisor) unpack(overlay io.Reader) error {
 				case tar.TypeDir:
 					err = root.MkdirAll(name, perm|0o700)
 				case tar.TypeReg:
-					var file *os.File
-					if file, err = root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm); err == nil {
-						_, err = io.Copy(file, archive)
-						err = errors.Join(err, file.Close())
-					}
+					err = place(root, name, perm, archive)
 				case tar.TypeSymlink:
 					_ = root.RemoveAll(name)
 					err = root.Symlink(header.Linkname, name)
@@ -100,12 +160,32 @@ func (s *supervisor) unpack(overlay io.Reader) error {
 				}
 			}
 			if err == nil {
-				s.written = append(s.written, name)
+				s.written[name] = true
 				continue
 			}
 		}
 		return fmt.Errorf("unpack source: %w", err)
 	}
+}
+
+// incoming holds a file until it is complete. It is beside the plan, so a build does not freeze it.
+var incoming = path.Join(path.Dir(runtimecontract.PlanFile), "incoming")
+
+// place writes a file in one step, so that what runs in the source directory never reads half of it.
+func place(root *os.Root, name string, perm fs.FileMode, contents io.Reader) error {
+	_ = root.Remove(incoming)
+	if err := root.MkdirAll(path.Dir(incoming), 0o755); err != nil {
+		return err
+	}
+	file, err := root.OpenFile(incoming, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(file, contents)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return root.Rename(incoming, name)
 }
 
 const appUser = 10001
