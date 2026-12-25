@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -33,11 +34,14 @@ import (
 const reloadDirEnv = "HOLON_RELOAD_DIR"
 
 type supervisor struct {
-	root   string
-	client *http.Client
-	turn   chan struct{}
-	app    atomic.Pointer[child]
-	record runtimecontract.OverlayRecord
+	root            string
+	client, control *http.Client
+	record          runtimecontract.OverlayRecord
+	turn            chan struct{}
+	// app and page are the children that serve requests, and nil while they are down.
+	app, page atomic.Pointer[child]
+	// paged is the page of the plan that page serves, or nil when the app serves its page itself.
+	paged atomic.Pointer[runtimecontract.Page]
 	// source names what the source directory holds of the overlays, and is empty while that is unknown.
 	source    digest.Digest
 	written   map[string]bool
@@ -45,7 +49,8 @@ type supervisor struct {
 }
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
-// the app's own. The app starts from the overlay the platform recorded, or else from the first reload.
+// the app's own. The app starts from the overlay the platform recorded, or else from the first reload. When the app's
+// plan names a development server for its page, Run starts that too, and proxies to it the requests for the page.
 func Run(ctx context.Context) error {
 	root := os.Getenv(reloadDirEnv)
 	if !filepath.IsAbs(root) {
@@ -53,7 +58,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, turn: make(chan struct{}, 1)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), turn: make(chan struct{}, 1)}
 	// A writable volume outlives the container, and overlays from before this boot are of no use.
 	if err := s.empty(); err != nil {
 		return err
@@ -85,7 +90,7 @@ func Run(ctx context.Context) error {
 		}
 	}
 	_ = server.Close()
-	s.app.Swap(nil).stop()
+	s.stop()
 	return err
 }
 
@@ -107,23 +112,45 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
-	app := s.app.Load()
-	if app == nil {
-		// Whatever is replacing the app holds the turn until the new one accepts connections.
-		select {
-		case s.turn <- struct{}{}:
-			app = s.app.Load()
-			<-s.turn
-		case <-r.Context().Done():
-			return
-		}
+	find := s.app.Load
+	if reads := r.Method == http.MethodGet || r.Method == http.MethodHead; reads && r.URL.Path != "/mcp" && !strings.HasPrefix(r.URL.Path, "/mcp/") {
+		find = s.front
 	}
-	if app == nil {
+	s.forward(w, r, find)
+}
+
+// front returns the child that serves the page.
+func (s *supervisor) front() *child {
+	if s.paged.Load() != nil {
+		return s.page.Load()
+	}
+	return s.app.Load()
+}
+
+// forward has the child that find returns answer r.
+func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func() *child) {
+	c := s.await(r.Context(), find)
+	if c == nil {
 		w.Header().Set("Retry-After", "1")
-		http.Error(w, "Application is not running", http.StatusServiceUnavailable)
+		http.Error(w, "Not running until the next reload or sync starts it", http.StatusServiceUnavailable)
 		return
 	}
-	app.ServeHTTP(w, r)
+	c.ServeHTTP(w, r)
+}
+
+// await returns the child that find returns. Without one it first waits for the turn, which whatever is replacing the
+// child holds until the new one accepts connections.
+func (s *supervisor) await(ctx context.Context, find func() *child) *child {
+	if c := find(); c != nil {
+		return c
+	}
+	select {
+	case s.turn <- struct{}{}:
+		defer func() { <-s.turn }()
+		return find()
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // change returns what handles a request to change the app, one of which runs at a time, or nil for any other request.
@@ -156,16 +183,17 @@ func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) 
 		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
 	}
 	if named := digester.Digest(); named != s.source {
-		s.app.Swap(nil).stop()
+		s.stop()
 		_, _ = overlay.Seek(0, io.SeekStart)
 		if err := s.unpack(overlay, named); err != nil {
 			return http.StatusBadRequest, err
 		}
 	}
-	return s.launch(r.Context(), reply)
+	return s.launch(r.Context(), delta{}, reply)
 }
 
-// sync replaces the app as reload does, with the source that the posted overlay of changed files makes of the one held.
+// sync makes the source that the posted overlay of changed files makes of the one held, and replaces only what cannot
+// run on with it.
 func (s *supervisor) sync(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
 	overlay, err := decompress(r.Body)
 	if err != nil {
@@ -177,69 +205,102 @@ func (s *supervisor) sync(r *http.Request, reply *runtimecontract.BuildReply) (i
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("read the sync: %w", err)
 	}
+	var applied delta
 	if source := digest.Digest(change.Source); source != s.source {
 		if s.source == "" || digest.Digest(change.Base) != s.source {
 			return http.StatusConflict, errors.New("the runtime does not hold the source that the sync changes")
 		}
-		if err := s.apply(archive, change.Removed, source); err != nil {
+		if applied, err = s.apply(archive, change.Removed, source); err != nil {
 			return http.StatusBadRequest, err
 		}
-		s.app.Swap(nil).stop()
 	}
-	return s.launch(r.Context(), reply)
+	return s.launch(r.Context(), applied, reply)
 }
 
 var selectNode = [][]string{{"fnm", "use", "--install-if-missing"}}
 
-// launch starts the app from the source held, if there is one and the app does not run already.
-func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildReply) (int, error) {
-	if s.source == "" || s.app.Load() != nil {
+// launch installs what the source held needs, starts the page server, and builds and starts the app, in that order,
+// because a build may read what the page server writes when it starts. It replaces the children that applied outdates
+// and starts those that are down, so the next change does what a failure left undone.
+func (s *supervisor) launch(ctx context.Context, applied delta, reply *runtimecontract.BuildReply) (int, error) {
+	if s.source == "" {
 		return http.StatusOK, nil
 	}
-	var output tail
 	var plan runtimecontract.Plan
-	err := s.decode(runtimecontract.PlanFile, &plan)
+	if err := s.decode(runtimecontract.PlanFile, &plan); err != nil {
+		s.stop()
+		return http.StatusInternalServerError, fmt.Errorf("read the plan: %w", err)
+	}
 	plan.Install.Commands = slices.Concat(selectNode, plan.Install.Commands)
-	if err == nil && !reflect.DeepEqual(plan.Install, s.installed) {
+	app, page := outdated(plan, s.installed, s.paged.Load(), applied)
+	var ending *child
+	if app {
+		ending = s.app.Swap(nil)
+	}
+	if page || s.page.Load() != nil && s.tell(ctx, applied) != nil {
+		s.page.Swap(nil).stop()
+	}
+	s.paged.Store(plan.Page)
+	ending.stop()
+
+	var output tail
+	if !reflect.DeepEqual(plan.Install, s.installed) {
 		s.installed = runtimecontract.Install{}
-		if err = s.run(ctx, plan.Install.Commands, &output); err == nil {
-			s.installed = plan.Install
+		if err := s.run(ctx, plan.Install.Commands, &output); err != nil {
+			reply.Output = string(output)
+			return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
 		}
+		s.installed = plan.Install
 	}
+	var failed error
+	var said tail
+	if plan.Page != nil && s.page.Load() == nil {
+		said, failed = s.startPage(ctx, *plan.Page)
+	}
+	if s.app.Load() == nil {
+		err := s.run(ctx, plan.Prepare, &output)
+		if err != nil {
+			err = fmt.Errorf("the install or build failed: %w", err)
+		} else {
+			err = s.startApp(ctx, plan.Start)
+		}
+		failed = errors.Join(failed, err)
+	}
+	reply.Output = string(output) + string(said)
+	if failed != nil {
+		return http.StatusInternalServerError, failed
+	}
+	return http.StatusOK, nil
+}
+
+// outdated reports which children cannot run on after a change. The page server is told of changed files instead:
+//
+//	what changed                     app       page server
+//	the install                      replaced  replaced
+//	the page in the plan             replaced  replaced
+//	a file outside the page's paths  replaced  told
+//	a file in the page's paths       kept      told
+func outdated(plan runtimecontract.Plan, installed runtimecontract.Install, paged *runtimecontract.Page, applied delta) (app, page bool) {
+	if !reflect.DeepEqual(plan.Install, installed) || !reflect.DeepEqual(plan.Page, paged) {
+		return true, true
+	}
+	return slices.ContainsFunc(slices.Concat(applied.Changed, applied.Removed), func(name string) bool {
+		return plan.Page == nil || !slices.ContainsFunc(plan.Page.Paths, func(within string) bool {
+			return name == within || strings.HasPrefix(name, within+"/")
+		})
+	}), false
+}
+
+func (s *supervisor) startApp(ctx context.Context, argv []string) error {
+	app, err := s.start("application", argv, os.Stdout, os.Stderr)
 	if err == nil {
-		err = s.run(ctx, plan.Prepare, &output)
+		err = app.ready(ctx, "tcp", app.address)
 	}
 	if err != nil {
-		reply.Output = string(output)
-		return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
+		return err
 	}
-	address, err := loopbackAddress()
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	target := &url.URL{Scheme: "http", Host: address}
-	running, cancel := context.WithCancel(context.Background())
-	c := &child{cancel: cancel, done: make(chan struct{})}
-	command := s.command(running, plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
-	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
-	command.WaitDelay = 5 * time.Second
-	if err := command.Start(); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("start application: %w", err)
-	}
-	go func() {
-		_ = command.Wait()
-		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		close(c.done)
-	}()
-	if err := dial(ctx, address, c.done); err != nil {
-		c.stop()
-		if ctx.Err() != nil {
-			return http.StatusGatewayTimeout, errors.New("application did not become ready")
-		}
-		return http.StatusInternalServerError, fmt.Errorf("application exited before ready: %v", command.ProcessState)
-	}
-	c.ReverseProxy = &httputil.ReverseProxy{
+	target := &url.URL{Scheme: "http", Host: app.address}
+	app.serve(&s.app, &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -250,16 +311,8 @@ func (s *supervisor) launch(ctx context.Context, reply *runtimecontract.BuildRep
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
-	}
-	s.app.Store(c)
-	go func() {
-		<-c.done
-		if s.app.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
-		}
-	}()
-	reply.Output = string(output)
-	return http.StatusOK, nil
+	})
+	return nil
 }
 
 const buildEnvironment = "SOURCE_DATE_EPOCH=0"
@@ -279,7 +332,7 @@ func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (
 	if err != nil {
 		return http.StatusBadRequest, err
 	}
-	s.app.Swap(nil).stop()
+	s.stop()
 	s.source, s.written, s.installed = "", staged.written, runtimecontract.Install{}
 	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
 		return http.StatusInternalServerError, err
@@ -344,16 +397,69 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 	return command
 }
 
+// child is a process that serves requests: the app, or the server of its page.
 type child struct {
-	*httputil.ReverseProxy
-	cancel context.CancelFunc
-	done   chan struct{}
+	http.Handler
+	name, address string
+	command       *exec.Cmd
+	cancel        context.CancelFunc
+	done          chan struct{}
+}
+
+// start runs argv in the source directory, with a loopback HOST and PORT of its own.
+func (s *supervisor) start(name string, argv []string, stdout, stderr io.Writer, env ...string) (*child, error) {
+	address, err := loopbackAddress()
+	if err != nil {
+		return nil, err
+	}
+	host, port, _ := net.SplitHostPort(address)
+	running, cancel := context.WithCancel(context.Background())
+	command := s.command(running, argv, append(env, "HOST="+host, "PORT="+port)...)
+	command.Stdout, command.Stderr = stdout, stderr
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
+	command.WaitDelay = 5 * time.Second
+	c := &child{name: name, address: address, command: command, cancel: cancel, done: make(chan struct{})}
+	if err := command.Start(); err != nil {
+		cancel()
+		return nil, fmt.Errorf("start %s: %w", name, err)
+	}
+	go func() {
+		_ = command.Wait()
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		close(c.done)
+	}()
+	return c, nil
+}
+
+// ready waits until the child accepts connections at address, and stops a child that does not.
+func (c *child) ready(ctx context.Context, network, address string) error {
+	err := dial(ctx, network, address, c.done)
+	if err == nil {
+		return nil
+	}
+	c.stop()
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s did not become ready", c.name)
+	}
+	return fmt.Errorf("%s exited before ready: %v", c.name, c.command.ProcessState)
+}
+
+// serve has the child answer the requests for slot with handler until it exits.
+func (c *child) serve(slot *atomic.Pointer[child], handler http.Handler) {
+	c.Handler = handler
+	slot.Store(c)
+	go func() {
+		<-c.done
+		if slot.CompareAndSwap(c, nil) {
+			fmt.Fprintln(os.Stderr, c.name, "exited:", c.command.ProcessState)
+		}
+	}()
 }
 
 // dial waits until address accepts connections, or fails once done closes or ctx ends.
-func dial(ctx context.Context, address string, done <-chan struct{}) error {
+func dial(ctx context.Context, network, address string, done <-chan struct{}) error {
 	for {
-		if connection, err := new(net.Dialer).DialContext(ctx, "tcp", address); err == nil {
+		if connection, err := new(net.Dialer).DialContext(ctx, network, address); err == nil {
 			_ = connection.Close()
 			return nil
 		}
@@ -367,7 +473,7 @@ func dial(ctx context.Context, address string, done <-chan struct{}) error {
 	}
 }
 
-// stop asks the app's process group to end, kills what remains of it after five seconds, and waits for the app.
+// stop asks the child's process group to end, kills what remains of it after five seconds, and waits for the child.
 func (c *child) stop() {
 	if c != nil {
 		c.cancel()
@@ -375,7 +481,13 @@ func (c *child) stop() {
 	}
 }
 
-// loopbackAddress reserves a free loopback port for the app.
+// stop leaves no child running.
+func (s *supervisor) stop() {
+	s.app.Swap(nil).stop()
+	s.page.Swap(nil).stop()
+}
+
+// loopbackAddress reserves a free loopback port for a child.
 func loopbackAddress() (string, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

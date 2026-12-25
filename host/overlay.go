@@ -51,9 +51,9 @@ func (s *supervisor) boot(ctx context.Context) error {
 		return err
 	}
 	var reply runtimecontract.BuildReply
-	if _, err := s.launch(ctx, &reply); err != nil {
+	if _, err := s.launch(ctx, delta{}, &reply); err != nil {
 		fmt.Fprint(os.Stderr, reply.Output)
-		fmt.Fprintln(os.Stderr, "application did not start:", err)
+		fmt.Fprintln(os.Stderr, "the recorded source did not start:", err)
 	}
 	return nil
 }
@@ -74,7 +74,7 @@ func (s *supervisor) unpack(overlay io.Reader, source digest.Digest) error {
 		return fmt.Errorf("unpack source: %w", err)
 	}
 	defer decoder.Close()
-	if err := s.extract(root, tar.NewReader(decoder)); err != nil {
+	if _, err := s.extract(root, tar.NewReader(decoder)); err != nil {
 		return err
 	}
 	if _, err := io.Copy(io.Discard, overlay); err != nil {
@@ -100,26 +100,33 @@ func readSync(archive *tar.Reader) (change runtimecontract.Sync, err error) {
 	return change, err
 }
 
+// delta is what a sync did to the source directory, as slash-separated paths relative to it.
+type delta struct {
+	Changed []string `json:"changed"`
+	Removed []string `json:"removed"`
+}
+
 // apply turns the source held into source: it deletes the files removed names and writes those left in archive. A
 // failure part way leaves neither source, so only a reload can follow.
-func (s *supervisor) apply(archive *tar.Reader, removed []string, source digest.Digest) error {
+func (s *supervisor) apply(archive *tar.Reader, removed []string, source digest.Digest) (delta, error) {
 	root, err := os.OpenRoot(s.root)
 	if err != nil {
-		return err
+		return delta{}, err
 	}
 	defer func() { _ = root.Close() }()
 	s.source = ""
 	if err := remove(root, slices.Values(removed)); err != nil {
-		return fmt.Errorf("remove source: %w", err)
+		return delta{}, fmt.Errorf("remove source: %w", err)
 	}
 	for _, name := range removed {
-		delete(s.written, filepath.Clean(name))
+		delete(s.written, name)
 	}
-	if err := s.extract(root, archive); err != nil {
-		return err
+	changed, err := s.extract(root, archive)
+	if err != nil {
+		return delta{}, err
 	}
 	s.source = source
-	return nil
+	return delta{Changed: changed, Removed: removed}, nil
 }
 
 func decompress(overlay io.Reader) (*zstd.Decoder, error) {
@@ -136,12 +143,12 @@ func remove(root *os.Root, names iter.Seq[string]) (err error) {
 	return err
 }
 
-// extract writes the entries left in archive.
-func (s *supervisor) extract(root *os.Root, archive *tar.Reader) error {
+// extract writes the entries left in archive, and returns their names.
+func (s *supervisor) extract(root *os.Root, archive *tar.Reader) (names []string, err error) {
 	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return names, nil
 		}
 		if err == nil {
 			name := filepath.Clean(header.Name)
@@ -161,10 +168,11 @@ func (s *supervisor) extract(root *os.Root, archive *tar.Reader) error {
 			}
 			if err == nil {
 				s.written[name] = true
+				names = append(names, name)
 				continue
 			}
 		}
-		return fmt.Errorf("unpack source: %w", err)
+		return nil, fmt.Errorf("unpack source: %w", err)
 	}
 }
 

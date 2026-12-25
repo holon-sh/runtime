@@ -2,6 +2,7 @@ package host
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -28,8 +29,8 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// app is a fake application whose reply names its source. It records its pid and makes a file of its own, as an
-// install would, and prints that it serves.
+// app is a fake application whose reply names its source and what it was asked. It records its pid and makes a file of
+// its own, as an install would, and prints that it serves.
 func app(message string) string {
 	return `import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,16 +43,80 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps(["` + message + `", self.headers["Host"], self.headers["X-Forwarded-Host"]]).encode())
+        self.wfile.write(json.dumps(["` + message + `", self.headers["Host"], self.headers["X-Forwarded-Host"], self.command, self.path]).encode())
+
+    do_POST = do_GET
 
 HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
 `
 }
 
+// pageServer is a fake page server. It records its pid, writes the view when it starts, appends what it is told of
+// changes to the file changes, refusing one of a file called refused, and serves its base path, the files below it that
+// are not called missing, and an echo.
+const pageServer = `import json, os, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingMixIn, UnixStreamServer
+
+open("page.pid", "w").write(str(os.getpid()))
+os.makedirs("dist/mcp", exist_ok=True)
+open("dist/mcp/index.html", "w").write("view")
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b""):
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+class Page(Handler):
+    def do_GET(self):
+        if self.headers["Upgrade"]:
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", self.headers["Upgrade"])
+            self.end_headers()
+            self.wfile.write(self.path.encode() + b" echoes " + self.rfile.readline())
+            self.close_connection = True
+        elif self.path.startswith(os.environ["HOLON_PAGE_BASE"]) and "missing" not in self.path:
+            own = "%s:%d" % self.server.server_address
+            self.reply(200, ("page " + self.path + (" at its own host" if self.headers["Host"] == own else "")).encode())
+        else:
+            self.reply(404, b"no such file")
+
+    do_HEAD = do_GET
+
+class Control(Handler):
+    def do_POST(self):
+        told = self.rfile.read(int(self.headers["Content-Length"]))
+        with open("changes", "ab") as changes:
+            changes.write(self.path.encode() + b" " + told + b"\n")
+        self.reply(500 if b"refused" in told else 204)
+
+class ControlServer(ThreadingMixIn, UnixStreamServer):
+    daemon_threads = True
+
+control = ControlServer(os.environ["HOLON_PAGE_SOCKET"], Control)
+threading.Thread(target=control.serve_forever, daemon=True).start()
+ThreadingHTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Page).serve_forever()
+`
+
 func source(install runtimecontract.Install, prepare [][]string, main string) map[string]string {
-	start := []string{"python3", "-c", "import subprocess; raise SystemExit(subprocess.run(['python3', 'main.py']).returncode)"}
-	plan, _ := json.Marshal(runtimecontract.Plan{Install: install, Prepare: prepare, Start: start})
-	return map[string]string{runtimecontract.PlanFile: string(plan), "main.py": main}
+	return planned(runtimecontract.Plan{Install: install, Prepare: prepare}, main)
+}
+
+// planned is the source of an app that main starts, with what else plan says.
+func planned(plan runtimecontract.Plan, main string) map[string]string {
+	plan.Start = []string{"python3", "-c", "import subprocess; raise SystemExit(subprocess.run(['python3', 'main.py']).returncode)"}
+	data, _ := json.Marshal(plan)
+	return map[string]string{runtimecontract.PlanFile: string(data), "main.py": main}
 }
 
 func overlay(files map[string]string) []byte {
@@ -132,7 +197,7 @@ func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 		close(exited)
 	}()
 	t.Cleanup(func() { <-exited })
-	if dial(t.Context(), r.address, exited) != nil {
+	if dial(t.Context(), "tcp", r.address, exited) != nil {
 		t.Fatalf("runtime exited: %v", err)
 	}
 	return r
@@ -187,8 +252,10 @@ func (r *running) post(path string, body []byte, status int, output string) runt
 	return reply
 }
 
-func (r *running) pid() int {
-	pid, _ := os.ReadFile(filepath.Join(r.root, "pid"))
+func (r *running) pid() int { return r.recorded("pid") }
+
+func (r *running) recorded(name string) int {
+	pid, _ := os.ReadFile(filepath.Join(r.root, name))
 	id, _ := strconv.Atoi(string(pid))
 	return id
 }
@@ -245,7 +312,7 @@ func TestReload(t *testing.T) {
 	first := source(install, prepare, app("first"))
 	first["old/"], first["old/module.py"] = "", ""
 	r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "installing\ninstalled\nprepared\n")
-	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["first", "app.example", "session.example"]` {
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["first", "app.example", "session.example", "GET", "/"]` {
 		t.Fatalf("first source: %d %s", status, body)
 	}
 	replaced := r.pid()
@@ -291,35 +358,166 @@ func TestReload(t *testing.T) {
 // hold is a command that touches the file held and then waits until the test makes the file release.
 var hold = []string{"sh", "-c", "touch held; until test -e release; do sleep 0.01; done; rm held release"}
 
-func TestRequestsWaitWhileTheAppIsReplaced(t *testing.T) {
+func TestRequestsWaitForWhatIsReplaced(t *testing.T) {
+	held := [][]string{hold}
+	page := &runtimecontract.Page{Serve: []string{"python3", "page.py"}, Mount: "/chat/"}
+	for name, tc := range map[string]struct {
+		replacement runtimecontract.Plan
+		want        string
+	}{
+		"the app":         {runtimecontract.Plan{Prepare: held}, `["second"`},
+		"the page server": {runtimecontract.Plan{Install: runtimecontract.Install{Commands: held}, Page: page}, "page /chat/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := run(t, repository(t, nil)("session"))
+			first := planned(runtimecontract.Plan{Page: tc.replacement.Page}, app("first"))
+			second := planned(tc.replacement, app("second"))
+			first["page.py"], second["page.py"] = pageServer, pageServer
+			r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "")
+			type answer struct {
+				status int
+				body   string
+			}
+			reloaded, answers := make(chan answer, 1), make(chan answer, 1)
+			go func() {
+				status, body := r.send(http.MethodPost, runtimecontract.ReloadPath, overlay(second))
+				reloaded <- answer{status, body}
+			}()
+			r.waitFor("held")
+			go func() {
+				status, body := r.send(http.MethodGet, "/", nil)
+				answers <- answer{status, body}
+			}()
+			select {
+			case early := <-answers:
+				t.Fatalf("a request during the reload: %+v", early)
+			case <-time.After(200 * time.Millisecond):
+			}
+			r.write("release", "")
+			if late := <-answers; late.status != http.StatusOK || !strings.HasPrefix(late.body, tc.want) {
+				t.Fatalf("a request that waited for the reload: %+v", late)
+			}
+			if reply := <-reloaded; reply.status != http.StatusOK {
+				t.Fatalf("reload: %+v", reply)
+			}
+		})
+	}
+}
+
+func TestPageServer(t *testing.T) {
 	r := run(t, repository(t, nil)("session"))
-	r.post(runtimecontract.ReloadPath, overlay(source(runtimecontract.Install{}, nil, app("first"))), http.StatusOK, "")
-	reloaded := make(chan int, 1)
-	go func() {
-		status, _ := r.send(http.MethodPost, runtimecontract.ReloadPath, overlay(source(runtimecontract.Install{}, [][]string{hold}, app("second"))))
-		reloaded <- status
-	}()
-	r.waitFor("held")
-	type answer struct {
-		status int
-		body   string
+	plan := runtimecontract.Plan{
+		Prepare: [][]string{{"cat", "dist/mcp/index.html"}},
+		Page:    &runtimecontract.Page{Serve: []string{"python3", "page.py"}, Mount: "/chat/", Paths: []string{"ui", "vite.config.ts"}},
 	}
-	answers := make(chan answer, 1)
-	go func() {
-		status, body := r.send(http.MethodGet, "/", nil)
-		answers <- answer{status, body}
-	}()
-	select {
-	case early := <-answers:
-		t.Fatalf("a request while the app is replaced: %+v", early)
-	case <-time.After(200 * time.Millisecond):
+	files := planned(plan, app("first"))
+	files["page.py"], files["ui/old.ts"] = pageServer, "old"
+	reloaded := overlay(files)
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusOK, "view")
+	held := digest.FromBytes(reloaded).String()
+	sync := func(source string, removed []string, files map[string]string, output string) {
+		t.Helper()
+		r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: held, Source: source, Removed: removed}, files), http.StatusOK, output)
+		held = source
 	}
-	r.write("release", "")
-	if late := <-answers; late.status != http.StatusOK || !strings.Contains(late.body, "second") {
-		t.Fatalf("a request that waited for the new app: %+v", late)
+	// gets fails the test unless a request is answered with body.
+	gets := func(method, path, body string) {
+		t.Helper()
+		if status, got := r.send(method, path, nil); status != http.StatusOK || got != body {
+			t.Fatalf("%s %s: %d %q, want %q", method, path, status, got, body)
+		}
 	}
-	if status := <-reloaded; status != http.StatusOK {
-		t.Fatalf("reload: %d", status)
+	gets(http.MethodGet, "/", "page /chat/ at its own host")
+	gets(http.MethodGet, "/ui/main.ts?import&t=1", "page /chat/ui/main.ts?import&t=1 at its own host")
+	gets(http.MethodGet, "/a%2Fb", "page /chat/a%2Fb at its own host")
+	gets(http.MethodHead, "/", "")
+	for _, request := range [][2]string{{http.MethodGet, "/missing?q"}, {http.MethodGet, "/mcp"}, {http.MethodGet, "/mcp/chat"}, {http.MethodPost, "/"}} {
+		gets(request[0], request[1], `["first", "app.example", "session.example", "`+request[0]+`", "`+request[1]+`"]`)
+	}
+
+	connection, err := net.Dial("tcp", r.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = connection.Close() }()
+	_, _ = io.WriteString(connection, "GET /hmr HTTP/1.1\r\nHost: app.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	stream := bufio.NewReader(connection)
+	if response, err := http.ReadResponse(stream, nil); err != nil || response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %+v %v", response, err)
+	}
+	_, _ = io.WriteString(connection, "ping\n")
+	if line, _ := stream.ReadString('\n'); line != "/chat/hmr echoes ping\n" {
+		t.Fatalf("over the upgraded connection: %q", line)
+	}
+
+	app1, page1 := r.pid(), r.recorded("page.pid")
+	sync("page", []string{"ui/old.ts"}, map[string]string{"ui/main.ts": "main", "vite.config.ts": "config"}, "")
+	if r.pid() != app1 {
+		t.Fatal("a sync of only the page restarted the app")
+	}
+	sync("server", nil, map[string]string{"main.py": app("second"), "ui.py": ""}, "view")
+	r.holds(map[string]string{"changes": `/changed {"changed":["ui/main.ts","vite.config.ts"],"removed":["ui/old.ts"]}
+/changed {"changed":["main.py","ui.py"],"removed":[]}
+`})
+	app2 := r.pid()
+	if app2 == app1 || r.recorded("page.pid") != page1 {
+		t.Fatalf("a sync of the server: app %d then %d, page server %d then %d", app1, app2, page1, r.recorded("page.pid"))
+	}
+
+	sync("refused", nil, map[string]string{"ui/refused.ts": ""}, "")
+	page2 := r.recorded("page.pid")
+	if page2 == page1 || r.pid() != app2 {
+		t.Fatalf("a sync that the page server refused: page server %d then %d, app %d then %d", page1, page2, app2, r.pid())
+	}
+	if err := syscall.Kill(page2, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
+	}
+	gets(http.MethodPost, "/mcp", `["second", "app.example", "session.example", "POST", "/mcp"]`)
+	sync("refused", nil, nil, "")
+	gets(http.MethodGet, "/", "page /chat/ at its own host")
+	page3 := r.recorded("page.pid")
+	if page3 == page2 || r.pid() != app2 {
+		t.Fatalf("a sync after the page server exited: page server %d then %d, app %d then %d", page2, page3, app2, r.pid())
+	}
+
+	change := func(source, output string) {
+		t.Helper()
+		sync(source, nil, map[string]string{runtimecontract.PlanFile: planned(plan, "")[runtimecontract.PlanFile]}, output)
+	}
+	plan.Install.Commands = [][]string{{"echo", "installed"}}
+	change("installed", "installed\nview")
+	page4 := r.recorded("page.pid")
+	if page4 == page3 || r.pid() == app2 {
+		t.Fatalf("a sync of the install: page server %d then %d, app %d then %d", page3, page4, app2, r.pid())
+	}
+	plan.Page.Mount = "/other/"
+	change("mounted", "view")
+	gets(http.MethodGet, "/", "page /other/ at its own host")
+	plan.Page = nil
+	change("built", "view")
+	gets(http.MethodGet, "/", `["second", "app.example", "session.example", "GET", "/"]`)
+}
+
+func TestPageServerThatDoesNotStart(t *testing.T) {
+	r := run(t, repository(t, nil)("session"))
+	page := &runtimecontract.Page{Serve: []string{"sh", "page.sh"}, Mount: "/", Paths: []string{"page.sh"}}
+	files := planned(runtimecontract.Plan{Prepare: [][]string{{"echo", "prepared"}}, Page: page}, app("first"))
+	files["page.sh"] = "echo no configuration; exit 3"
+	reloaded := overlay(files)
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusInternalServerError, "prepared\nno configuration\n")
+	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
+		t.Fatalf("the page with no server: %d", status)
+	}
+	if status, body := r.send(http.MethodPost, "/mcp", nil); status != http.StatusOK {
+		t.Fatalf("the app beside a page server that did not start: %d %s", status, body)
+	}
+	started := r.pid()
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: digest.FromBytes(reloaded).String(), Source: "fixed"},
+		map[string]string{"page.sh": "exec python3 - <<'END'\n" + pageServer + "END\n"}), http.StatusOK, "")
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.HasPrefix(body, "page /") || r.pid() != started {
+		t.Fatalf("the page with a server again: %d %s, with the app's process %d then %d", status, body, started, r.pid())
 	}
 }
 
@@ -358,7 +556,7 @@ func TestSync(t *testing.T) {
 
 	broken := map[string]string{"main.py": "raise SystemExit(4)"}
 	for range 2 {
-		r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "second", Source: "broken"}, broken), http.StatusInternalServerError, "")
+		r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "second", Source: "broken"}, broken), http.StatusInternalServerError, "prepared\n")
 	}
 	renewed := source(runtimecontract.Install{Inputs: "sha256:two", Commands: install.Commands}, prepare, app("renewed"))
 	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: "broken", Source: "renewed"}, renewed), http.StatusOK, "installed\nprepared\n")
