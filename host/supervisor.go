@@ -228,7 +228,7 @@ func (s *supervisor) do(asked *job) error {
 			s.unstartable = runtimecontract.Reload{}
 		}
 		if a.err != nil && asked.ctx.Err() == nil {
-			s.unstartable = asked.reload
+			s.unstartable = runtimecontract.Reload{Source: asked.reload.Source, Page: asked.reload.Page}
 		}
 	}
 	asked.done <- a

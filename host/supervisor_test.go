@@ -452,6 +452,10 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	tag("malformed", "sha256:../../other", recorded)
 	tag("lost", "sha256:"+strings.Repeat("1", 64), nil)
 	delete(held, "blobs/sha256:"+strings.Repeat("1", 64))
+	// A save recorded before the plan left the overlay holds one, which is a file like any other now.
+	older := source("one", app("older"), false)
+	older[".holon/plan.json"] = `{"install":{"inputs":"sha256:0","commands":[["uv","sync"]]},"start":[".venv/bin/python","-m","holon.serve","server.py"]}`
+	tag("older", digest.FromBytes(overlay(older)).String(), overlay(older))
 
 	t.Run("its session's tag, which a reload of the same overlay leaves running", func(t *testing.T) {
 		r := run(t, record("recorded"))
@@ -478,6 +482,9 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a save recorded by an older CLI", func(t *testing.T) {
+		run(t, record("older")).poll("older")
+	})
 	t.Run("with the page the pod before it recorded", func(t *testing.T) {
 		paged := save(held, overlay(source("one", app("paged"), true)))
 		t.Run("the pod that records", func(t *testing.T) {
