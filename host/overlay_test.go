@@ -310,20 +310,32 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 	}
 }
 
-// TestAnInstallOfScriptsIsNotGoneOnFrom is of a project whose install runs scripts of its own, which may read anything.
-func TestAnInstallOfScriptsIsNotGoneOnFrom(t *testing.T) {
-	held := map[string][]byte{}
-	installs := filepath.Join(t.TempDir(), "installs")
-	t.Setenv("INSTALLS", installs)
-	r := run(t, repository(t, held)("session"))
-	files := source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)
-	files["package.json"] = `{"scripts":{"postinstall":"generate"}}`
-	built := save(held, overlay(files))
-	for range 2 {
-		r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Run: []string{"touch", "made"}}), http.StatusOK, "")
-	}
-	if ran := at(installs); ran != "x\nx\n" {
-		t.Fatalf("installs %q", ran)
+// TestABuildInstallsAgainWhatMaySeeMoreThanItsInputs is of installs whose result can depend on any file of the overlay,
+// the CLI's own included.
+func TestABuildInstallsAgainWhatMaySeeMoreThanItsInputs(t *testing.T) {
+	for _, test := range []struct{ name, file, content string }{
+		{"a script of the project's", "package.json", `{"scripts":{"postinstall":"generate"}}`},
+		{"a Python build that finds its packages in the tree", "pyproject.toml", `[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*", "holon*"]
+`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			held := map[string][]byte{}
+			r := run(t, repository(t, held)("session"))
+			files := source("#!/bin/sh\nmkdir -p .venv && ls -d app holon > .venv/packages 2> /dev/null || true\n", app("built"), false)
+			files[test.file], files["app/main.py"] = test.content, ""
+			for _, want := range []string{"app\n", "app\nholon\n"} {
+				reply := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Run: []string{"cat", ".venv/packages"}}), http.StatusOK, "")
+				if reply.Ran == nil || reply.Ran.Stdout != want {
+					t.Fatalf("installed %+v, want %q", reply.Ran, want)
+				}
+				files["holon/client.py"] = ""
+			}
+		})
 	}
 }
 
