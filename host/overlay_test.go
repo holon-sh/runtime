@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -206,4 +207,33 @@ func TestAProjectThatStartsFromABinary(t *testing.T) {
 	if !slices.Equal(image.Config.Entrypoint, []string{"tini", "-g", "--", ".holon/server"}) || !slices.Contains(layers[1], "/.holon/server") {
 		t.Fatalf("image %q, layer %q", image.Config.Entrypoint, layers[1])
 	}
+}
+
+// TestStagedOverlaysAreBounded is of more requests than the volume has room for, on a registry that sends nothing.
+func TestStagedOverlaysAreBounded(t *testing.T) {
+	held := map[string][]byte{}
+	sends := make(chan struct{})
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if strings.Contains(r.URL.Path, "/blobs/sha256:") {
+			<-sends
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	saved := reload(save(held, overlay(source("one", app("served"), false))), false)
+	replies := make(chan string)
+	for range 8 {
+		go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saved) }()
+	}
+	r.wait("the first overlays to be staged", func() bool { return len(r.staged()) == 4 })
+	time.Sleep(200 * time.Millisecond)
+	if staged := r.staged(); len(staged) != 4 {
+		t.Errorf("%d overlays are staged at once", len(staged))
+	}
+	close(sends)
+	for range 8 {
+		if reply := <-replies; !strings.HasPrefix(reply, "200 ") {
+			t.Errorf("answered %q", reply)
+		}
+	}
+	r.serves("served")
 }
