@@ -112,11 +112,15 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
-	find := s.app.Load
-	if reads := r.Method == http.MethodGet || r.Method == http.MethodHead; reads && r.URL.Path != "/mcp" && !strings.HasPrefix(r.URL.Path, "/mcp/") {
-		find = s.front
+	mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
+	if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		s.forward(w, r, s.front)
+		return
 	}
-	s.forward(w, r, find)
+	if mcp && r.Header.Get("Mcp-Method") == "resources/read" && s.readView(w, r) {
+		return
+	}
+	s.forward(w, r, s.app.Load)
 }
 
 // front returns the child that serves the page.
@@ -129,6 +133,9 @@ func (s *supervisor) front() *child {
 
 // forward has the child that find returns answer r.
 func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func() *child) {
+	// Unless told otherwise, the server closes r's body as soon as an answer begins. A proxy that has yet to see the body
+	// end takes that for a failure, and cuts the answer short.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	c := s.await(r.Context(), find)
 	if c == nil {
 		w.Header().Set("Retry-After", "1")

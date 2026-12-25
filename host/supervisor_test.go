@@ -29,8 +29,8 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// app is a fake application whose reply names its source and what it was asked. It records its pid and makes a file of
-// its own, as an install would, and prints that it serves.
+// app is a fake application whose reply names its source and what it was asked. It records its pid and the last body
+// posted to it, makes a file of its own, as an install would, and prints that it serves.
 func app(message string) string {
 	return `import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -45,7 +45,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(["` + message + `", self.headers["Host"], self.headers["X-Forwarded-Host"], self.command, self.path]).encode())
 
-    do_POST = do_GET
+    def do_POST(self):
+        open("posted", "wb").write(self.rfile.read(int(self.headers["Content-Length"] or 0)))
+        self.do_GET()
 
 HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
 `
@@ -53,7 +55,8 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
 
 // pageServer is a fake page server. It records its pid, writes the view when it starts, appends what it is told of
 // changes to the file changes, refusing one of a file called refused, and serves its base path, the files below it that
-// are not called missing, and an echo.
+// are not called missing, and an echo. It answers the view, refuses it, or makes the file polled and waits for the view
+// to go, and then makes the file left.
 const pageServer = `import json, os, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import ThreadingMixIn, UnixStreamServer
@@ -94,6 +97,13 @@ class Page(Handler):
     do_HEAD = do_GET
 
 class Control(Handler):
+    def do_GET(self):
+        if self.path == "/view?wait":
+            open("polled", "w").write("")
+            self.connection.recv(1)
+            open("left", "w").write("")
+        self.reply(409 if self.path == "/view?refuse" else 200, ('{"asked": "<%s>"}' % self.path).encode())
+
     def do_POST(self):
         told = self.rfile.read(int(self.headers["Content-Length"]))
         with open("changes", "ab") as changes:
@@ -498,6 +508,83 @@ func TestPageServer(t *testing.T) {
 	plan.Page = nil
 	change("built", "view")
 	gets(http.MethodGet, "/", `["second", "app.example", "session.example", "GET", "/"]`)
+}
+
+func TestViewReads(t *testing.T) {
+	r := run(t, repository(t, nil)("session"))
+	page := &runtimecontract.Page{Serve: []string{"python3", "page.py"}, Mount: "/chat/", Paths: []string{"ui"}}
+	files := planned(runtimecontract.Plan{Page: page}, app("first"))
+	files["page.py"] = pageServer
+	reloaded := overlay(files)
+	r.post(runtimecontract.ReloadPath, reloaded, http.StatusOK, "")
+	call := func(ctx context.Context, method, body string) (string, error) {
+		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+"/mcp", strings.NewReader(body))
+		request.Header.Set("Mcp-Method", method)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = response.Body.Close() }()
+		data, err := io.ReadAll(response.Body)
+		return response.Status + " " + response.Header.Get("Content-Type") + " " + string(data), err
+	}
+	read := func(uri string) string {
+		return `{"jsonrpc": "2.0",  "id": 9007199254740993, "method": "resources/read", "params": {"_meta": {"a": 1}, "uri": "` + uri + `"}}`
+	}
+	for uri, want := range map[string]string{
+		"ui://page?x=1&y": `{"jsonrpc":"2.0","id":9007199254740993,"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private",` +
+			`"contents":[{"uri":"ui://page?x=1&y","mimeType":"application/json","text":"{\"asked\": \"</view?x=1&y>\"}"}]}}`,
+		"ui://page?refuse": `{"jsonrpc":"2.0","id":9007199254740993,"error":{"code":-32603,` +
+			`"message":"the page server answered 409 Conflict: {\"asked\": \"</view?refuse>\"}"}}`,
+	} {
+		if got, err := call(t.Context(), "resources/read", read(uri)); err != nil || got != "200 OK application/json "+want {
+			t.Errorf("read of %s: %s (%v)", uri, got, err)
+		}
+	}
+	for body, method := range map[string]string{
+		read("ui://page"):       "resources/read",
+		read("ui://pages?x=1"):  "resources/read",
+		read("chat://?x=1"):     "resources/read",
+		"ui://page?x=1":         "resources/read",
+		read("ui://page?x=1"):   "tools/call",
+		read("ui://page?x=1\n"): "resources/read",
+	} {
+		_ = os.Remove(filepath.Join(r.root, "posted"))
+		got, err := call(t.Context(), method, body)
+		if err != nil || !strings.Contains(got, `"first"`) {
+			t.Errorf("%s of %s: %s (%v)", method, body, got, err)
+		}
+		r.holds(map[string]string{"posted": body})
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	polled := make(chan error, 1)
+	go func() {
+		_, err := call(ctx, "resources/read", read("ui://page?wait"))
+		polled <- err
+	}()
+	r.waitFor("polled")
+	r.post(runtimecontract.SyncPath, synced(runtimecontract.Sync{Base: digest.FromBytes(reloaded).String(), Source: "second"},
+		map[string]string{"ui/main.ts": "main"}), http.StatusOK, "")
+	select {
+	case err := <-polled:
+		t.Fatalf("a read that waits for a change ended by itself: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-polled; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	r.waitFor("left")
+
+	if err := syscall.Kill(r.recorded("page.pid"), syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
+	}
+	if got, err := call(t.Context(), "resources/read", read("ui://page?x=1")); err != nil || !strings.Contains(got, `"first"`) {
+		t.Fatalf("read with no page server: %s (%v)", got, err)
+	}
 }
 
 func TestPageServerThatDoesNotStart(t *testing.T) {
