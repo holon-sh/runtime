@@ -285,7 +285,7 @@ func (s *supervisor) scan() map[string]trace {
 		return err
 	})
 	// A volume's clock can be coarse, and a change now would then leave a file the change time it has. Once a new file
-	// is younger than all of them, it cannot.
+	// is younger than all of them, it cannot. No other step may write before that, so the wait is here.
 	for tries := 0; err == nil && tries < 100; tries++ {
 		clock, err := os.CreateTemp(s.beside(), "clock-")
 		if err != nil {
@@ -582,9 +582,10 @@ func record(ctx context.Context, repository *remote.Repository, tag string, over
 	manifest := ocispec.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
 		ArtifactType: runtimecontract.OverlayMediaType, Config: ocispec.DescriptorEmptyJSON, Layers: []ocispec.Descriptor{overlay},
+		Annotations: map[string]string{ocispec.AnnotationCreated: time.Now().UTC().Format(time.RFC3339)},
 	}
 	if page {
-		manifest.Annotations = map[string]string{runtimecontract.PageAnnotation: "true"}
+		manifest.Annotations[runtimecontract.PageAnnotation] = "true"
 	}
 	document, _ := json.Marshal(manifest)
 	_, err := oras.TagBytes(ctx, repository, manifest.MediaType, document, tag)

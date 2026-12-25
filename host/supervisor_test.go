@@ -30,6 +30,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/content/memory"
 )
 
 // app is a fake application whose reply names its source. It records its pid and makes a file of its own, and prints
@@ -497,6 +500,25 @@ func TestReload(t *testing.T) {
 	r.serves("first")
 	if source, page := recordedFor(held, "session"); source != first || !page {
 		t.Fatalf("the pod recorded %s, page %v", source, page)
+	}
+	// The platform reads the save as the artifact that oras packs, and its time from there.
+	recorded := held["manifests/session"]
+	var manifest ocispec.Manifest
+	_ = json.Unmarshal(recorded, &manifest)
+	created := manifest.Annotations[ocispec.AnnotationCreated]
+	if at, err := time.Parse(time.RFC3339, created); err != nil || time.Since(at).Abs() > time.Minute {
+		t.Fatalf("the save was recorded at %q", created)
+	}
+	packed := memory.New()
+	want, err := oras.PackManifest(t.Context(), packed, oras.PackManifestVersion1_1, runtimecontract.OverlayMediaType, oras.PackManifestOptions{
+		Layers:              []ocispec.Descriptor{{MediaType: runtimecontract.OverlayMediaType, Digest: digest.Digest(first), Size: int64(len(held["blobs/"+first]))}},
+		ManifestAnnotations: map[string]string{runtimecontract.PageAnnotation: "true", ocispec.AnnotationCreated: created},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expected, err := content.FetchAll(t.Context(), packed, want); err != nil || !bytes.Equal(recorded, expected) {
+		t.Fatalf("the pod recorded %s, want %s: %v", recorded, expected, err)
 	}
 	replaced := r.pid()
 	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "")
