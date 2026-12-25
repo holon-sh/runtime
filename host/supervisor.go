@@ -38,8 +38,6 @@ type supervisor struct {
 	app, page atomic.Pointer[child]
 	// died carries to the loop the end of one of them that something else killed, with which the pod ends.
 	died chan error
-	// peak is the most memory the processes of an app have held resident, in KiB.
-	peak atomic.Int64
 	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
 	paged atomic.Bool
 	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
@@ -159,7 +157,7 @@ func Run(ctx context.Context) error {
 
 // stop leaves no child running.
 func (s *supervisor) stop() {
-	s.stopApp()
+	s.app.Swap(nil).stop()
 	s.page.Swap(nil).stop()
 }
 
@@ -295,7 +293,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
 		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload); err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			s.stopApp()
+			s.app.Swap(nil).stop()
 		}
 		cancel()
 	}
@@ -308,10 +306,6 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && r.URL.Path == peakPath {
-		s.servePeak(w)
-		return
-	}
 	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
 		find := s.app.Load
 		mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
@@ -450,7 +444,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		})
 	}
 	if err != nil {
-		s.stopApp()
+		s.app.Swap(nil).stop()
 		reply.Output = output.String()
 	}
 	return err
@@ -510,7 +504,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if due {
 		s.stop()
 	} else if asked.Hook || !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		s.stopApp()
+		s.app.Swap(nil).stop()
 	}
 	if !fresh && !resumed {
 		if err := s.apply(next, due); err != nil {

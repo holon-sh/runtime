@@ -1,7 +1,6 @@
 package host
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -60,31 +59,4 @@ func TestWhatIsKilledEndsThePod(t *testing.T) {
 		}
 		ended(t, r, 137, `{"phase":"install","cause":"memory"}`)
 	})
-}
-
-func TestPeak(t *testing.T) {
-	cgroup(t, &memoryLimits, "268435456\n")
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	peak := func() (reply struct{ MemoryMiB, LimitMiB int64 }) {
-		t.Helper()
-		status, data := r.send(http.MethodPost, peakPath, nil)
-		if err := json.Unmarshal([]byte(data), &reply); err != nil || status != http.StatusOK || reply.LimitMiB != 256 {
-			t.Fatalf("%d %s, want a limit of 256 MiB", status, data)
-		}
-		return reply
-	}
-	if before := peak(); before.MemoryMiB != 0 {
-		t.Fatalf("%d MiB before any app ran", before.MemoryMiB)
-	}
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("first"), false))), false), http.StatusOK, "uv sync\n")
-	running := peak()
-	if running.MemoryMiB == 0 {
-		t.Fatal("a running app has used no memory")
-	}
-	// An app that fails to start leaves none running, and what the one before it used still counts.
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", "raise SystemExit(3)", false))), false), http.StatusInternalServerError, "")
-	if after := peak(); after.MemoryMiB < running.MemoryMiB {
-		t.Fatalf("%d MiB after the app that used %d MiB was stopped", after.MemoryMiB, running.MemoryMiB)
-	}
 }
