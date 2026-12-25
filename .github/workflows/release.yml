@@ -49,3 +49,4 @@ jobs:
         run: |
           echo "ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
           echo "ghcr.io/holon-sh/development@${{ steps.development.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "GitHub creates a package private, and only a person can change that: the first release of runtime needs the visibility and access of development." >> "$GITHUB_STEP_SUMMARY"
