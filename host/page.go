@@ -3,8 +3,10 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -120,4 +123,96 @@ func (s *supervisor) tell(ctx context.Context, changes change) error {
 		return errors.New(response.Status)
 	}
 	return nil
+}
+
+// viewURI begins the URI of each resource that the page's view reads to follow the page server. The rest is a query,
+// which means something only to those two.
+const viewURI = "ui://page?"
+
+// viewReadBytes bounds the request that readView holds in memory to tell whose it is. A view's read is far smaller, and
+// a longer request is the app's.
+const viewReadBytes = 64 << 10
+
+// readView answers r, an MCP [resources/read], if it reads such a resource and the page server runs. If not, it leaves
+// r as it came and returns false.
+//
+// [resources/read]: https://modelcontextprotocol.io/specification/2026-07-28/server/resources#reading-resources
+func (s *supervisor) readView(w http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, viewReadBytes))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+	var call struct {
+		ID     jsontext.Value `json:"id"`
+		Params struct {
+			URI string `json:"uri"`
+		} `json:"params"`
+	}
+	if err != nil || json.Unmarshal(body, &call) != nil || call.ID == nil {
+		return false
+	}
+	query, found := strings.CutPrefix(call.Params.URI, viewURI)
+	if !found || s.await(r.Context(), s.page.Load) == nil {
+		return false
+	}
+	reply := viewReply{JSONRPC: "2.0", ID: call.ID}
+	if text, err := s.view(r.Context(), query); err != nil {
+		reply.Error = &viewError{Code: internalError, Message: err.Error()}
+	} else {
+		contents := []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: text}}
+		reply.Result = &viewResult{ResultType: "complete", CacheScope: "private", Contents: contents}
+	}
+	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	_ = json.MarshalWrite(w, reply)
+	return true
+}
+
+// view returns what the page server answers the view's query, which may take as long as nothing changes.
+func (s *supervisor) view(ctx context.Context, query string) (string, error) {
+	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://page/view", nil)
+	request.URL.RawQuery = query
+	response, err := s.control.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = response.Body.Close() }()
+	text, err := io.ReadAll(response.Body)
+	if err == nil && response.StatusCode/100 != 2 {
+		err = fmt.Errorf("the page server answered %s: %s", response.Status, text)
+	}
+	return string(text), err
+}
+
+type viewReply struct {
+	JSONRPC string         `json:"jsonrpc"`
+	ID      jsontext.Value `json:"id"`
+	Result  *viewResult    `json:"result,omitempty"`
+	Error   *viewError     `json:"error,omitempty"`
+}
+
+// viewResult is a [ReadResourceResult], which must say how long who may cache it: nobody, for no time.
+//
+// [ReadResourceResult]: https://modelcontextprotocol.io/specification/2026-07-28/schema#readresourceresult
+type viewResult struct {
+	ResultType string         `json:"resultType"`
+	TTLMs      int            `json:"ttlMs"`
+	CacheScope string         `json:"cacheScope"`
+	Contents   []viewContents `json:"contents"`
+}
+
+type viewContents struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType"`
+	Text     string `json:"text"`
+}
+
+// internalError is the [JSON-RPC error code] for a server that failed.
+//
+// [JSON-RPC error code]: https://www.jsonrpc.org/specification#error_object
+const internalError = -32603
+
+type viewError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
