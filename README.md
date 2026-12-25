@@ -1,7 +1,8 @@
 # runtime
 
 `docker buildx build --platform linux/amd64,linux/arm64 -f development/Dockerfile .` builds the development image: the
-runtime, Go 1.27, Node 24, fnm, pnpm, and uv with Python 3.13 and 3.15.
+supervisor, Go 1.27, fnm, pnpm, and uv, on the runtime image. With `--target runtime` it builds the runtime image alone,
+which is what an app runs on: Node 24, Python 3.13 and 3.15, and tini.
 
 ## Community
 
