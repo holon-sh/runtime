@@ -181,6 +181,26 @@ func (r *running) pid() int {
 	return id
 }
 
+func (r *running) write(name, contents string) {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.root, name), []byte(contents), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// waitFor returns once the source directory has a file called name.
+func (r *running) waitFor(name string) {
+	r.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(r.root, name)); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			r.t.Fatalf("%s never appeared", name)
+		}
+	}
+}
+
 func TestReload(t *testing.T) {
 	log, _ := os.Create(filepath.Join(t.TempDir(), "log"))
 	stdout, stderr := os.Stdout, os.Stderr
@@ -236,6 +256,41 @@ func TestReload(t *testing.T) {
 		t.Fatalf("log %q", logged)
 	}
 	r.post(runtimecontract.ReloadPath, overlay(map[string]string{"../escaped": ""}), http.StatusBadRequest, "")
+}
+
+// hold is a command that touches the file held and then waits until the test makes the file release.
+var hold = []string{"sh", "-c", "touch held; until test -e release; do sleep 0.01; done; rm held release"}
+
+func TestRequestsWaitWhileTheAppIsReplaced(t *testing.T) {
+	r := run(t, repository(t, nil)("session"))
+	r.post(runtimecontract.ReloadPath, overlay(source(runtimecontract.Install{}, nil, app("first"))), http.StatusOK, "")
+	reloaded := make(chan int, 1)
+	go func() {
+		status, _ := r.send(http.MethodPost, runtimecontract.ReloadPath, overlay(source(runtimecontract.Install{}, [][]string{hold}, app("second"))))
+		reloaded <- status
+	}()
+	r.waitFor("held")
+	type answer struct {
+		status int
+		body   string
+	}
+	answers := make(chan answer, 1)
+	go func() {
+		status, body := r.send(http.MethodGet, "/", nil)
+		answers <- answer{status, body}
+	}()
+	select {
+	case early := <-answers:
+		t.Fatalf("a request while the app is replaced: %+v", early)
+	case <-time.After(200 * time.Millisecond):
+	}
+	r.write("release", "")
+	if late := <-answers; late.status != http.StatusOK || !strings.Contains(late.body, "second") {
+		t.Fatalf("a request that waited for the new app: %+v", late)
+	}
+	if status := <-reloaded; status != http.StatusOK {
+		t.Fatalf("reload: %d", status)
+	}
 }
 
 func TestBootStartsTheRecordedOverlay(t *testing.T) {

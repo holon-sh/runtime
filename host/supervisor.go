@@ -108,12 +108,23 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
-	if app := s.app.Load(); app != nil {
-		app.ServeHTTP(w, r)
+	app := s.app.Load()
+	if app == nil {
+		// Whatever is replacing the app holds the turn until the new one accepts connections.
+		select {
+		case s.turn <- struct{}{}:
+			app = s.app.Load()
+			<-s.turn
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if app == nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Application is not running", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("Retry-After", "1")
-	http.Error(w, "Application restarting", http.StatusServiceUnavailable)
+	app.ServeHTTP(w, r)
 }
 
 // reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
