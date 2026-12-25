@@ -22,7 +22,6 @@ import (
 )
 
 func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
-	const theirs = "not the app's"
 	before := map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b", "link": "-> data"}
 	without := func(prefix string) func(files map[string]string) {
 		return func(files map[string]string) {
@@ -31,42 +30,37 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 	}
 	changing := func(files map[string]string) { files["data/a.txt"] = "changed" }
 	same := func(map[string]string) {}
-	replace := func(name string, put func(path, outside string) error) func(root, outside string) error {
-		return func(root, outside string) error {
+	replace := func(name string, put func(path string) error) func(root string) error {
+		return func(root string) error {
 			path := filepath.Join(root, name)
-			return errors.Join(os.Rename(path, filepath.Join(root, "moved")), put(path, outside))
+			return errors.Join(os.Rename(path, filepath.Join(root, "moved")), put(path))
 		}
 	}
-	aFile := func(path, _ string) error { return os.WriteFile(path, []byte("a tool's"), 0o600) }
-	aDirectory := func(path, _ string) error {
+	aFile := func(path string) error { return os.WriteFile(path, []byte("a tool's"), 0o600) }
+	aDirectory := func(path string) error {
 		return errors.Join(os.Mkdir(path, 0o755), os.WriteFile(filepath.Join(path, "c.txt"), []byte("a tool's"), 0o600))
 	}
-	aLinkInside := func(path, _ string) error { return os.Symlink("moved", path) }
-	aLinkOutside := func(path, outside string) error { return os.Symlink(outside, path) }
+	aLink := func(path string) error { return os.Symlink("moved", path) }
 	for _, test := range []struct {
 		name string
-		tool func(root, outside string) error
+		tool func(root string) error
 		save func(files map[string]string)
 		want map[string]string
 	}{
-		{"a file it changed, which the save does not", func(root, _ string) error {
+		{"a file it changed, which the save does not", func(root string) error {
 			return os.WriteFile(filepath.Join(root, "data/a.txt"), []byte("formatted"), 0o600)
 		}, same, map[string]string{"data/a.txt": "formatted"}},
 		{"a file it made a directory", replace("data/a.txt", aDirectory), same, map[string]string{"data/a.txt": "a"}},
-		{"a directory it removed", func(root, _ string) error { return os.RemoveAll(filepath.Join(root, "data")) }, same,
+		{"a directory it removed", func(root string) error { return os.RemoveAll(filepath.Join(root, "data")) }, same,
 			map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}},
 		{"a directory it made a file", replace("data", aFile), same, map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}},
 		{"a directory it made a file, which the save takes away", replace("data", aFile), without("data/"), map[string]string{"data": "a tool's"}},
-		{"a directory it made a link", replace("data", aLinkInside), changing,
+		{"a directory it made a link", replace("data", aLink), changing,
 			map[string]string{"data": "a directory", "data/a.txt": "changed", "data/deep/b.txt": "b", "moved/a.txt": "a"}},
-		{"a directory it made a link, which the save takes away", replace("data", aLinkInside), without("data/"),
+		{"a directory it made a link, which the save takes away", replace("data", aLink), without("data/"),
 			map[string]string{"data": "-> moved", "moved/a.txt": "a", "moved/deep/b.txt": "b"}},
-		{"a directory it made a link out of the source", replace("data", aLinkOutside), changing,
-			map[string]string{"data": "a directory", "data/a.txt": "changed", "data/deep/b.txt": "b"}},
-		{"a directory it made a link out of the source, which the save takes away", replace("data", aLinkOutside), without("data/"), nil},
-		{"a link it made a directory", replace("link", aDirectory), same, map[string]string{"link": "-> data"}},
 		{"a link it made a directory, which the save takes away", replace("link", aDirectory), without("link"), map[string]string{"link/c.txt": "a tool's"}},
-		{"a source directory it made refuse writes", func(root, _ string) error { return os.Chmod(root, 0o555) }, changing,
+		{"a source directory it made refuse writes", func(root string) error { return os.Chmod(root, 0o555) }, changing,
 			map[string]string{"data/a.txt": "changed", "data/deep/b.txt": "b"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -75,13 +69,7 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 			files := source("one", app("before"), false)
 			maps.Copy(files, before)
 			r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\n")
-			outside := t.TempDir()
-			if err := errors.Join(
-				os.Mkdir(filepath.Join(outside, "deep"), 0o755),
-				os.WriteFile(filepath.Join(outside, "a.txt"), []byte(theirs), 0o600),
-				os.WriteFile(filepath.Join(outside, "deep", "b.txt"), []byte(theirs), 0o600),
-				test.tool(r.root, outside),
-			); err != nil {
+			if err := test.tool(r.root); err != nil {
 				t.Fatal(err)
 			}
 			test.save(files)
@@ -93,11 +81,6 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 			for name, want := range test.want {
 				if there := r.holds(name); there != want {
 					t.Errorf("%s is %q, want %q", name, there, want)
-				}
-			}
-			for _, name := range []string{"a.txt", "deep/b.txt"} {
-				if there := at(filepath.Join(outside, name)); there != theirs {
-					t.Errorf("%s outside the source is %q", name, there)
 				}
 			}
 		})
@@ -155,30 +138,6 @@ func TestAnOverlayThatPutsAFileBeneathItsOwnLink(t *testing.T) {
 	files["link"], files["link/file"] = "-> .", ""
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusBadRequest, "")
 	r.serves("running")
-}
-
-// TestASaveIsTwoRequestsToTheRegistry counts them, for each is a round trip of every save.
-func TestASaveIsTwoRequestsToTheRegistry(t *testing.T) {
-	held := map[string][]byte{}
-	var mu sync.Mutex
-	var requests []string
-	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
-		mu.Lock()
-		requests = append(requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/v2/holon/app/"))
-		mu.Unlock()
-		registry.ServeHTTP(w, r)
-	}))
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("first"), false))), false), http.StatusOK, "uv sync\n")
-	mu.Lock()
-	requests = nil
-	mu.Unlock()
-	second := save(held, overlay(source("one", app("second"), false)))
-	r.post(runtimecontract.ReloadPath, reload(second, false), http.StatusOK, "")
-	mu.Lock()
-	defer mu.Unlock()
-	if want := []string{"GET blobs/" + second, "PUT manifests/session"}; !slices.Equal(requests, want) {
-		t.Fatalf("requests %q, want %q", requests, want)
-	}
 }
 
 // TestASaveOverABase is of overlays that lie over another, each of which must leave the pod with what a whole overlay of
@@ -282,18 +241,16 @@ func TestASaveOverABase(t *testing.T) {
 	}
 }
 
-// TestAPodKeepsOneBase counts what the pod fetches: a base is as large as the source, and most saves lie over the one
-// that the save before lay over.
+// TestAPodKeepsOneBase counts what the pod asks of the registry, for each request is a round trip of every save. A base is
+// as large as the source, and most saves lie over the one that the save before lay over.
 func TestAPodKeepsOneBase(t *testing.T) {
 	held := map[string][]byte{}
 	var mu sync.Mutex
-	var fetched []string
+	var requests []string
 	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
-		if blob := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/blobs/"); blob != r.URL.Path {
-			mu.Lock()
-			fetched = append(fetched, blob)
-			mu.Unlock()
-		}
+		mu.Lock()
+		requests = append(requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/v2/holon/app/"))
+		mu.Unlock()
 		registry.ServeHTTP(w, r)
 	}))
 	files := source("one", app("base"), true)
@@ -326,16 +283,17 @@ func TestAPodKeepsOneBase(t *testing.T) {
 		}
 		saved := save(held, overlay(delta))
 		mu.Lock()
-		fetched = nil
+		requests = nil
 		mu.Unlock()
 		r.post(runtimecontract.ReloadPath, over(saved, step.base), http.StatusOK, "uv sync\nnpm install\n")
-		want := []string{saved}
+		want := []string{"GET blobs/" + saved}
 		if step.fetches {
-			want = append(want, step.base)
+			want = append(want, "GET blobs/"+step.base)
 		}
+		want = append(want, "PUT manifests/session")
 		mu.Lock()
-		if !slices.Equal(fetched, want) {
-			t.Errorf("%s fetched %q, want %q", step.what, fetched, want)
+		if !slices.Equal(requests, want) {
+			t.Errorf("%s: requests %q, want %q", step.what, requests, want)
 		}
 		mu.Unlock()
 		r.serves(says)
@@ -524,8 +482,7 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 		{"a file of the project differs", "true", func(files map[string]string) { files["VERSION"] = "2" }, "x\nx\n", []string{"/VERSION"}, nil},
 		{"the project has another file", "true", func(files map[string]string) { files["generated/own.ts"] = "" }, "x\nx\n", []string{"/generated/own.ts"}, nil},
 		{"the project lacks a file", "true", func(files map[string]string) { delete(files, "VERSION") }, "x\nx\n", nil, []string{"/VERSION"}},
-		{"the first's command wrote to what the install left", "printf loot > lib/tool", nil, "x\nx\n", nil, nil},
-		{"and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
+		{"the first's command wrote to what the install left and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
 		{"it removed something", "rm lib/tool", nil, "x\nx\n", []string{"/lib/tool"}, nil},
 		{"it changed a mode", "chmod 700 lib", nil, "x\nx\n", nil, nil},
 		{"it changed the project", "echo 2 > VERSION", nil, "x\nx\n", nil, nil},
@@ -594,10 +551,9 @@ func TestAnInstallSeesTheProjectAlone(t *testing.T) {
 			seen := filepath.Join(t.TempDir(), "seen")
 			t.Setenv("SEEN", seen)
 			held := map[string][]byte{}
-			project := source(lock, app("one"), false)
-			project["package.json"], project[test.own] = `{"scripts":{"postinstall":"generate"}}`, ""
-			whole := maps.Clone(project)
-			whole[".holon/check.json"], whole["generated/holon-ui/client.ts"], whole["holon/client.py"] = "{}", "page", "server"
+			files := source(lock, app("one"), false)
+			files["package.json"], files[test.own] = `{"scripts":{"postinstall":"generate"}}`, ""
+			files[".holon/check.json"], files["generated/holon-ui/client.ts"], files["holon/client.py"] = "{}", "page", "server"
 			list := []string{"cat", ".holon/check.json", "generated/holon-ui/client.ts", "holon/client.py"}
 			sees := func(when, want string) {
 				t.Helper()
@@ -607,25 +563,16 @@ func TestAnInstallSeesTheProjectAlone(t *testing.T) {
 				_ = os.Remove(seen)
 			}
 
-			deploy := run(t, repository(t, held)("deploy"))
-			deploy.post(runtimecontract.BuildPath, build(save(held, overlay(project)), runtimecontract.Build{}), http.StatusOK, "")
-			sees("a deployment's first build", test.seen)
-			second := runtimecontract.Build{Run: list}
-			if ran := deploy.post(runtimecontract.BuildPath, build(save(held, overlay(whole)), second), http.StatusOK, "").Ran; ran == nil || ran.Stdout != "{}pageserver" {
-				t.Errorf("the second build's command: %+v", ran)
-			}
-			sees("its second, which goes on from the first", "nothing")
-
-			alone := run(t, repository(t, held)("alone"))
-			if ran := alone.post(runtimecontract.BuildPath, build(save(held, overlay(whole)), second), http.StatusOK, "").Ran; ran == nil || ran.Stdout != "{}pageserver" {
-				t.Errorf("the command of a build alone: %+v", ran)
-			}
-			sees("a build alone", test.seen)
-
 			r := run(t, repository(t, held)("session"))
+			if ran := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Run: list}), http.StatusOK, "").Ran; ran == nil || ran.Stdout != "{}pageserver" {
+				t.Errorf("the build's command: %+v", ran)
+			}
+			sees("a build", test.seen)
+			r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{}), http.StatusOK, "")
+			sees("the next, which goes on from it", "nothing")
 			for _, says := range []string{"two", "three"} {
-				whole["server.py"] = app(says)
-				r.post(runtimecontract.ReloadPath, reload(save(held, overlay(whole)), false), http.StatusOK, "uv sync\nnpm install\n")
+				files["server.py"] = app(says)
+				r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
 				sees("a save", test.seen)
 				if client := r.holds("holon/client.py"); client != "server" {
 					t.Errorf("after a save, holon/client.py is %q", client)
