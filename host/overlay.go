@@ -317,14 +317,46 @@ func (s *supervisor) scan() map[string]trace {
 	return nil
 }
 
+// change names the files and links in which an overlay differs from the one before.
+type change struct {
+	Changed []string `json:"changed"`
+	Removed []string `json:"removed"`
+}
+
+// since returns how now differs from before. A directory alone makes no difference.
+func since(before, now map[string]entry) change {
+	var c change
+	for name, brought := range now {
+		if !brought.mode.IsDir() && brought != before[name] {
+			c.Changed = append(c.Changed, name)
+		}
+	}
+	for name, brought := range before {
+		if after, stays := now[name]; !brought.mode.IsDir() && (!stays || after.mode.IsDir()) {
+			c.Removed = append(c.Removed, name)
+		}
+	}
+	slices.Sort(c.Changed)
+	slices.Sort(c.Removed)
+	return c
+}
+
+// within reports whether all that changed is one of paths or below one.
+func (c change) within(paths []string) bool {
+	return !slices.ContainsFunc(slices.Concat(c.Changed, c.Removed), func(name string) bool { return !within(name, paths) })
+}
+
+func within(name string, paths []string) bool {
+	return slices.ContainsFunc(paths, func(path string) bool { return name == path || strings.HasPrefix(name, path+"/") })
+}
+
 // split tells an overlay's project from what the CLI generated beside it. A directory that the generated ones are in is
 // the project's only if it holds something else of the project: an install can tell by a directory that is empty.
 func split(entries map[string]entry) (project, generated map[string]entry) {
 	project, generated = map[string]entry{}, map[string]entry{}
 	above := map[string]bool{}
 	for name, brought := range entries {
-		in := func(dir string) bool { return name == dir || strings.HasPrefix(name, dir+"/") }
-		if slices.ContainsFunc(recipe.Generated, in) {
+		if within(name, recipe.Generated) {
 			generated[name] = brought
 			continue
 		}
@@ -615,16 +647,19 @@ func (s *supervisor) layer(w io.Writer, kept []string, upper bool) (digest.Diges
 	return uncompressed.Digest(), err
 }
 
-// record tags overlay as the one this pod runs, which is what the pod starts from next time.
-func record(ctx context.Context, repository *remote.Repository, tag string, overlay ocispec.Descriptor, page bool) error {
+// record tags overlay as the one this pod runs for reload, which is what the pod starts from next time.
+func record(ctx context.Context, repository *remote.Repository, tag string, overlay ocispec.Descriptor, reload runtimecontract.Reload) error {
 	overlay.MediaType = runtimecontract.OverlayMediaType
 	manifest := ocispec.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
 		ArtifactType: runtimecontract.OverlayMediaType, Config: ocispec.DescriptorEmptyJSON, Layers: []ocispec.Descriptor{overlay},
 		Annotations: map[string]string{ocispec.AnnotationCreated: time.Now().UTC().Format(time.RFC3339)},
 	}
-	if page {
+	if reload.Page {
 		manifest.Annotations[runtimecontract.PageAnnotation] = "true"
+	}
+	if reload.Mount != "" {
+		manifest.Annotations[runtimecontract.MountAnnotation] = reload.Mount
 	}
 	document, _ := json.Marshal(manifest)
 	_, err := oras.TagBytes(ctx, repository, manifest.MediaType, document, tag)
@@ -650,5 +685,8 @@ func recorded(ctx context.Context, repository *remote.Repository, tag string) (*
 	case json.Unmarshal(document, &manifest) != nil || len(manifest.Layers) != 1 || !protocol.ValidDigest(manifest.Layers[0].Digest.String()):
 		return nil, errors.New("the tag names no overlay")
 	}
-	return &runtimecontract.Reload{Source: manifest.Layers[0].Digest.String(), Page: manifest.Annotations[runtimecontract.PageAnnotation] == "true"}, nil
+	return &runtimecontract.Reload{
+		Source: manifest.Layers[0].Digest.String(),
+		Page:   manifest.Annotations[runtimecontract.PageAnnotation] == "true", Mount: manifest.Annotations[runtimecontract.MountAnnotation],
+	}, nil
 }

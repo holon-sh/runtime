@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -169,46 +170,29 @@ func (t *tail) String() string {
 	return string(t.kept)
 }
 
+// child is a process that answers requests: the app, or the development server of its page.
 type child struct {
-	*httputil.ReverseProxy
-	// running is what the app was started for: its overlay and whether its page was built.
+	http.Handler
+	name, address string
+	// running is the reload that the app runs, without the hook, and the Mount of what a page server serves. The loop
+	// alone uses it.
 	running runtimecontract.Reload
+	command *exec.Cmd
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
 
-// launch starts the app and waits until it accepts connections. What the app prints goes to the pod's log, and to
-// output for whoever asked for the app.
+// launch starts the app and waits until it accepts connections.
 func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, argv []string, output io.Writer) error {
-	address, err := loopbackAddress()
+	app, err := s.spawn("application", argv, output)
+	if err == nil {
+		err = app.accepts(ctx, "tcp", app.address)
+	}
 	if err != nil {
 		return err
 	}
-	target := &url.URL{Scheme: "http", Host: address}
-	alive, cancel := context.WithCancel(context.Background())
-	c := &child{running: running, cancel: cancel, done: make(chan struct{})}
-	command := s.command(alive, argv, "HOST=127.0.0.1", "PORT="+target.Port())
-	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
-	command.WaitDelay = 5 * time.Second
-	passed, err := start(command, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr))
-	if err != nil {
-		cancel()
-		return fmt.Errorf("start application: %w", err)
-	}
-	go func() {
-		_ = command.Wait()
-		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		passed()
-		close(c.done)
-	}()
-	if err := dial(ctx, address, c.done); err != nil {
-		c.stop()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("application exited before ready: %v", command.ProcessState)
-	}
-	c.ReverseProxy = &httputil.ReverseProxy{
+	target := &url.URL{Scheme: "http", Host: app.address}
+	app.serve(&s.app, running, &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -219,21 +203,66 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
-	}
-	s.app.Store(c)
-	go func() {
-		<-c.done
-		if s.app.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
-		}
-	}()
+	})
 	return nil
 }
 
+// spawn starts argv in the source directory, with a loopback HOST and PORT of its own. What it prints goes to the pod's
+// log, and to output for whoever asked for it.
+func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...string) (*child, error) {
+	address, err := loopbackAddress()
+	if err != nil {
+		return nil, err
+	}
+	host, port, _ := net.SplitHostPort(address)
+	alive, cancel := context.WithCancel(context.Background())
+	command := s.command(alive, argv, append(env, "HOST="+host, "PORT="+port)...)
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
+	command.WaitDelay = 5 * time.Second
+	passed, err := start(command, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr))
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("start %s: %w", name, err)
+	}
+	c := &child{name: name, address: address, command: command, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		_ = command.Wait()
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		passed()
+		close(c.done)
+	}()
+	return c, nil
+}
+
+// accepts waits until the child accepts connections at address, and stops one that does not.
+func (c *child) accepts(ctx context.Context, network, address string) error {
+	err := dial(ctx, network, address, c.done)
+	if err == nil {
+		return nil
+	}
+	c.stop()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%s exited before ready: %v", c.name, c.command.ProcessState)
+}
+
+// serve has the child answer the requests for slot with handler, until it exits or the loop takes it out of there.
+func (c *child) serve(slot *atomic.Pointer[child], running runtimecontract.Reload, handler http.Handler) {
+	c.running, c.Handler = running, handler
+	slot.Store(c)
+	go func() {
+		<-c.done
+		if slot.CompareAndSwap(c, nil) {
+			fmt.Fprintln(os.Stderr, c.name, "exited:", c.command.ProcessState)
+		}
+	}()
+}
+
 // dial waits until address accepts connections, or fails once done closes or ctx ends.
-func dial(ctx context.Context, address string, done <-chan struct{}) error {
+func dial(ctx context.Context, network, address string, done <-chan struct{}) error {
 	for {
-		if connection, err := new(net.Dialer).DialContext(ctx, "tcp", address); err == nil {
+		if connection, err := new(net.Dialer).DialContext(ctx, network, address); err == nil {
 			_ = connection.Close()
 			return nil
 		}
@@ -247,7 +276,7 @@ func dial(ctx context.Context, address string, done <-chan struct{}) error {
 	}
 }
 
-// stop asks the app's process group to end, kills what remains of it after five seconds, and waits for the app.
+// stop asks the child's process group to end, kills what remains of it after five seconds, and waits for the child.
 func (c *child) stop() {
 	if c != nil {
 		c.cancel()
@@ -255,7 +284,7 @@ func (c *child) stop() {
 	}
 }
 
-// loopbackAddress reserves a free loopback port for the app.
+// loopbackAddress reserves a free loopback port for a child.
 func loopbackAddress() (string, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

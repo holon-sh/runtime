@@ -2,6 +2,7 @@ package host
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -36,8 +37,8 @@ import (
 	"oras.land/oras-go/v2/content/memory"
 )
 
-// app is a fake application whose reply names its source. It records its pid and makes a file of its own, and prints
-// that it serves.
+// app is a fake application whose reply names its source and what it was asked. It records its pid and makes a file of
+// its own, and prints that it serves.
 func app(message string) string {
 	return `import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -50,16 +51,76 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps(["` + message + `", self.headers["Host"], self.headers["X-Forwarded-Host"]]).encode())
+        self.wfile.write(json.dumps(["` + message + `", self.headers["Host"], self.headers["X-Forwarded-Host"], self.command, self.path]).encode())
+
+    do_POST = do_GET
 
 HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()
 `
 }
 
+// pageServer is a fake development server of a page. It records its pid, writes the view when it starts, appends what
+// it is told of changes to the file changes, refusing those of a file called refused, and serves its base path, the
+// files below it that are not called missing, and an echo.
+const pageServer = `import os, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingMixIn, UnixStreamServer
+
+open("page.pid", "w").write(str(os.getpid()))
+os.makedirs("dist/mcp", exist_ok=True)
+open("dist/mcp/index.html", "w").write("view\n")
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b""):
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+class Page(Handler):
+    def do_GET(self):
+        if self.headers["Upgrade"]:
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", self.headers["Upgrade"])
+            self.end_headers()
+            self.wfile.write(self.path.encode() + b" echoes " + self.rfile.readline())
+            self.close_connection = True
+        elif self.path.startswith(os.environ["HOLON_PAGE_BASE"]) and "missing" not in self.path:
+            own = "%s:%d" % self.server.server_address
+            self.reply(200, ("page " + self.path + (" at its own host" if self.headers["Host"] == own else "")).encode())
+        else:
+            self.reply(404, b"no such file")
+
+    do_HEAD = do_GET
+
+class Control(Handler):
+    def do_POST(self):
+        told = self.rfile.read(int(self.headers["Content-Length"]))
+        with open("changes", "ab") as changes:
+            changes.write(self.path.encode() + b" " + told + b"\n")
+        self.reply(500 if b"refused" in told else 204)
+
+class ControlServer(ThreadingMixIn, UnixStreamServer):
+    daemon_threads = True
+
+control = ControlServer(os.environ["HOLON_PAGE_SOCKET"], Control)
+threading.Thread(target=control.serve_forever, daemon=True).start()
+ThreadingHTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Page).serve_forever()
+`
+
 // tools stand in for the development image's toolchains. Each prints how it was called and leaves what the real one
-// leaves: uv a virtual environment whose python starts the server from a process of its own, npm its modules, a mark
-// in the lockfile and the page, and go the server. An install first runs a uv.lock that is a script, and the page's
-// build ends with the script page, if there is one.
+// leaves: uv a virtual environment whose python starts the server from a process of its own, npm its modules, of which
+// page.py is the page's development server, a mark in the lockfile and the page, and go the server. That prints the
+// view too, which a server may embed. An install first runs a uv.lock that is a script, and the page's build ends with
+// the script page, if there is one.
 var tools = map[string]string{
 	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
 	"uv": `#!/bin/sh
@@ -79,12 +140,14 @@ chmod 755 .venv/bin/python
 	"npm": `#!/bin/sh
 echo "npm $*"
 case $1 in
-install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null; ! test -f package-lock.json || echo installed >> package-lock.json;;
+install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null; ! test -f package-lock.json || echo installed >> package-lock.json
+	! test -f page.py || { mkdir -p node_modules/.bin && { echo '#!/usr/bin/env python3'; cat page.py; } > node_modules/.bin/holon-ui-dev && chmod 755 node_modules/.bin/holon-ui-dev; };;
 run) mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
 esac
 `,
 	"go": `#!/bin/sh
 echo "go $1"
+cat dist/mcp/index.html 2>/dev/null
 mkdir -p .holon && { echo '#!/usr/bin/env python3'; cat server.go; } > .holon/server && chmod 755 .holon/server
 `,
 }
@@ -104,6 +167,18 @@ func source(lock, main string, page bool) map[string]string {
 	files := map[string]string{"pyproject.toml": "", "uv.lock": lock, "server.py": main}
 	if page {
 		files["package.json"], files["package-lock.json"] = `{"scripts":{"build":"vite build"}}`, `{"packages":{"":{}}}`
+	}
+	return files
+}
+
+// paged is a Go project that serves main, with a page that server, if there is one, serves while it is developed.
+func paged(server, main string) map[string]string {
+	files := map[string]string{
+		"go.mod": "module app\n", "server.go": main, "package.json": `{"scripts":{"build":"vite build"}}`, "package-lock.json": "{}",
+		"vite.config.ts": `import { holon } from "holon-ui/vite";`,
+	}
+	if server != "" {
+		files["page.py"] = server
 	}
 	return files
 }
@@ -220,6 +295,12 @@ func reload(source string, page bool) []byte {
 	return request
 }
 
+// mounted asks a pod to run the overlay named source and serve its page at mount while it is developed.
+func mounted(source, mount string) []byte {
+	request, _ := json.Marshal(runtimecontract.Reload{Source: source, Page: true, Mount: mount})
+	return request
+}
+
 // build asks a pod to build the overlay named source as asked.
 func build(source string, asked runtimecontract.Build) []byte {
 	asked.Source = source
@@ -330,7 +411,7 @@ func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 		close(r.exited)
 	}()
 	t.Cleanup(func() { stop(); <-r.exited })
-	if dial(t.Context(), r.address, r.exited) != nil {
+	if dial(t.Context(), "tcp", r.address, r.exited) != nil {
 		t.Fatalf("runtime exited: %v", r.err)
 	}
 	return r
@@ -466,13 +547,22 @@ func (r *running) post(path string, body []byte, status int, output string) runt
 // serves fails the test unless the app answers as the one whose reply names message.
 func (r *running) serves(message string) {
 	r.t.Helper()
-	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["`+message+`", "app.example", "session.example"]` {
-		r.t.Fatalf("want %s: %d %s", message, status, body)
+	r.gets(http.MethodGet, "/", `["`+message+`", "app.example", "session.example", "GET", "/"]`)
+}
+
+// gets fails the test unless a request is answered with body.
+func (r *running) gets(method, path, body string) {
+	r.t.Helper()
+	if status, got := r.send(method, path, nil); status != http.StatusOK || got != body {
+		r.t.Fatalf("%s %s: %d %q, want %q", method, path, status, got, body)
 	}
 }
 
-func (r *running) pid() int {
-	pid, _ := os.ReadFile(filepath.Join(r.root, "pid"))
+func (r *running) pid() int { return r.process("pid") }
+
+// process returns the pid that a process recorded in the file name.
+func (r *running) process(name string) int {
+	pid, _ := os.ReadFile(filepath.Join(r.root, name))
 	id, _ := strconv.Atoi(string(pid))
 	return id
 }
@@ -649,6 +739,18 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			}
 		})
 	})
+	t.Run("with the page server the pod before it recorded", func(t *testing.T) {
+		served := save(held, overlay(paged(pageServer, app("served"))))
+		t.Run("the pod that records", func(t *testing.T) {
+			run(t, record("served")).post(runtimecontract.ReloadPath, mounted(served, "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+		})
+		t.Run("the pod after it", func(t *testing.T) {
+			r := run(t, record("served"))
+			r.gets(http.MethodGet, "/", "page /chat/ at its own host")
+			r.gets(http.MethodPost, "/", `["served", "app.example", "session.example", "POST", "/"]`)
+			r.post(runtimecontract.ReloadPath, mounted(served, "/chat/"), http.StatusOK, "")
+		})
+	})
 }
 
 func TestBuild(t *testing.T) {
@@ -786,6 +888,170 @@ func TestRequestsWait(t *testing.T) {
 	}
 	if answer := <-served; !strings.HasPrefix(answer, `200["second"`) {
 		t.Fatalf("once the pod has returned to the app before: %s", answer)
+	}
+	files := paged(pageServer, "")
+	maps.Copy(files, source(waiting, app("fourth"), true))
+	delete(files, "server.go")
+	saved, served = during(mounted(save(held, overlay(files)), "/chat/"))
+	if answer := <-served; !strings.HasPrefix(answer, "200page /chat/") {
+		t.Fatalf("once the page server runs: %s", answer)
+	}
+	if answer := <-saved; !strings.HasPrefix(answer, "200 ") {
+		t.Fatalf("the save with a page server: %s", answer)
+	}
+}
+
+func TestPageServer(t *testing.T) {
+	held := map[string][]byte{}
+	var recordFails atomic.Bool
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if r.Method == http.MethodPut && recordFails.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	files := paged(pageServer, app("first"))
+	files["ui/old.ts"], files["hooks/pre-deploy"] = "old", "#!/bin/sh\necho ran >> hooked\n"
+	var source string
+	post := func(output string) {
+		t.Helper()
+		source = save(held, overlay(files))
+		r.post(runtimecontract.ReloadPath, mounted(source, "/chat/"), http.StatusOK, output)
+	}
+	// ran fails the test unless the app and the page server are the ones before, or others, as said.
+	server, page := 0, 0
+	ran := func(sameApp, samePage bool) {
+		t.Helper()
+		if app, pageNow := r.pid(), r.process("page.pid"); (app == server) != sameApp || (pageNow == page) != samePage || !alive(app) || !alive(pageNow) {
+			t.Fatalf("the app was %d and is %d, the page server was %d and is %d", server, app, page, pageNow)
+		} else {
+			server, page = app, pageNow
+		}
+	}
+	// The page server has written the view by the time the server is compiled.
+	post("npm install\ngo build\nview\n")
+	ran(false, false)
+
+	r.gets(http.MethodGet, "/", "page /chat/ at its own host")
+	r.gets(http.MethodGet, "/ui/main.ts?import&t=1", "page /chat/ui/main.ts?import&t=1 at its own host")
+	r.gets(http.MethodGet, "/a%2Fb", "page /chat/a%2Fb at its own host")
+	r.gets(http.MethodHead, "/", "")
+	for _, request := range [][2]string{{http.MethodGet, "/missing?q"}, {http.MethodGet, "/mcp"}, {http.MethodGet, "/mcp/chat"}, {http.MethodPost, "/"}} {
+		r.gets(request[0], request[1], `["first", "app.example", "session.example", "`+request[0]+`", "`+request[1]+`"]`)
+	}
+	connection, err := net.Dial("tcp", r.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = connection.Close() }()
+	_, _ = io.WriteString(connection, "GET /hmr HTTP/1.1\r\nHost: app.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	stream := bufio.NewReader(connection)
+	if response, err := http.ReadResponse(stream, nil); err != nil || response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %+v %v", response, err)
+	}
+	_, _ = io.WriteString(connection, "ping\n")
+	if line, _ := stream.ReadString('\n'); line != "/chat/hmr echoes ping\n" {
+		t.Fatalf("over the upgraded connection: %q", line)
+	}
+
+	// The app runs on through a save of the page alone, which is recorded and then runs like any other.
+	delete(files, "ui/old.ts")
+	files["ui/main.ts"], files["generated/holon-ui/index.mjs"], files["vite.config.ts"] = "main", "client", files["vite.config.ts"]+"\n"
+	post("")
+	ran(true, true)
+	if recorded, page := recordedFor(held, "session"); recorded != source || !page {
+		t.Fatalf("the pod recorded %s, page %v, want %s", recorded, page, source)
+	}
+	recordFails.Store(true)
+	post("")
+	recordFails.Store(false)
+	ran(true, true)
+	files["server.go"], files["ui.go"], files["ui/main.ts"] = app("second"), "", "main again"
+	post("go build\nview\n")
+	ran(false, true)
+	if told := r.holds("changes"); told != `/changed {"changed":["generated/holon-ui/index.mjs","ui/main.ts","vite.config.ts"],"removed":["ui/old.ts"]}
+/changed {"changed":["server.go","ui.go","ui/main.ts"],"removed":[]}
+` {
+		t.Fatalf("the page server was told %s", told)
+	}
+
+	// Another page server takes the place of one that refuses a change, or that is gone.
+	files["ui/refused.ts"] = ""
+	post("")
+	ran(true, false)
+	if err := syscall.Kill(page, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	r.wait("the page server's exit", func() bool {
+		status, _ := r.send(http.MethodGet, "/", nil)
+		return status == http.StatusServiceUnavailable
+	})
+	r.gets(http.MethodPost, "/mcp", `["second", "app.example", "session.example", "POST", "/mcp"]`)
+	post("")
+	ran(true, false)
+	r.gets(http.MethodGet, "/", "page /chat/ at its own host")
+
+	// What the app cannot run on through replaces it, and an install the page server too.
+	hooked, _ := json.Marshal(runtimecontract.Reload{Source: source, Page: true, Mount: "/chat/", Hook: true})
+	r.post(runtimecontract.ReloadPath, hooked, http.StatusOK, "go build\nview\n")
+	ran(false, true)
+	if hooked := r.holds("hooked"); hooked != "ran\n" {
+		t.Fatalf("the hook asked for once: %q", hooked)
+	}
+	files["package-lock.json"] = "{}\n"
+	post("npm install\ngo build\nview\n")
+	ran(false, false)
+	r.post(runtimecontract.ReloadPath, mounted(source, "/other/"), http.StatusOK, "go build\nview\n")
+	ran(false, false)
+	r.gets(http.MethodGet, "/", "page /other/ at its own host")
+
+	// A build has the page itself, and the pod then returns to the page server.
+	built := r.post(runtimecontract.BuildPath, build(source, runtimecontract.Build{Page: true, Run: []string{"cat", "dist/index.html"}}), http.StatusOK, "")
+	if built.Ran == nil || built.Ran.Stdout != "page\n" || alive(page) || alive(server) {
+		t.Fatalf("built %+v, with the page server running %v and the app %v", built.Ran, alive(page), alive(server))
+	}
+	r.gets(http.MethodGet, "/", "page /other/ at its own host")
+	r.gets(http.MethodPost, "/", `["second", "app.example", "session.example", "POST", "/"]`)
+	ran(false, false)
+	r.post(runtimecontract.ReloadPath, reload(source, true), http.StatusOK, "npm run build\ngo build\nview\n")
+	r.serves("second")
+	if alive(page) {
+		t.Fatal("the page server runs beside an app that serves its page")
+	}
+}
+
+func TestAPageThatIsBuiltWhereItCannotBeServed(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := paged("", app("first"))
+	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\nnpm run build\ngo build\n")
+	r.serves("first")
+	files["ui/main.ts"], files["server.go"] = "main", app("second")
+	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm run build\ngo build\n")
+	r.serves("second")
+}
+
+func TestAPageServerThatDoesNotStart(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := paged(`import os
+if os.path.exists("ui/refused.ts"):
+    print("no configuration", flush=True)
+    raise SystemExit(3)
+`+pageServer, app("first"))
+	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/"), http.StatusOK, "npm install\ngo build\nview\n")
+	served := r.process("page.pid")
+	// The one that runs refuses this change, and no other starts with it.
+	files["ui/refused.ts"] = ""
+	reply := r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/"), http.StatusInternalServerError, "no configuration\n")
+	if !strings.Contains(reply.Error, "page server exited before ready") {
+		t.Fatalf("reply %+v", reply)
+	}
+	r.gets(http.MethodGet, "/", "page / at its own host")
+	r.gets(http.MethodPost, "/", `["first", "app.example", "session.example", "POST", "/"]`)
+	if alive(served) || r.holds("ui/refused.ts") != "nothing" {
+		t.Fatalf("the pod did not return to the save before: ui/refused.ts holds %q", r.holds("ui/refused.ts"))
 	}
 }
 
