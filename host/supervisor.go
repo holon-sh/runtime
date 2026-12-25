@@ -452,38 +452,52 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 
 // prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
 // due: the install when what decides it changed, or cannot be known without installing, then the page's build where
-// asked, the server's, and the hook where asked. For reloads the directory is a working directory, which the app's tools
-// go on from. It starts from the seed again for the other profile, after a step that left nothing to go on from, and for
-// a build, unless resume finds that starting there would only repeat the install before.
+// asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
+// comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
+// seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
+// that starting there would only repeat the install before.
 func (s *supervisor) prepare(ctx context.Context, next *staged, page, hook bool, output io.Writer) error {
 	s.app.Swap(nil).stop()
-	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && !s.resume(next)
-	if !fresh {
-		if err := s.apply(next); err != nil {
+	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(next)
+	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
+	due := fresh || !resumed && (next.steps.Open || next.install != s.held.installed)
+	if !fresh && !resumed {
+		if err := s.apply(next, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			fresh = true
+			fresh, due = true, true
 		}
 	}
 	if fresh {
-		if err := errors.Join(s.empty(), s.apply(next)); err != nil {
+		if err := errors.Join(s.empty(), s.apply(next, due)); err != nil {
 			s.held.torn = true
 			return fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
-	// The files there are links to the staged ones, whose removal shows as a change of them.
-	_ = remove(next.dir)
-	due := next.installs(s.held)
-	s.held = tree{profile: next.profile, entries: next.entries, installed: s.held.installed}
+	project, generated := split(next.entries)
 	if due {
-		s.held.installed = ""
+		s.held = tree{profile: next.profile, entries: project}
+		// The files there are links to the staged ones, whose removal shows as a change of them.
+		for name, brought := range project {
+			if !brought.mode.IsDir() {
+				_ = os.Remove(filepath.Join(next.dir, name))
+			}
+		}
 		if err := s.run(ctx, next.steps.Install, output); err != nil {
 			return err
 		}
 		s.held.installed = next.install
+		if next.profile == recipe.Deployment {
+			s.held.left = s.scan()
+		}
 	}
-	if next.profile == recipe.Deployment {
-		s.held.left = s.scan()
+	if due || resumed {
+		if err := s.bring(next.dir, generated, true); err != nil {
+			s.held.torn = true
+			return fmt.Errorf("add what the CLI generated: %w", err)
+		}
 	}
+	s.held.entries = next.entries
+	_ = remove(next.dir)
 	var after [][]string
 	if page {
 		after = append(after, next.steps.Build...)

@@ -328,30 +328,71 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 	}
 }
 
-// TestABuildInstallsAgainWhatMaySeeMoreThanItsInputs is of installs whose result can depend on any file of the overlay,
-// the CLI's own included.
-func TestABuildInstallsAgainWhatMaySeeMoreThanItsInputs(t *testing.T) {
-	for _, test := range []struct{ name, file, content string }{
-		{"a script of the project's", "package.json", `{"scripts":{"postinstall":"generate"}}`},
-		{"a Python build that finds its packages in the tree", "pyproject.toml", `[build-system]
-requires = ["setuptools"]
-build-backend = "setuptools.build_meta"
+func TestABuildAfterOneThatFailedInstallsAgain(t *testing.T) {
+	installs := filepath.Join(t.TempDir(), "installs")
+	t.Setenv("INSTALLS", installs)
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	built := save(held, overlay(source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)))
+	r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Run: []string{"no-such-command"}}), http.StatusInternalServerError, "")
+	r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{}), http.StatusOK, "")
+	if ran := at(installs); ran != "x\nx\n" {
+		t.Fatalf("installs %q", ran)
+	}
+}
 
-[tool.setuptools.packages.find]
-include = ["app*", "holon*"]
-`},
+// TestAnInstallSeesTheProjectAlone is of installs that look at the whole directory, as a script of the project's does, or
+// a Python build that finds its packages there: what the CLI generated is there for the steps after them alone.
+func TestAnInstallSeesTheProjectAlone(t *testing.T) {
+	const lock = "#!/bin/sh\nls -d .holon holon generated generated/* >> $SEEN 2> /dev/null\necho installed >> $SEEN\n"
+	for _, test := range []struct{ name, own, seen string }{
+		{"which has nothing beside what the CLI generates", "own.ts", "installed\n"},
+		{"which has", "generated/own.ts", "generated\ngenerated/own.ts\ninstalled\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			seen := filepath.Join(t.TempDir(), "seen")
+			t.Setenv("SEEN", seen)
 			held := map[string][]byte{}
-			r := run(t, repository(t, held)("session"))
-			files := source("#!/bin/sh\nmkdir -p .venv && ls -d app holon > .venv/packages 2> /dev/null || true\n", app("built"), false)
-			files[test.file], files["app/main.py"] = test.content, ""
-			for _, want := range []string{"app\n", "app\nholon\n"} {
-				reply := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Run: []string{"cat", ".venv/packages"}}), http.StatusOK, "")
-				if reply.Ran == nil || reply.Ran.Stdout != want {
-					t.Fatalf("installed %+v, want %q", reply.Ran, want)
+			project := source(lock, app("one"), false)
+			project["package.json"], project[test.own] = `{"scripts":{"postinstall":"generate"}}`, ""
+			whole := maps.Clone(project)
+			whole[".holon/check.json"], whole["generated/holon-ui/client.ts"], whole["holon/client.py"] = "{}", "page", "server"
+			list := []string{"cat", ".holon/check.json", "generated/holon-ui/client.ts", "holon/client.py"}
+			sees := func(when, want string) {
+				t.Helper()
+				if saw := at(seen); saw != want {
+					t.Errorf("%s: an install saw %q, want %q", when, saw, want)
 				}
-				files["holon/client.py"] = ""
+				_ = os.Remove(seen)
+			}
+
+			deploy := run(t, repository(t, held)("deploy"))
+			deploy.post(runtimecontract.BuildPath, build(save(held, overlay(project)), runtimecontract.Build{}), http.StatusOK, "")
+			sees("a deployment's first build", test.seen)
+			second := runtimecontract.Build{Run: list}
+			if ran := deploy.post(runtimecontract.BuildPath, build(save(held, overlay(whole)), second), http.StatusOK, "").Ran; ran == nil || ran.Stdout != "{}pageserver" {
+				t.Errorf("the second build's command: %+v", ran)
+			}
+			sees("its second, which goes on from the first", "nothing")
+
+			alone := run(t, repository(t, held)("alone"))
+			if ran := alone.post(runtimecontract.BuildPath, build(save(held, overlay(whole)), second), http.StatusOK, "").Ran; ran == nil || ran.Stdout != "{}pageserver" {
+				t.Errorf("the command of a build alone: %+v", ran)
+			}
+			sees("a build alone", test.seen)
+
+			r := run(t, repository(t, held)("session"))
+			for _, says := range []string{"two", "three"} {
+				whole["server.py"] = app(says)
+				r.post(runtimecontract.ReloadPath, reload(save(held, overlay(whole)), false), http.StatusOK, "uv sync\nnpm install\n")
+				sees("a save", test.seen)
+				if client := r.holds("holon/client.py"); client != "server" {
+					t.Errorf("after a save, holon/client.py is %q", client)
+				}
+				// What the app's tools make there is gone for the next install too.
+				if err := os.WriteFile(filepath.Join(r.root, ".holon", "made"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}

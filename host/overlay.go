@@ -74,11 +74,6 @@ type staged struct {
 	install digest.Digest
 }
 
-// installs reports whether next's install is due on what the source directory holds.
-func (next *staged) installs(held tree) bool {
-	return next.steps.Open || next.install != held.installed
-}
-
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
@@ -200,15 +195,55 @@ func (next *staged) unpack(root *os.Root, overlay io.Reader) error {
 	}
 }
 
-// apply makes the source directory hold next's overlay, beside what the app's tools made there. It looks at what is
-// on disk, because a tool can have changed any of it: what a tool removed, or put something else in the place of, is
-// brought again, and nothing is changed through a link. A file that is there, and that neither the save nor a due
-// install asks anew, stays as it is, with what a tool may have written into it.
-func (s *supervisor) apply(next *staged) error {
-	// An install starts from the overlay's files exactly: what an earlier one wrote into a lockfile is not the save's.
-	exactly := next.installs(s.held)
-	for _, name := range slices.Sorted(maps.Keys(next.entries)) {
-		brought, path := next.entries[name], filepath.Join(s.root, name)
+// apply makes the source directory hold next's overlay, or its project alone for an install, beside what the app's tools
+// made there.
+func (s *supervisor) apply(next *staged, install bool) error {
+	entries := next.entries
+	if install {
+		entries, _ = split(entries)
+	}
+	if err := s.bring(next.dir, entries, install); err != nil {
+		return err
+	}
+	if install {
+		for _, name := range recipe.Generated {
+			if above, err := os.Lstat(filepath.Join(s.root, filepath.Dir(name))); err == nil && above.IsDir() {
+				if err := remove(filepath.Join(s.root, name)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	// What only the overlay before brought goes, unless a tool put something else in its place, or in the place of a
+	// directory it is in: that is the tool's.
+	before, there := slices.Sorted(maps.Keys(s.held.entries)), map[string]bool{".": true}
+	for _, name := range before {
+		if path, kind := filepath.Join(s.root, name), s.held.entries[name].mode.Type(); there[filepath.Dir(name)] {
+			found, err := os.Lstat(path)
+			if there[name] = err == nil && found.Mode().Type() == kind; there[name] && kind.IsDir() {
+				_ = os.Chmod(path, found.Mode().Perm()|0o700)
+			}
+		}
+	}
+	for _, name := range slices.Backward(before) {
+		if _, stays := entries[name]; !stays && there[name] {
+			// A directory stays if tools put something in it.
+			if err := os.Remove(filepath.Join(s.root, name)); err != nil && !errors.Is(err, syscall.ENOTEMPTY) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// bring puts entries, whose files are staged in dir, into the source directory. It looks at what is on disk, because a
+// tool can have changed any of it: what a tool removed, or put something else in the place of, is brought again, and
+// nothing is changed through a link. A file that is there and that the save does not change stays as it is, with what a
+// tool may have written into it, unless exactly asks for the overlay's bytes. An install does: what an earlier one
+// wrote into a lockfile is not the save's.
+func (s *supervisor) bring(dir string, entries map[string]entry, exactly bool) error {
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		brought, path := entries[name], filepath.Join(s.root, name)
 		there, err := os.Lstat(path)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -233,29 +268,10 @@ func (s *supervisor) apply(next *staged) error {
 			err = os.Symlink(brought.held, path)
 		default:
 			// The staged file stays, for an apply that starts again.
-			err = os.Link(filepath.Join(next.dir, name), path)
+			err = os.Link(filepath.Join(dir, name), path)
 		}
 		if err != nil {
 			return err
-		}
-	}
-	// What only the overlay before brought goes, unless a tool put something else in its place, or in the place of a
-	// directory it is in: that is the tool's.
-	before, there := slices.Sorted(maps.Keys(s.held.entries)), map[string]bool{".": true}
-	for _, name := range before {
-		if path, kind := filepath.Join(s.root, name), s.held.entries[name].mode.Type(); there[filepath.Dir(name)] {
-			found, err := os.Lstat(path)
-			if there[name] = err == nil && found.Mode().Type() == kind; there[name] && kind.IsDir() {
-				_ = os.Chmod(path, found.Mode().Perm()|0o700)
-			}
-		}
-	}
-	for _, name := range slices.Backward(before) {
-		if _, stays := next.entries[name]; !stays && there[name] {
-			// A directory stays if tools put something in it.
-			if err := os.Remove(filepath.Join(s.root, name)); err != nil && !errors.Is(err, syscall.ENOTEMPTY) {
-				return err
-			}
 		}
 	}
 	return nil
@@ -301,23 +317,40 @@ func (s *supervisor) scan() map[string]trace {
 	return nil
 }
 
-// project returns what an overlay holds of the project itself, without the directories that the CLI adds.
-func project(entries map[string]entry) map[string]entry {
-	own := maps.Clone(entries)
-	maps.DeleteFunc(own, func(name string, brought entry) bool {
-		return slices.ContainsFunc(recipe.Generated, func(dir string) bool {
-			return name == dir || strings.HasPrefix(name, dir+"/") || brought.mode.IsDir() && strings.HasPrefix(dir, name+"/")
-		})
-	})
-	return own
+// split tells an overlay's project from what the CLI generated beside it. A directory that the generated ones are in is
+// the project's only if it holds something else of the project: an install can tell by a directory that is empty.
+func split(entries map[string]entry) (project, generated map[string]entry) {
+	project, generated = map[string]entry{}, map[string]entry{}
+	above := map[string]bool{}
+	for name, brought := range entries {
+		in := func(dir string) bool { return name == dir || strings.HasPrefix(name, dir+"/") }
+		if slices.ContainsFunc(recipe.Generated, in) {
+			generated[name] = brought
+			continue
+		}
+		project[name] = brought
+		for at := filepath.Dir(name); at != "."; at = filepath.Dir(at) {
+			above[at] = true
+		}
+	}
+	for _, dir := range recipe.Generated {
+		for at := filepath.Dir(dir); at != "."; at = filepath.Dir(at) {
+			if brought, held := project[at]; held && brought.mode.IsDir() && !above[at] {
+				generated[at] = brought
+				delete(project, at)
+			}
+		}
+	}
+	return project, generated
 }
 
 // resume puts the source directory back to how the build before left it after its install, and reports whether next's
-// build can go on from there. It can where a build from the seed would come to the same: the install is the same and
-// runs none of the project's scripts, the project's own files are the same, and nothing the install left has changed
-// since. What was made since is removed. Otherwise the directory is left in no particular state.
+// build can go on from there. It can if the project is the same, because no install sees anything else of an overlay,
+// and if nothing the install left has changed since. What was made since is removed, and what the CLI generated too.
+// Otherwise the directory is left in no particular state.
 func (s *supervisor) resume(next *staged) bool {
-	if s.held.left == nil || next.installs(s.held) || !maps.Equal(project(next.entries), project(s.held.entries)) {
+	project, _ := split(next.entries)
+	if before, _ := split(s.held.entries); s.held.left == nil || !maps.Equal(project, before) {
 		return false
 	}
 	found := 0
