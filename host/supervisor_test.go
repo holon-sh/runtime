@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -726,6 +727,66 @@ func (r *running) poll(message string) {
 		status, body := r.send(http.MethodGet, "/", nil)
 		return status == http.StatusOK && strings.Contains(body, message)
 	})
+}
+
+// TestRequestsWait is of requests that come while what answers them does not run.
+func TestRequestsWait(t *testing.T) {
+	held := map[string][]byte{}
+	var recordWaits atomic.Bool
+	defer recordWaits.Store(false)
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		for r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/manifests/session") && recordWaits.Load() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	// None is coming.
+	response, err := http.Get("http://" + r.address)
+	if err != nil || response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("Retry-After") != "1" {
+		t.Fatalf("before the first save: %+v %v", response, err)
+	}
+	_ = response.Body.Close()
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("first"), false))), false), http.StatusOK, "uv sync\n")
+
+	// during sends a request while the install of a save runs, and returns the answer to each once that install has ended.
+	const waiting = "#!/bin/sh\ntouch $INSTALL\nuntil test -e $INSTALL.end; do sleep 0.02; done\n"
+	during := func(save []byte) (saved, served chan string) {
+		t.Helper()
+		install := filepath.Join(t.TempDir(), "install")
+		t.Setenv("INSTALL", install)
+		saved, served = make(chan string, 1), make(chan string, 1)
+		go func() { saved <- r.ask(t.Context(), runtimecontract.ReloadPath, save) }()
+		r.wait("the save's install", func() bool { return at(install) != "nothing" })
+		go func() {
+			status, body, err := r.do(t.Context(), http.MethodGet, "/", nil)
+			served <- fmt.Sprint(status, body, err)
+		}()
+		select {
+		case early := <-served:
+			t.Fatalf("while the app is replaced: %s", early)
+		case <-time.After(200 * time.Millisecond):
+		}
+		if err := os.WriteFile(install+".end", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return saved, served
+	}
+	recordWaits.Store(true)
+	saved, served := during(reload(save(held, overlay(source(waiting, app("second"), false))), false))
+	if answer := <-served; !strings.HasPrefix(answer, `200["second"`) {
+		t.Fatalf("once the next app runs, which is not recorded yet: %s", answer)
+	}
+	recordWaits.Store(false)
+	if answer := <-saved; !strings.HasPrefix(answer, "200 ") {
+		t.Fatalf("the save: %s", answer)
+	}
+	saved, served = during(reload(save(held, overlay(source(waiting+"exit 3\n", app("third"), false))), false))
+	if answer := <-saved; !strings.HasPrefix(answer, "500 ") {
+		t.Fatalf("a save that fails: %s", answer)
+	}
+	if answer := <-served; !strings.HasPrefix(answer, `200["second"`) {
+		t.Fatalf("once the pod has returned to the app before: %s", answer)
+	}
 }
 
 func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
