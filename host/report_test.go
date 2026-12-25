@@ -41,7 +41,8 @@ func TestWhatIsKilledEndsThePod(t *testing.T) {
 		if leader, err := syscall.Getpgid(server); err != nil || syscall.Kill(leader, syscall.SIGABRT) != nil {
 			t.Fatal("the app does not run")
 		}
-		ended(t, r, 134, `{"phase":"run","cause":"signal"}`)
+		// Nothing is left of the install that came before it either, so that Kubernetes gives what the app last wrote.
+		ended(t, r, 134, "")
 		if alive(server) {
 			t.Fatal("what the app started outlives it")
 		}

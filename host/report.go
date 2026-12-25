@@ -40,7 +40,7 @@ type Killed struct {
 	// Phase is what the pod last began.
 	Phase string `json:"phase"`
 	// Cause is "memory" if the kernel killed a process of the container for memory while the one that failed ran, and
-	// "signal" if any other signal ended it. A pod that has only begun a phase leaves none.
+	// "signal" if any other signal ended it. A pod that has only begun an install or a build leaves none.
 	Cause string `json:"cause,omitempty"`
 	// Status is the exit status an init gives a process that a signal ended, which the pod ends with: as Kubernetes
 	// sees it, the app's death is then the one it would be in production.
@@ -54,14 +54,20 @@ func (k Killed) Error() string {
 	return "killed by a signal: " + syscall.Signal(k.Status-128).String()
 }
 
-// leave writes the message of the container's end.
+// leave writes the message of the container's end. Of an app that runs it writes one only if the kernel killed it for
+// memory, and otherwise empties what an earlier phase left: Kubernetes gives a container that fails without a message
+// the last lines it wrote, and those say more of why an app died than its phase does.
 func leave(message Killed) {
-	data, _ := json.Marshal(message)
+	var data []byte
+	if message.Phase != phaseRun || message.Cause == "memory" {
+		data, _ = json.Marshal(message)
+	}
 	_ = os.WriteFile(terminationLog, data, 0o600)
 }
 
 // begin leaves that the pod now does phase, since a kernel that kills every process of the container at once leaves
-// nothing to say so afterwards. It returns how many processes the kernel had killed for memory by then.
+// nothing to say so afterwards. A pod that leaves nothing runs its app. It returns how many processes the kernel had
+// killed for memory by then.
 func begin(phase string) int {
 	leave(Killed{Phase: phase})
 	return oomKills()
