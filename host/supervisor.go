@@ -486,7 +486,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 			s.held.torn = true
 			// No result goes back of a command that was cut short or killed, so the end of what it printed does.
 			var printed tail
-			_, _ = printed.Write(stdout.Bytes())
+			_, _ = printed.Write(stdout.Bytes()[max(0, stdout.Len()-2*tailBytes):])
 			_, _ = printed.Write([]byte(stderr.String()))
 			reply.Output = printed.String()
 			return fmt.Errorf("the run command: %w", err)
