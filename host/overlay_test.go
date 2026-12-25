@@ -1,8 +1,11 @@
 package host
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -175,6 +178,244 @@ func TestASaveIsTwoRequestsToTheRegistry(t *testing.T) {
 	defer mu.Unlock()
 	if want := []string{"GET blobs/" + second, "PUT manifests/session"}; !slices.Equal(requests, want) {
 		t.Fatalf("requests %q, want %q", requests, want)
+	}
+}
+
+// TestASaveOverABase is of overlays that lie over another, each of which must leave the pod with what a whole overlay of
+// the same files leaves it with.
+func TestASaveOverABase(t *testing.T) {
+	type files = map[string]string
+	tests := []struct {
+		name               string
+		base, delta, whole files
+	}{
+		{"nothing changed", files{"a": "a", "run": "#!/bin/sh", "link": "-> a", "empty/": ""}, nil, files{"a": "a", "run": "#!/bin/sh", "link": "-> a", "empty/": ""}},
+		{"files changed, came and went", files{"a": "1", "b": "1", "in/c": "1"}, files{"a": "2", "in/.wh.c": "", "in/d": "2"}, files{"a": "2", "b": "1", "in/d": "2"}},
+		{"a file became executable", files{"run": "echo"}, files{"run": "#!/bin/sh"}, files{"run": "#!/bin/sh"}},
+		{"a directory lost its last file", files{"in/deep/a": "a", "b": "b"}, files{"in/deep/.wh.a": ""}, files{"b": "b"}},
+		{"a directory that has an entry did", files{"in/": "", "in/a": "a"}, files{"in/.wh.a": ""}, files{"in/": ""}},
+		{"a directory that has an entry got a file", files{"in/": "", "in/a": "a"}, files{"in/b": "b"}, files{"in/": "", "in/a": "a", "in/b": "b"}},
+		{"a directory got an entry", files{"in/a": "a"}, files{"in/": ""}, files{"in/": "", "in/a": "a"}},
+		{"a directory went", files{"in/": "", "in/a": "a", "in/deep/": "", "in/deep/b": "b", "in-out": "c"}, files{".wh.in": ""}, files{"in-out": "c"}},
+		{"a directory went and another came", files{"in/": "", "in/a": "a", "in/deep/b": "b"}, files{".wh.in": "", "in/c": "c"}, files{"in/c": "c"}},
+		{"a file replaced a directory", files{"in/": "", "in/deep/a": "a"}, files{"in": "a file"}, files{"in": "a file"}},
+		{"with a whiteout for what was in it", files{"in/": "", "in/deep/a": "a"}, files{"in": "a file", "in/deep/.wh.a": ""}, files{"in": "a file"}},
+		{"with a whiteout for the directory", files{"in/": "", "in/deep/a": "a"}, files{"in": "a file", ".wh.in": ""}, files{"in": "a file"}},
+		{"a directory replaced a file", files{"in": "a file"}, files{"in/": "", "in/a": "a"}, files{"in/": "", "in/a": "a"}},
+		{"with no entry", files{"in": "a file"}, files{"in/a": "a"}, files{"in/a": "a"}},
+		{"with a whiteout for the file", files{"in": "a file"}, files{".wh.in": "", "in/a": "a"}, files{"in/a": "a"}},
+		{"a link replaced a directory", files{"in/a": "a", "to/a": "b"}, files{"in": "-> to"}, files{"in": "-> to", "to/a": "b"}},
+		{"a directory replaced a link", files{"in": "-> to", "to/a": "a"}, files{"in/a": "b"}, files{"in/a": "b", "to/a": "a"}},
+		{"a file went and came again", files{"a": "1"}, files{".wh.a": "", "a": "2"}, files{"a": "2"}},
+		{"what went was not there", files{"a": "a"}, files{".wh.b": "", "in/.wh.c": "", "a/.wh.d": "", ".wh.": "", ".wh..": "", ".wh...": ""}, files{"a": "a"}},
+		{"a file is named as a whiteout is", files{"a": "a", ".wh.a": "a file", ".wh.b": "b"}, files{".wh..wh.b": ""}, files{"a": "a", ".wh.a": "a file"}},
+	}
+	project := source("one", app("running"), false)
+	base, delta, whole := maps.Clone(project), files{".wh.went": ""}, maps.Clone(project)
+	base["went"] = ""
+	for _, test := range tests {
+		// Each case has a directory of its own.
+		put := func(all, own files) {
+			for name, content := range own {
+				all[test.name+"/"+name] = content
+			}
+		}
+		put(base, test.base)
+		put(delta, test.delta)
+		put(whole, test.whole)
+	}
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	// tree returns what the pod holds once it has run asked, from a source directory with nothing of the cases.
+	tree := func(asked []byte) files {
+		t.Helper()
+		for _, request := range [][]byte{reload(save(held, overlay(project)), false), asked} {
+			if status, reply := r.send(http.MethodPost, runtimecontract.ReloadPath, request); status != http.StatusOK {
+				t.Fatalf("reload: %d %s", status, reply)
+			}
+		}
+		there := files{}
+		if err := filepath.WalkDir(r.root, func(path string, _ fs.DirEntry, err error) error {
+			info, statErr := os.Lstat(path)
+			if err = errors.Join(err, statErr); err == nil {
+				name, _ := filepath.Rel(r.root, path)
+				there[name] = info.Mode().String() + " " + at(path)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// These two differ each time that the app starts and that uv runs.
+		delete(there, "pid")
+		delete(there, ".venv/stamped")
+		return there
+	}
+	want := tree(reload(save(held, overlay(whole)), false))
+	for name, content := range whole {
+		mode := "-rw-r--r-- "
+		switch {
+		case strings.HasSuffix(name, "/"):
+			mode, content = "drwxr--r-- ", "a directory"
+		case strings.HasPrefix(content, "-> "):
+			mode = "Lrwxrwxrwx "
+		case strings.HasPrefix(content, "#!"):
+			mode = "-rwxr-xr-x "
+		}
+		if there := want[filepath.Clean(name)]; there != mode+content {
+			t.Errorf("the whole overlay: %s is %q, want %q", name, there, mode+content)
+		}
+	}
+	backwards := slices.Sorted(maps.Keys(delta))
+	slices.Reverse(backwards)
+	for order, source := range map[string][]byte{"in order": overlay(delta), "backwards": pack(delta, backwards)} {
+		got := tree(over(save(held, source), save(held, overlay(base))))
+		for name := range want {
+			if _, held := got[name]; !held {
+				t.Errorf("%s: %s is missing, want %q", order, name, want[name])
+			}
+		}
+		for name, there := range got {
+			if there != want[name] {
+				t.Errorf("%s: %s is %q, want %q", order, name, there, want[name])
+			}
+		}
+	}
+}
+
+// TestAPodKeepsOneBase counts what the pod fetches: a base is as large as the source, and most saves lie over the one
+// that the save before lay over.
+func TestAPodKeepsOneBase(t *testing.T) {
+	held := map[string][]byte{}
+	var mu sync.Mutex
+	var fetched []string
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if blob := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/blobs/"); blob != r.URL.Path {
+			mu.Lock()
+			fetched = append(fetched, blob)
+			mu.Unlock()
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	files := source("one", app("base"), true)
+	files["package-lock.json"], files["data"] = "locked\n", "first"
+	first := save(held, overlay(files))
+	files["data"] = "second"
+	second := save(held, overlay(files))
+	r.post(runtimecontract.ReloadPath, reload(first, false), http.StatusOK, "uv sync\nnpm install\n")
+	for i, step := range []struct {
+		what    string
+		base    string
+		fetches bool
+		data    string
+	}{
+		{"the first save over a base", first, true, "first"},
+		{"the next", first, false, "first"},
+		{"a whole one", "", false, "second"},
+		{"one over the base from before it", first, false, "first"},
+		{"one over another base", second, true, "second"},
+		{"the next over that", second, false, "second"},
+		{"one over the first base again", first, true, "first"},
+	} {
+		// Each installs, and npm writes to the lockfile that the save brought.
+		says := fmt.Sprint("save ", i)
+		delta := map[string]string{"server.py": app(says), "package.json": fmt.Sprintf(`{"version":"%d"}`, i)}
+		if step.base == "" {
+			whole := maps.Clone(files)
+			maps.Copy(whole, delta)
+			delta = whole
+		}
+		saved := save(held, overlay(delta))
+		mu.Lock()
+		fetched = nil
+		mu.Unlock()
+		r.post(runtimecontract.ReloadPath, over(saved, step.base), http.StatusOK, "uv sync\nnpm install\n")
+		want := []string{saved}
+		if step.fetches {
+			want = append(want, step.base)
+		}
+		mu.Lock()
+		if !slices.Equal(fetched, want) {
+			t.Errorf("%s fetched %q, want %q", step.what, fetched, want)
+		}
+		mu.Unlock()
+		r.serves(says)
+		if data, lock := r.holds("data"), r.holds("package-lock.json"); data != step.data || lock != "locked\ninstalled\n" {
+			t.Errorf("%s: data %q, the lockfile %q", step.what, data, lock)
+		}
+		if kept := r.staged(); len(kept) != 1 {
+			t.Errorf("%s: the pod keeps %q", step.what, kept)
+		}
+		// The same save asked for again is no work.
+		app := r.pid()
+		r.post(runtimecontract.ReloadPath, over(saved, step.base), http.StatusOK, "")
+		if r.pid() != app {
+			t.Errorf("%s was started again", step.what)
+		}
+	}
+}
+
+// TestSavesOverDifferentBases is of saves that come at once, though the pod keeps one base.
+func TestSavesOverDifferentBases(t *testing.T) {
+	held := map[string][]byte{}
+	files := source("one", app("base"), false)
+	for i := range 100 {
+		files[fmt.Sprintf("docs/%d.md", i)] = "text"
+	}
+	bases := map[string]string{}
+	for _, name := range []string{"one", "two", "late"} {
+		files["base"] = name
+		bases[name] = save(held, overlay(files))
+	}
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if strings.HasSuffix(r.URL.Path, bases["late"]) {
+			<-r.Context().Done()
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	saves := func(base, n string) []byte { return over(save(held, overlay(map[string]string{"n": n})), bases[base]) }
+	r.post(runtimecontract.ReloadPath, saves("one", "first"), http.StatusOK, "uv sync\n")
+
+	// One whose base does not arrive holds up none over another.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go r.ask(ctx, runtimecontract.ReloadPath, saves("late", ""))
+	r.wait("the fetch of the late base", func() bool { return len(r.staged()) == 3 })
+	for _, base := range []string{"two", "one"} {
+		meanwhile, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if reply := r.ask(meanwhile, runtimecontract.ReloadPath, saves(base, "second")); !strings.HasPrefix(reply, "200 ") {
+			t.Errorf("over base %s: %q", base, reply)
+		}
+		cancel()
+	}
+	cancel()
+	r.wait("one base to be all that is there", func() bool { return len(r.staged()) == 1 })
+
+	// One that still copies from the kept base when another takes its place gets all of it. A pipe in the place of a file
+	// has the copy wait there.
+	pipe := filepath.Join(r.staged()[0], "docs", "0.md")
+	if err := errors.Join(os.Remove(pipe), syscall.Mkfifo(pipe, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan string)
+	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("one", "third")) }()
+	var writer *os.File
+	r.wait("the copy to reach the pipe", func() bool {
+		var err error
+		writer, err = os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		return err == nil
+	})
+	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("two", "third")) }()
+	time.Sleep(300 * time.Millisecond)
+	_, _ = writer.WriteString("text")
+	_ = writer.Close()
+	for range 2 {
+		if reply := <-replies; !strings.HasPrefix(reply, "200 ") {
+			t.Errorf("answered %q", reply)
+		}
+	}
+	if kept := r.staged(); len(kept) != 1 {
+		t.Errorf("the pod keeps %q", kept)
 	}
 }
 
@@ -438,7 +679,7 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := runtimecontract.OverlayRecord{Registry: "https://registry.example", Repository: "holon/app", Tag: "session", Token: "pull"}
-	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), "sha256:"+strings.Repeat("0", 64), recipe.Development)
+	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, recipe.Development)
 	if !errors.Is(err, errUnusable) || status(err) != http.StatusInternalServerError {
 		t.Fatalf("status %d: %v", status(err), err)
 	}
