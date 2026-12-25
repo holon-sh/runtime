@@ -34,6 +34,9 @@ type supervisor struct {
 	client *http.Client
 	// app is the running app, which requests are proxied to.
 	app atomic.Pointer[child]
+	// idle says that the pod does nothing until it is asked, so that no app is coming unless a request waits. The loop
+	// alone changes it.
+	idle atomic.Bool
 	// staging has room for the overlays that may lie beside the source directory at once.
 	staging chan struct{}
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
@@ -166,8 +169,10 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 				}
 			}
 		}
+		s.idle.Store(again == nil)
 		select {
 		case next := <-s.asked:
+			s.idle.Store(false)
 			s.waiting.Add(-1)
 			var err error
 			if runs, err = s.do(ctx, next); err != nil {
@@ -282,12 +287,12 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
-		if app := s.app.Load(); app != nil {
+		if app := s.await(r.Context()); app != nil {
 			app.ServeHTTP(w, r)
 			return
 		}
 		w.Header().Set("Retry-After", "1")
-		http.Error(w, "Application restarting", http.StatusServiceUnavailable)
+		http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
 		return
 	}
 	a := s.ask(r)
@@ -298,6 +303,23 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 	w.WriteHeader(status(a.err))
 	_, _ = w.Write(data)
+}
+
+// await returns the running app. Without one it waits for the app that the loop is bringing, and returns nothing once
+// none is coming or ctx ends.
+func (s *supervisor) await(ctx context.Context) *child {
+	// The loop stores the app it brought before it is idle, and is no longer idle before it takes who waits, so this
+	// reads the three in the other order.
+	for coming := true; ; coming = s.waiting.Load() != 0 || !s.idle.Load() {
+		if app := s.app.Load(); app != nil || !coming {
+			return app
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func status(err error) int {
