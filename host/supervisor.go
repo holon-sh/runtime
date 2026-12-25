@@ -8,41 +8,80 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
-	"slices"
+	"strconv"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/opencontainers/go-digest"
-	"oras.land/oras-go/v2/errdef"
+	"oras.land/oras-go/v2/registry/remote"
 )
 
-// reloadDirEnv names the directory the development image unpacks the app's source into.
-const reloadDirEnv = "HOLON_RELOAD_DIR"
+// reloadDirEnv names the directory the development image unpacks the app's source into, and seedEnv the directory
+// whose contents it starts from: the toolchains.
+const (
+	reloadDirEnv = "HOLON_RELOAD_DIR"
+	seedEnv      = "HOLON_SOURCE_SEED"
+)
 
 type supervisor struct {
-	root      string
-	client    *http.Client
-	turn      chan struct{}
-	app       atomic.Pointer[child]
-	record    runtimecontract.OverlayRecord
-	written   []string
-	installed runtimecontract.Install
+	root   string
+	client *http.Client
+	// app is the running app, which requests are proxied to.
+	app atomic.Pointer[child]
+	// staging has room for the overlays that may lie beside the source directory at once.
+	staging chan struct{}
+	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
+	// the app, and the fields below.
+	asked chan *job
+	held  tree
+	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
+	// of. It does not change.
+	seeded []string
+	// unstartable is the reload that last failed by itself. The pod does not return to it unasked.
+	unstartable runtimecontract.Reload
 }
 
+// job is a reload or a build that was asked for, with its overlay staged.
+type job struct {
+	ctx    context.Context
+	place  runtimecontract.OverlayRecord
+	token  string
+	reload runtimecontract.Reload
+	// build is what a build asks for, and nil for a reload.
+	build *runtimecontract.Build
+	next  *staged
+	done  chan answer
+}
+
+type answer struct {
+	err   error
+	reply runtimecontract.BuildReply
+}
+
+// fault is an error with the HTTP status that says whose it is. An error without one is an install, a build or a start
+// that failed, or the pod's own.
+type fault struct {
+	error
+	status int
+}
+
+func (f fault) Unwrap() error { return f.error }
+
+var (
+	// errUnusable marks a volume on which the supervisor could neither change the source directory nor start it again.
+	errUnusable = errors.New("the source directory is unusable")
+	errEnded    = fault{errors.New("the request ended, or the pod is stopping"), http.StatusServiceUnavailable}
+)
+
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
-// the app's own. The app starts from the overlay the platform recorded, or else from the first reload.
+// the app's own. The app starts from the overlay this pod's session recorded, or else from the first reload.
 func Run(ctx context.Context) error {
 	root := os.Getenv(reloadDirEnv)
 	if !filepath.IsAbs(root) {
@@ -50,301 +89,340 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, turn: make(chan struct{}, 1)}
-	// A writable volume outlives the container, and overlays from before this boot are of no use.
-	if err := s.empty(); err != nil {
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, staging: make(chan struct{}, 4), asked: make(chan *job)}
+	seeded, err := os.ReadDir(os.Getenv(seedEnv))
+	if err != nil {
 		return err
 	}
-	recorded, _ := os.ReadFile(os.Getenv(runtimecontract.OverlayFileEnv))
-	if protocol.DecodeJSONNonNull(recorded, &s.record) != nil || s.record.Location() == nil {
-		return errors.New("invalid " + runtimecontract.OverlayFileEnv)
+	for _, entry := range seeded {
+		s.seeded = append(s.seeded, entry.Name())
+	}
+	// A writable volume outlives the container, and what an earlier boot left there is of no use.
+	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty()); err != nil {
+		return err
+	}
+	if _, err := where(); err != nil {
+		return err
 	}
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", ":"+cmp.Or(os.Getenv("PORT"), "3000"))
 	if err != nil {
 		return err
 	}
+	ctx, end := context.WithCancel(ctx)
+	defer end()
 	server := &http.Server{
 		Handler: s, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	served := make(chan error, 1)
-	s.turn <- struct{}{}
 	go func() { served <- server.Serve(listener) }()
-	if err = s.boot(ctx); errors.Is(err, errdef.ErrNotFound) {
-		err = nil
-	}
-	<-s.turn
-	if err == nil {
-		select {
-		case err = <-served:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
-	_ = server.Close()
+	err = s.loop(ctx, served)
+	// Whoever still waits is told so before the pod is gone.
+	end()
+	closing, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = server.Shutdown(closing)
 	s.app.Swap(nil).stop()
 	return err
 }
 
-func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && (r.URL.Path == runtimecontract.ReloadPath || r.URL.Path == runtimecontract.BuildPath) {
+// loop is the one owner of the source directory and the app. It does what is asked, one request at a time, and
+// whenever nothing is asked and no app runs, it returns to the overlay the pod recorded. It ends with the server, or
+// over something it cannot put right in place: the container then starts again from nothing.
+func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
+	for {
+		var next *job
+		if s.app.Load() == nil {
+			var err error
+			if next, err = s.restore(ctx); err != nil {
+				return err
+			}
+		}
+		if next == nil {
+			select {
+			case next = <-s.asked:
+			case err := <-served:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := s.do(ctx, next); err != nil {
+			return err
+		}
+	}
+}
+
+// restore reloads the overlay this pod recorded, which is the last one it started and recorded: at boot, and after a
+// request that left no app running. It gives way to a request, which it returns: at once where that costs nothing,
+// and at the end of a tool that is running, or when the request's patience ends if that is sooner. A request for the
+// very overlay it is bringing back waits for it instead.
+func (s *supervisor) restore(ctx context.Context) (*job, error) {
+	tools, cut := context.WithCancel(ctx)
+	defer cut()
+	ctx, giveWay := context.WithCancel(ctx)
+	defer giveWay()
+	var last atomic.Pointer[runtimecontract.Reload]
+	over, gave := make(chan struct{}), make(chan *job, 1)
+	go func() {
+		var asked *job
 		select {
-		case s.turn <- struct{}{}:
-		case <-r.Context().Done():
+		case asked = <-s.asked:
+			if back := last.Load(); back == nil || asked.build != nil || asked.reload != *back {
+				giveWay()
+				defer context.AfterFunc(asked.ctx, cut)()
+			}
+			<-over
+		case <-over:
+		}
+		gave <- asked
+	}()
+	var reply runtimecontract.BuildReply
+	err := func() error {
+		place, err := where()
+		if err != nil {
+			return fmt.Errorf("%w: %w", errUnusable, err)
+		}
+		repository := s.repository(place, place.Repository, place.Token)
+		recorded, err := recorded(ctx, repository, place.Tag)
+		if err != nil {
+			return fault{err, http.StatusBadGateway}
+		}
+		if recorded == nil || *recorded == s.unstartable {
+			return nil
+		}
+		last.Store(recorded)
+		next, err := s.stage(ctx, repository, recorded.Source, recipe.Development)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = remove(next.dir) }()
+		return s.reload(ctx, tools, next, *recorded, &reply)
+	}()
+	close(over)
+	asked := <-gave
+	if err == nil || asked != nil || ctx.Err() != nil {
+		return asked, nil
+	}
+	if errors.Is(err, errUnusable) || status(err) == http.StatusBadGateway {
+		return nil, fmt.Errorf("recorded overlay: %w", err)
+	}
+	s.unstartable = *last.Load()
+	fmt.Fprint(os.Stderr, reply.Output)
+	fmt.Fprintln(os.Stderr, "application did not start:", err)
+	return nil, nil
+}
+
+// do answers a request whose overlay is staged. A reload that starts is recorded before it is answered, by the pod
+// and in the pod's one order of things, so the record and the pod never name different overlays.
+func (s *supervisor) do(ctx context.Context, asked *job) error {
+	var a answer
+	repository := s.repository(asked.place, asked.place.Repository, asked.token)
+	switch {
+	case asked.ctx.Err() != nil:
+		a.err = errEnded
+	case asked.build != nil:
+		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
+	default:
+		if a.err = s.reload(asked.ctx, asked.ctx, asked.next, asked.reload, &a.reply); a.err == nil {
+			s.unstartable = runtimecontract.Reload{}
+			// The app runs, whether or not who asked for it is still there.
+			recording, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload.Page); err != nil {
+				a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
+				s.app.Swap(nil).stop()
+			}
+			cancel()
+		} else if asked.ctx.Err() == nil {
+			s.unstartable = runtimecontract.Reload{Source: asked.reload.Source, Page: asked.reload.Page}
+		}
+	}
+	asked.done <- a
+	if errors.Is(a.err, errUnusable) {
+		return a.err
+	}
+	return nil
+}
+
+func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
+		if app := s.app.Load(); app != nil {
+			app.ServeHTTP(w, r)
 			return
 		}
-		defer func() { <-s.turn }()
-		handle := s.reload
-		if r.URL.Path == runtimecontract.BuildPath {
-			handle = s.build
-		}
-		var reply runtimecontract.BuildReply
-		status, err := handle(r, &reply)
-		if err != nil {
-			reply.Error = err.Error()
-		}
-		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(reply)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Application restarting", http.StatusServiceUnavailable)
 		return
 	}
-	if app := s.app.Load(); app != nil {
-		app.ServeHTTP(w, r)
-		return
+	a := s.ask(r)
+	if a.err != nil {
+		a.reply.Error = a.err.Error()
 	}
-	w.Header().Set("Retry-After", "1")
-	http.Error(w, "Application restarting", http.StatusServiceUnavailable)
+	data, _ := json.Marshal(a.reply)
+	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(status(a.err))
+	_, _ = w.Write(data)
 }
 
-// reload replaces the app with one running from the posted overlay, and answers once it accepts connections. An app
-// that does not start stays down until the next reload.
-func (s *supervisor) reload(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
-	overlay, err := os.CreateTemp(filepath.Dir(s.root), ".blob-*")
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	defer func() { _ = overlay.Close() }()
-	_ = os.Remove(overlay.Name())
-	digester := digest.SHA256.Digester()
-	if _, err := io.Copy(io.MultiWriter(overlay, digester.Hash()), r.Body); err != nil {
-		return http.StatusBadRequest, fmt.Errorf("read source: %w", err)
-	}
-	named := digester.Digest()
-	if app := s.app.Load(); app != nil && app.source == named {
-		return http.StatusOK, nil
-	}
-	s.app.Swap(nil).stop()
-	_, _ = overlay.Seek(0, io.SeekStart)
-	if err := s.unpack(overlay); err != nil {
-		return http.StatusBadRequest, err
-	}
-	return s.launch(r.Context(), named, reply)
-}
-
-var selectNode = [][]string{{"fnm", "use", "--install-if-missing"}}
-
-func (s *supervisor) launch(ctx context.Context, source digest.Digest, reply *runtimecontract.BuildReply) (int, error) {
-	var output tail
-	var plan runtimecontract.Plan
-	err := s.decode(runtimecontract.PlanFile, &plan)
-	plan.Install.Commands = slices.Concat(selectNode, plan.Install.Commands)
-	if err == nil && !reflect.DeepEqual(plan.Install, s.installed) {
-		s.installed = runtimecontract.Install{}
-		if err = s.run(ctx, plan.Install.Commands, &output); err == nil {
-			s.installed = plan.Install
-		}
-	}
+func status(err error) int {
 	if err == nil {
-		err = s.run(ctx, plan.Prepare, &output)
+		return http.StatusOK
 	}
-	if err != nil {
-		reply.Output = string(output)
-		return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
+	if f, ok := errors.AsType[fault](err); ok {
+		return f.status
 	}
-	address, err := loopbackAddress()
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	target := &url.URL{Scheme: "http", Host: address}
-	running, cancel := context.WithCancel(context.Background())
-	c := &child{source: source, cancel: cancel, done: make(chan struct{})}
-	command := s.command(running, plan.Start, "HOST=127.0.0.1", "PORT="+target.Port())
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
-	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
-	command.WaitDelay = 5 * time.Second
-	if err := command.Start(); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("start application: %w", err)
-	}
-	go func() {
-		_ = command.Wait()
-		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		close(c.done)
-	}()
-	if err := dial(ctx, address, c.done); err != nil {
-		c.stop()
-		if ctx.Err() != nil {
-			return http.StatusGatewayTimeout, errors.New("application did not become ready")
-		}
-		return http.StatusInternalServerError, fmt.Errorf("application exited before ready: %v", command.ProcessState)
-	}
-	c.ReverseProxy = &httputil.ReverseProxy{
-		Rewrite: func(p *httputil.ProxyRequest) {
-			p.SetURL(target)
-			p.Out.Host = p.In.Host
-			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
-			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
-		},
-		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			http.Error(w, "Application unavailable", http.StatusBadGateway)
-		},
-	}
-	s.app.Store(c)
-	go func() {
-		<-c.done
-		if s.app.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, "application exited:", command.ProcessState)
-		}
-	}()
-	reply.Output = string(output)
-	return http.StatusOK, nil
+	return http.StatusInternalServerError
 }
 
-const buildEnvironment = "SOURCE_DATE_EPOCH=0"
-
-func (s *supervisor) build(r *http.Request, reply *runtimecontract.BuildReply) (int, error) {
-	staged := &supervisor{root: s.root + ".build"}
-	defer func() { _ = os.RemoveAll(staged.root) }()
-	if err := staged.empty(); err != nil {
-		return http.StatusInternalServerError, err
+// ask reads what r asks, stages its overlay, and has the loop do it. All that can be refused without the source
+// directory is refused here, where it costs the app and the loop nothing.
+func (s *supervisor) ask(r *http.Request) answer {
+	// A request this supervisor does not know is refused whole: an API and a pod of different versions fail, and
+	// never do half of what was asked.
+	asked := &job{ctx: r.Context(), token: r.Header.Get(runtimecontract.RegistryTokenHeader), done: make(chan answer, 1)}
+	profile := recipe.Development
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err == nil && r.URL.Path == runtimecontract.BuildPath {
+		asked.build, profile = new(runtimecontract.Build), recipe.Deployment
+		err = protocol.DecodeJSONStrict(body, asked.build)
+		asked.reload = runtimecontract.Reload{Source: asked.build.Source, Page: asked.build.Page}
+	} else if err == nil {
+		err = protocol.DecodeJSONStrict(body, &asked.reload)
 	}
-	var plan runtimecontract.Plan
-	var build runtimecontract.Build
-	err := staged.unpack(r.Body)
-	if err == nil {
-		err = errors.Join(staged.decode(runtimecontract.PlanFile, &plan), staged.decode(runtimecontract.BuildFile, &build))
+	if err == nil && !protocol.ValidDigest(asked.reload.Source) {
+		err = errors.New("source must be the digest of an overlay")
 	}
 	if err != nil {
-		return http.StatusBadRequest, err
+		return answer{err: fault{err, http.StatusBadRequest}}
 	}
-	s.app.Swap(nil).stop()
-	s.written, s.installed = staged.written, runtimecontract.Install{}
-	if err := errors.Join(os.RemoveAll(s.root), os.Rename(staged.root, s.root)); err != nil {
-		return http.StatusInternalServerError, err
+	if asked.place, err = where(); err != nil {
+		return answer{err: err}
+	}
+	select {
+	case s.staging <- struct{}{}:
+		defer func() { <-s.staging }()
+	case <-asked.ctx.Done():
+		return answer{err: errEnded}
+	}
+	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload.Source, profile); err != nil {
+		return answer{err: err}
+	}
+	defer func() { _ = remove(asked.next.dir) }()
+	select {
+	case s.asked <- asked:
+		return <-asked.done
+	case <-asked.ctx.Done():
+		return answer{err: errEnded}
+	}
+}
+
+// reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections.
+// An overlay whose install or build fails, or whose app does not start, leaves no app, and the loop then returns to
+// the overlay the pod recorded. The app's hook runs only where asked, which the pod's own return never does. The
+// app's tools run until tools ends, which is no sooner than ctx does.
+func (s *supervisor) reload(ctx, tools context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
+	running := runtimecontract.Reload{Source: asked.Source, Page: asked.Page}
+	if app := s.app.Load(); app != nil && app.running == running && !asked.Hook {
+		return nil
 	}
 	var output tail
-	if err := s.run(r.Context(), slices.Concat(selectNode, plan.Install.Commands, plan.Prepare), &output, buildEnvironment); err != nil {
-		reply.Output = string(output)
-		return http.StatusInternalServerError, fmt.Errorf("the install or build failed: %w", err)
-	}
-	var image digest.Digest
-	if build.Freeze != nil {
-		image, err = s.freeze(r.Context(), r.Header.Get(runtimecontract.BuildTokenHeader), build.Freeze.Dependencies)
-		if err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("freeze the app: %w", err)
-		}
-	}
-	if len(build.Run) != 0 {
-		command := s.command(r.Context(), build.Run, buildEnvironment)
-		var stderr tail
-		command.Stderr = &stderr
-		stdout, err := command.Output()
-		if command.ProcessState == nil {
-			return http.StatusInternalServerError, fmt.Errorf("start the run command: %w", err)
-		}
-		reply.Ran = &runtimecontract.Ran{ExitCode: command.ProcessState.ExitCode(), Stdout: string(stdout), Stderr: string(stderr)}
-	}
-	reply.Image = image.String()
-	return http.StatusOK, nil
-}
-
-func (s *supervisor) empty() error {
-	return errors.Join(os.RemoveAll(s.root), os.MkdirAll(s.root, 0o700), os.CopyFS(s.root, os.DirFS(os.Getenv("HOLON_SOURCE_SEED"))))
-}
-
-func (s *supervisor) decode(name string, value any) error {
-	data, err := os.ReadFile(filepath.Join(s.root, name))
+	err := s.prepare(ctx, tools, next, asked.Page, asked.Hook, &output)
+	reply.Output = output.String()
 	if err != nil {
 		return err
 	}
-	return protocol.DecodeJSONStrict(data, value)
+	if err = s.launch(ctx, running, next.steps.Start, &output); err != nil {
+		reply.Output = output.String()
+	}
+	return err
 }
 
-func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Writer, env ...string) error {
-	for _, argv := range commands {
-		command := s.command(ctx, argv, env...)
-		command.Stdout, command.Stderr = output, output
-		if err := command.Run(); err != nil {
-			return err
+// build prepares the overlay next holds as a deployment runs it, and then, as asked, freezes the source directory into
+// an image and runs a command there. It leaves no app.
+func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
+	var output tail
+	err := s.prepare(ctx, ctx, next, asked.Page, false, &output)
+	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
+		// Pruning takes the install apart, so a later request installs again.
+		s.held.installed = ""
+		err = s.run(ctx, ctx, next.steps.Prune, &output)
+	}
+	if err != nil {
+		reply.Output = output.String()
+		return err
+	}
+	if asked.Freeze != nil {
+		image, err := s.freeze(ctx, repository, base, next, asked)
+		if err != nil {
+			return fault{fmt.Errorf("freeze the app: %w", err), http.StatusBadGateway}
+		}
+		reply.Image = image.String()
+	}
+	if len(asked.Run) != 0 {
+		var stdout bytes.Buffer
+		var stderr tail
+		err := s.finish(ctx, asked.Run, &stdout, &stderr)
+		failed, exited := errors.AsType[*exec.ExitError](err)
+		if err != nil && !exited {
+			s.held.torn = true
+			return fmt.Errorf("the run command: %w", err)
+		}
+		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
+		if exited {
+			reply.Ran.ExitCode = failed.ExitCode()
 		}
 	}
 	return nil
 }
 
-func (s *supervisor) command(ctx context.Context, argv []string, env ...string) *exec.Cmd {
-	if len(argv) == 0 {
-		return &exec.Cmd{Err: errors.New("the plan has an empty command")}
-	}
-	command := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	command.Dir, command.Env = s.root, append(append(os.Environ(), "PWD="+s.root), env...)
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGKILL) }
-	return command
-}
-
-type child struct {
-	*httputil.ReverseProxy
-	source digest.Digest
-	cancel context.CancelFunc
-	done   chan struct{}
-}
-
-// dial waits until address accepts connections, or fails once done closes or ctx ends.
-func dial(ctx context.Context, address string, done <-chan struct{}) error {
-	for {
-		if connection, err := new(net.Dialer).DialContext(ctx, "tcp", address); err == nil {
-			_ = connection.Close()
-			return nil
-		}
-		select {
-		case <-done:
-			return errors.New("exited before ready")
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(25 * time.Millisecond):
+// prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
+// due: the install when what decides it changed, or cannot be known without installing, then the page's build where
+// asked, the server's, and the hook where asked. The directory is a working directory, which the app's tools go on
+// from. It starts from the seed again for the other profile, for a build whose install is another one than the build
+// before it left there, and after a step that left nothing to go on from.
+func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hook bool, output io.Writer) error {
+	s.app.Swap(nil).stop()
+	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && s.held.installed != next.install
+	if !fresh {
+		if err := s.apply(next); err != nil {
+			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
+			fresh = true
 		}
 	}
-}
-
-// stop asks the app's process group to end, kills what remains of it after five seconds, and waits for the app.
-func (c *child) stop() {
-	if c != nil {
-		c.cancel()
-		<-c.done
-	}
-}
-
-// loopbackAddress reserves a free loopback port for the app.
-func loopbackAddress() (string, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	return listener.Addr().String(), listener.Close()
-}
-
-const tailBytes = 4 << 10
-
-// tail keeps the end of what was written to it: at most tailBytes, from a line's start once it has dropped any.
-type tail []byte
-
-func (t *tail) Write(p []byte) (int, error) {
-	*t = append(*t, p...)
-	if extra := len(*t) - tailBytes; extra > 0 {
-		*t = (*t)[extra:]
-		if _, rest, found := bytes.Cut(*t, []byte("\n")); found {
-			*t = rest
+	if fresh {
+		if err := errors.Join(s.empty(), s.apply(next)); err != nil {
+			s.held.torn = true
+			return fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
-	return len(p), nil
+	due := next.installs(s.held)
+	s.held = tree{profile: next.profile, entries: next.entries, installed: s.held.installed}
+	if due {
+		s.held.installed = ""
+		if err := s.run(ctx, tools, next.steps.Install, output); err != nil {
+			return err
+		}
+		s.held.installed = next.install
+	}
+	var after [][]string
+	if page {
+		after = append(after, next.steps.Build...)
+	}
+	after = append(after, next.steps.Compile...)
+	if hook && next.steps.Hook != nil {
+		after = append(after, next.steps.Hook)
+	}
+	return s.run(ctx, tools, after, output)
+}
+
+// where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads
+// it again.
+func where() (runtimecontract.OverlayRecord, error) {
+	var record runtimecontract.OverlayRecord
+	data, _ := os.ReadFile(os.Getenv(runtimecontract.OverlayFileEnv))
+	if protocol.DecodeJSONNonNull(data, &record) != nil || record.Location() == nil {
+		return record, errors.New("invalid " + runtimecontract.OverlayFileEnv)
+	}
+	return record, nil
 }

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -28,8 +29,8 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// app is a fake application whose reply names its source. It records its pid and makes a file of its own, as an
-// install would, and prints that it serves.
+// app is a fake application whose reply names its source. It records its pid and makes a file of its own, and prints
+// that it serves.
 func app(message string) string {
 	return `import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -48,17 +49,51 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
 `
 }
 
-func source(install runtimecontract.Install, prepare [][]string, main string) map[string]string {
-	start := []string{"python3", "-c", "import subprocess; raise SystemExit(subprocess.run(['python3', 'main.py']).returncode)"}
-	plan, _ := json.Marshal(runtimecontract.Plan{Install: install, Prepare: prepare, Start: start})
-	return map[string]string{runtimecontract.PlanFile: string(plan), "main.py": main}
+// tools stand in for the development image's toolchains. Each prints how it was called and leaves what the real one
+// leaves: uv a virtual environment whose python starts the server from a process of its own, npm its modules and the
+// page. uv fails on a lockfile that says so.
+var tools = map[string]string{
+	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
+	"uv": `#!/bin/sh
+echo "uv $*"
+if grep -q unknown uv.lock; then python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'; exit 3; fi
+case "$*" in *--locked*) epoch=0;; *) epoch=unset;; esac
+test "${SOURCE_DATE_EPOCH-unset}" = "$epoch" || exit 4
+if grep -q daemon uv.lock; then setsid sleep 600 > /dev/null 2>&1 & fi
+if grep -q straggler uv.lock; then (sleep 1; echo late > finished-late) > /dev/null 2>&1 & fi
+if grep -q slow uv.lock; then echo half > half-installed; sleep 600; fi
+if grep -q special uv.lock; then mkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("lib/socket")'; fi
+mkdir -p .venv/bin lib && cp uv.lock .venv/installed && stat -c %Y pyproject.toml > .venv/stamped && printf tool > lib/tool && chmod 755 lib/tool && ln -sfn lib/tool tool
+cat > .venv/bin/python <<'EOF'
+#!/bin/sh
+test "$1" = -m || exec python3 "$@"
+shift 2
+exec python3 -c "import subprocess, sys; raise SystemExit(subprocess.run(['python3', *sys.argv[1:]]).returncode)" "$@"
+EOF
+chmod 755 .venv/bin/python
+`,
+	"npm": "#!/bin/sh\necho \"npm $*\"\ncase $1 in install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null || true;; run) mkdir -p dist && echo page > dist/index.html;; esac\n",
 }
 
+// source is a Python project locked to lock that serves main, with a page to build if page.
+func source(lock, main string, page bool) map[string]string {
+	files := map[string]string{"pyproject.toml": "", "uv.lock": lock, "server.py": main}
+	if page {
+		files["package.json"] = `{"scripts":{"build":"vite build"}}`
+	}
+	return files
+}
+
+// overlay packs files, of which one whose content starts with "-> " is a link to what follows.
 func overlay(files map[string]string) []byte {
 	var compressed bytes.Buffer
 	encoder, _ := zstd.NewWriter(&compressed)
 	archive := tar.NewWriter(encoder)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if target, link := strings.CutPrefix(files[name], "-> "); link {
+			_ = archive.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target})
+			continue
+		}
 		_ = archive.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(files[name]))})
 		_, _ = archive.Write([]byte(files[name]))
 	}
@@ -66,32 +101,45 @@ func overlay(files map[string]string) []byte {
 	return compressed.Bytes()
 }
 
-// repository serves what held has of holon/app, adds to it what is pushed, and returns the record of one of its tags.
+// repository serves what held has of holon/app and, under development/, of the development image. It adds to
+// holon/app what is pushed or mounted there, and returns the record of one of its tags.
 func repository(t *testing.T, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, token := strings.TrimPrefix(path.Clean(r.URL.Path), "/v2/holon/app/"), "Bearer push"
-		if r.Method == http.MethodGet {
-			token = "Bearer pull"
-		}
-		if r.URL.Query().Get("_state") == "started" {
-			name = "blobs/" + r.URL.Query().Get("digest")
+		holding.Lock()
+		defer holding.Unlock()
+		name := strings.TrimPrefix(strings.TrimPrefix(path.Clean(r.URL.Path), "/v2/"), "holon/app/")
+		query, token := r.URL.Query(), r.Header.Get("Authorization")
+		reads := r.Method == http.MethodGet || r.Method == http.MethodHead
+		if query.Get("_state") == "started" {
+			name = "blobs/" + query.Get("digest")
 		}
 		data, _ := io.ReadAll(r.Body)
 		stored, found := held[name]
 		manifest := r.Header.Get("Content-Type") == ocispec.MediaTypeImageManifest
+		mounted, mountable := held[query.Get("from")+"/blobs/"+query.Get("mount")]
 		switch {
-		case r.Header.Get("Authorization") != token:
+		case token != "Bearer push" && (token != "Bearer pull" || !reads):
 			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodPost && name == "blobs/uploads" && mountable:
+			held["blobs/"+query.Get("mount")] = mounted
+			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && name == "blobs/uploads":
 			w.Header().Set("Location", "/upload?_state=started")
 			w.WriteHeader(http.StatusAccepted)
-		case r.Method == http.MethodPut && path.Base(name) == digest.FromBytes(data).String() &&
-			(manifest && path.Dir(name) == "manifests" || !manifest && !found):
+		case r.Method == http.MethodPut && manifest && path.Dir(name) == "manifests":
+			held[name], held["manifests/"+digest.FromBytes(data).String()] = data, data
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPut && path.Base(name) == digest.FromBytes(data).String() && !found:
 			held[name] = data
 			w.WriteHeader(http.StatusCreated)
-		case found:
+		case found && reads:
+			var document ocispec.Index
 			w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
+			if json.Unmarshal(stored, &document) == nil && document.Manifests != nil {
+				w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(stored)))
+			w.Header().Set("Docker-Content-Digest", digest.FromBytes(stored).String())
 			_, _ = w.Write(stored)
 		default:
 			http.NotFound(w, r)
@@ -103,10 +151,116 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 	}
 }
 
+// holding guards what a registry holds: the pod reads it on its own after a request that left no app running.
+var holding sync.Mutex
+
+// save puts overlay among held's blobs and returns the digest that names it.
+func save(held map[string][]byte, overlay []byte) string {
+	holding.Lock()
+	defer holding.Unlock()
+	held["blobs/"+digest.FromBytes(overlay).String()] = overlay
+	return digest.FromBytes(overlay).String()
+}
+
+// reload asks a pod to run the overlay named source, with its page if page.
+func reload(source string, page bool) []byte {
+	request, _ := json.Marshal(runtimecontract.Reload{Source: source, Page: page})
+	return request
+}
+
+// build asks a pod to build the overlay named source as asked.
+func build(source string, asked runtimecontract.Build) []byte {
+	asked.Source = source
+	request, _ := json.Marshal(asked)
+	return request
+}
+
+// tagged makes reference, the name of blob, the overlay recorded for session.
+func tagged(held map[string][]byte, session, reference string, blob []byte) {
+	holding.Lock()
+	defer holding.Unlock()
+	held["manifests/"+session] = []byte(`{"layers":[{"mediaType":"` + runtimecontract.OverlayMediaType + `","digest":"` + reference + `","size":` + strconv.Itoa(len(blob)) + `}]}`)
+	held["blobs/"+reference] = blob
+}
+
+// recordedFor returns the overlay that held has recorded for session, and whether with its page.
+func recordedFor(held map[string][]byte, session string) (string, bool) {
+	holding.Lock()
+	defer holding.Unlock()
+	var manifest ocispec.Manifest
+	if json.Unmarshal(held["manifests/"+session], &manifest) != nil || len(manifest.Layers) != 1 {
+		return "", false
+	}
+	return manifest.Layers[0].Digest.String(), manifest.Annotations[runtimecontract.PageAnnotation] == "true"
+}
+
+// runtimeImage puts into held the image a build freezes onto, of one layer, and returns that layer.
+func runtimeImage(t *testing.T, held map[string][]byte) ocispec.Descriptor {
+	put := func(kind string, document any) ocispec.Descriptor {
+		data, _ := json.Marshal(document)
+		held["development/"+kind+"/"+digest.FromBytes(data).String()] = data
+		return ocispec.Descriptor{Digest: digest.FromBytes(data), Size: int64(len(data))}
+	}
+	lowest := put("blobs", "the runtime image's layer")
+	lowest.MediaType = ocispec.MediaTypeImageLayerGzip
+	config := put("blobs", ocispec.Image{
+		Platform: ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS},
+		Config:   ocispec.ImageConfig{Env: []string{"HOME=/tmp", "PATH=/bin"}, Entrypoint: []string{"tini", "-g", "--"}, WorkingDir: "/app"},
+		RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{digest.FromString("lowest")}},
+		History:  []ocispec.History{{CreatedBy: "ENV", EmptyLayer: true}, {CreatedBy: "COPY"}},
+	})
+	config.MediaType = ocispec.MediaTypeImageConfig
+	child := put("manifests", ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Config: config, Layers: []ocispec.Descriptor{lowest}})
+	child.MediaType, child.Platform = ocispec.MediaTypeImageManifest, &ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS}
+	other := child
+	other.Platform = &ocispec.Platform{Architecture: "other", OS: runtime.GOOS}
+	base := put("manifests", ocispec.Index{MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{other, child}})
+	t.Setenv(runtimecontract.BaseImageEnv, "registry.example/holon/development@"+base.Digest.String())
+	return lowest
+}
+
+// frozen reads from held the image a build answered with: its manifest and configuration, and the names in each of
+// the layers the build added, with what kind of entry each is.
+func frozen(t *testing.T, r *running, held map[string][]byte, reference string) (ocispec.Manifest, ocispec.Image, [][]string, map[string]byte) {
+	t.Helper()
+	holding.Lock()
+	defer holding.Unlock()
+	var manifest ocispec.Manifest
+	var image ocispec.Image
+	if json.Unmarshal(held["manifests/"+reference], &manifest) != nil || json.Unmarshal(held["blobs/"+manifest.Config.Digest.String()], &image) != nil || len(manifest.Layers) < 2 {
+		t.Fatalf("image %s: %+v", reference, manifest)
+	}
+	decoder, _ := zstd.NewReader(nil)
+	defer decoder.Close()
+	prefix := strings.TrimPrefix(r.root, "/")
+	var layers [][]string
+	kinds := map[string]byte{}
+	for i, layer := range manifest.Layers[len(manifest.Layers)-2:] {
+		blob := held["blobs/"+layer.Digest.String()]
+		uncompressed, _ := decoder.DecodeAll(blob, nil)
+		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || image.RootFS.DiffIDs[len(image.RootFS.DiffIDs)-2+i] != digest.FromBytes(uncompressed) {
+			t.Fatalf("layer %d %+v", i, layer)
+		}
+		var names []string
+		archive := tar.NewReader(bytes.NewReader(uncompressed))
+		for header, err := archive.Next(); err != io.EOF; header, err = archive.Next() {
+			name := strings.TrimPrefix(header.Name, prefix)
+			if err != nil || header.Uid != 10001 || header.Gid != 10001 || header.ModTime.Unix() != 0 ||
+				name == "/lib/tool" && header.Mode != 0o755 || name == "/tool" && header.Linkname != "lib/tool" {
+				t.Fatalf("header %+v: %v", header, err)
+			}
+			names, kinds[name] = append(names, name), header.Typeflag
+		}
+		layers = append(layers, slices.Sorted(slices.Values(names)))
+	}
+	return manifest, image, layers, kinds
+}
+
 type running struct {
 	t       *testing.T
 	address string
 	root    string
+	calls   string
 }
 
 // run starts the supervisor from record and returns once it listens.
@@ -132,12 +286,15 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	_, port, _ := net.SplitHostPort(address)
 	seed, bin, root, file := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "overlay")
 	data, _ := json.Marshal(record)
-	if err := errors.Join(err,
+	err = errors.Join(err,
 		os.Mkdir(filepath.Join(seed, ".toolchain"), 0o755),
 		os.WriteFile(filepath.Join(seed, ".toolchain", "default"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755),
-		os.WriteFile(filepath.Join(bin, "fnm"), []byte("#!/bin/sh\nln -sf default .toolchain/current\n"), 0o700),
 		os.WriteFile(file, data, 0o600),
-	); err != nil {
+	)
+	for name, script := range tools {
+		err = errors.Join(err, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700))
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -153,7 +310,7 @@ func (r *running) send(method, path string, body []byte) (int, string) {
 	request, _ := http.NewRequest(method, "http://"+r.address+path, bytes.NewReader(body))
 	request.Host = "app.example"
 	request.Header.Set("X-Forwarded-Host", "session.example")
-	request.Header.Set(runtimecontract.BuildTokenHeader, "push")
+	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		r.t.Fatal(err)
@@ -175,10 +332,25 @@ func (r *running) post(path string, body []byte, status int, output string) runt
 	return reply
 }
 
+// serves fails the test unless the app answers as the one whose reply names message.
+func (r *running) serves(message string) {
+	r.t.Helper()
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["`+message+`", "app.example", "session.example"]` {
+		r.t.Fatalf("want %s: %d %s", message, status, body)
+	}
+}
+
 func (r *running) pid() int {
 	pid, _ := os.ReadFile(filepath.Join(r.root, "pid"))
 	id, _ := strconv.Atoi(string(pid))
 	return id
+}
+
+// alive reports whether the process runs: one that has exited and that nothing has waited for does not.
+func alive(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	_, state, _ := bytes.Cut(stat, []byte(") "))
+	return err == nil && !bytes.HasPrefix(state, []byte("Z"))
 }
 
 func TestReload(t *testing.T) {
@@ -189,21 +361,26 @@ func TestReload(t *testing.T) {
 		os.Stdout, os.Stderr = stdout, stderr
 		_ = log.Close()
 	})
-	r := run(t, repository(t, nil)("session"))
-	prepare := [][]string{{"echo", "prepared"}}
-	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{".toolchain/current", "echo", "installing"}, {"echo", "installed"}}}
-	first := source(install, prepare, app("first"))
-	first["old/"], first["old/module.py"] = "", ""
-	r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "installing\ninstalled\nprepared\n")
-	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || body != `["first", "app.example", "session.example"]` {
-		t.Fatalf("first source: %d %s", status, body)
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("one", app("first"), true)
+	files["old/module.py"] = ""
+	first := save(held, overlay(files))
+	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
+	r.serves("first")
+	if source, page := recordedFor(held, "session"); source != first || !page {
+		t.Fatalf("the pod recorded %s, page %v", source, page)
 	}
 	replaced := r.pid()
-	r.post(runtimecontract.ReloadPath, overlay(first), http.StatusOK, "")
-	second := overlay(source(install, prepare, app("second")))
-	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
+	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "")
+	unchanged, _ := os.Stat(filepath.Join(r.root, "uv.lock"))
+	second := save(held, overlay(source("one", app("second"), true)))
+	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "npm run build\n")
 	if _, err := os.Stat(filepath.Join(r.root, "old")); err == nil {
-		t.Fatal("what only an earlier overlay wrote is still there")
+		t.Fatal("what only an earlier overlay brought is still there")
+	}
+	if after, err := os.Stat(filepath.Join(r.root, "uv.lock")); err != nil || !os.SameFile(unchanged, after) || !after.ModTime().Equal(unchanged.ModTime()) {
+		t.Fatal("a file the save did not change was written again")
 	}
 	exited := r.pid()
 	if leader, err := syscall.Getpgid(exited); err != nil || syscall.Kill(leader, syscall.SIGKILL) != nil {
@@ -211,52 +388,90 @@ func TestReload(t *testing.T) {
 	}
 	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
 	}
-	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "prepared\n")
-	if syscall.Kill(replaced, 0) == nil || syscall.Kill(exited, 0) == nil {
+	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "npm run build\n")
+	if alive(replaced) || alive(exited) {
 		t.Fatal("an earlier app still runs")
 	}
 
-	failing := runtimecontract.Install{Inputs: install.Inputs, Commands: [][]string{
-		{"python3", "-c", `import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr); raise SystemExit(3)`}, {"echo", "after"},
-	}}
+	// An overlay that cannot be staged is refused, and the app it would have replaced goes on serving.
+	cut := overlay(source("one", app("cut"), true))
+	for name, refused := range map[string]struct {
+		request []byte
+		status  int
+	}{
+		"a path outside the directory":     {reload(save(held, overlay(map[string]string{"../escaped": ""})), false), http.StatusBadRequest},
+		"an archive cut short":             {reload(save(held, cut[:len(cut)/2]), false), http.StatusBadRequest},
+		"a project with no recipe":         {reload(save(held, overlay(map[string]string{"server.py": "", "pyproject.toml": ""})), false), http.StatusBadRequest},
+		"a request this pod does not know": {[]byte(`{"source":"` + second + `","install":{"commands":[["uv","sync"]]}}`), http.StatusBadRequest},
+		"an overlay the registry lacks":    {reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound},
+		"no overlay":                       {reload("latest", false), http.StatusBadRequest},
+	} {
+		r.post(runtimecontract.ReloadPath, refused.request, refused.status, "")
+		if _, err := os.Stat(filepath.Join(filepath.Dir(r.root), "escaped")); err == nil {
+			t.Fatalf("%s: wrote outside the source directory", name)
+		}
+		if left, _ := filepath.Glob(filepath.Join(r.root+".staging", "*")); len(left) != 0 {
+			t.Fatalf("%s: left what it staged: %v", name, left)
+		}
+		r.serves("second")
+	}
+
+	// A save that fails leaves the pod on the overlay it recorded, and a later one goes on from the working directory.
 	for range 2 {
-		r.post(runtimecontract.ReloadPath, overlay(source(failing, nil, app("uninstalled"))), http.StatusInternalServerError, "no such package\n")
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	}
-	r.post(runtimecontract.ReloadPath, overlay(source(install, nil, app("third"))), http.StatusOK, "installing\ninstalled\n")
-	renewed := runtimecontract.Install{Inputs: "sha256:two", Commands: install.Commands}
-	r.post(runtimecontract.ReloadPath, overlay(source(renewed, nil, app("renewed"))), http.StatusOK, "installing\ninstalled\n")
-	r.post(runtimecontract.ReloadPath, overlay(source(renewed, nil, "raise SystemExit(4)")), http.StatusInternalServerError, "")
-	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
-		t.Fatalf("after a failing reload: %d", status)
+	r.poll("second")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", app("renewed"), false))), false), http.StatusOK, "uv sync\n")
+	r.serves("renewed")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", "raise SystemExit(4)", false))), false), http.StatusInternalServerError, "")
+	r.poll("renewed")
+	last := save(held, overlay(source("two", app("last"), false)))
+	r.post(runtimecontract.ReloadPath, reload(last, false), http.StatusOK, "")
+	r.serves("last")
+	installed, _ := os.ReadFile(filepath.Join(r.root, ".venv", "installed"))
+	if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil || string(installed) != "two" {
+		t.Fatalf("the working directory: installed %q, what the app made %v", installed, err)
 	}
-	if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil {
-		t.Fatal("what the app made is gone")
+	if source, page := recordedFor(held, "session"); source != last || page {
+		t.Fatalf("the pod recorded %s, page %v", source, page)
 	}
-	if logged, _ := os.ReadFile(log.Name()); !strings.Contains(string(logged), "serving") || strings.Contains(string(logged), "installed") {
+	if logged, _ := os.ReadFile(log.Name()); !strings.Contains(string(logged), "serving") || strings.Contains(string(logged), "uv sync\n") {
 		t.Fatalf("log %q", logged)
 	}
-	r.post(runtimecontract.ReloadPath, overlay(map[string]string{"../escaped": ""}), http.StatusBadRequest, "")
 }
 
 func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	held := map[string][]byte{}
 	record := repository(t, held)
-	tag := func(session, reference string, blob []byte) {
-		held["manifests/"+session] = []byte(`{"layers":[{"mediaType":"` + runtimecontract.OverlayMediaType + `","digest":"` + reference + `","size":` + strconv.Itoa(len(blob)) + `}]}`)
-		held["blobs/"+reference] = blob
-	}
-	recorded := overlay(source(runtimecontract.Install{}, [][]string{{"echo", "prepared"}}, app("recorded")))
+	tag := func(session, reference string, blob []byte) { tagged(held, session, reference, blob) }
+	recorded := overlay(source("one", app("recorded"), false))
 	tag("recorded", digest.FromBytes(recorded).String(), recorded)
+	unstartable := overlay(source("one", "raise SystemExit(4)", false))
+	tag("unstartable", digest.FromBytes(unstartable).String(), unstartable)
 	tag("tampered", "sha256:"+strings.Repeat("0", 64), recorded)
 	tag("malformed", "sha256:../../other", recorded)
+	tag("lost", "sha256:"+strings.Repeat("1", 64), nil)
+	delete(held, "blobs/sha256:"+strings.Repeat("1", 64))
+	// A save recorded before the plan left the overlay holds one, which is a file like any other now.
+	older := source("one", app("older"), false)
+	older[".holon/plan.json"] = `{"install":{"inputs":"sha256:0","commands":[["uv","sync"]]},"start":[".venv/bin/python","-m","holon.serve","server.py"]}`
+	tag("older", digest.FromBytes(overlay(older)).String(), overlay(older))
 
 	t.Run("its session's tag, which a reload of the same overlay leaves running", func(t *testing.T) {
 		r := run(t, record("recorded"))
-		r.post(runtimecontract.ReloadPath, recorded, http.StatusOK, "")
-		if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.Contains(body, "recorded") {
-			t.Fatalf("recorded source: %d %s", status, body)
-		}
+		r.poll("recorded")
+		r.post(runtimecontract.ReloadPath, reload(save(held, recorded), false), http.StatusOK, "")
+		r.serves("recorded")
 	})
+	for _, session := range []string{"unstartable", "lost"} {
+		t.Run(session+" waits for the next reload", func(t *testing.T) {
+			r := run(t, record(session))
+			if status, reply := r.send(http.MethodPost, runtimecontract.ReloadPath, reload(save(held, recorded), false)); status != http.StatusOK {
+				t.Fatalf("reload: %d %s", status, reply)
+			}
+			r.serves("recorded")
+		})
+	}
 	for _, session := range []string{"tampered", "malformed"} {
 		t.Run(session, func(t *testing.T) {
 			setup(t, record(session))
@@ -267,82 +482,254 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a save recorded by an older CLI", func(t *testing.T) {
+		run(t, record("older")).poll("older")
+	})
+	t.Run("with the page the pod before it recorded", func(t *testing.T) {
+		paged := save(held, overlay(source("one", app("paged"), true)))
+		t.Run("the pod that records", func(t *testing.T) {
+			r := run(t, record("paged"))
+			r.post(runtimecontract.ReloadPath, reload(paged, true), http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
+		})
+		t.Run("the pod after it", func(t *testing.T) {
+			r := run(t, record("paged"))
+			r.poll("paged")
+			if _, err := os.Stat(filepath.Join(r.root, "dist", "index.html")); err != nil {
+				t.Fatal("booted without the page:", err)
+			}
+		})
+	})
 }
 
 func TestBuild(t *testing.T) {
 	held := map[string][]byte{}
-	base := digest.FromString("base")
-	t.Setenv(runtimecontract.BaseImageEnv, "registry.example/holon/development@"+base.String())
+	lowest := runtimeImage(t, held)
 	r := run(t, repository(t, held)("session"))
-	install := runtimecontract.Install{Inputs: "sha256:one", Commands: [][]string{{"echo", "installing"}}}
-	frozen := func(build runtimecontract.Build, commands ...[]string) []byte {
-		files := source(runtimecontract.Install{Inputs: "sha256:build", Commands: commands}, nil, app("built"))
-		data, _ := json.Marshal(build)
-		files[runtimecontract.BuildFile] = string(data)
-		return overlay(files)
+	project := func(lock string) string {
+		files := source(lock, app("built"), true)
+		files[".holon/signatures.json"] = "{}"
+		return save(held, overlay(files))
 	}
-	freeze := runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: []string{"lib"}}}
-	tools := []string{".toolchain/current", "python3", "-c", `import os
-assert os.environ["SOURCE_DATE_EPOCH"] == "0"
-os.mkdir("lib")
-open("lib/tool", "w").write("tool")
-os.chmod("lib/tool", 0o755)
-os.symlink("lib/tool", "tool")`}
+	labels := map[string]string{"io.modelcontextprotocol.server.name": "example/built"}
+	freeze := runtimecontract.Build{Page: true, Freeze: &runtimecontract.Freeze{Labels: labels}}
 
-	developed := overlay(source(install, nil, app("developed")))
-	r.post(runtimecontract.ReloadPath, developed, http.StatusOK, "installing\n")
-	r.post(runtimecontract.BuildPath, developed[:len(developed)/2], http.StatusBadRequest, "")
-	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusOK {
-		t.Fatalf("after a build of a source cut short: %d", status)
+	// A build is of its source alone: nothing of what the pod ran before is in it.
+	developed := save(held, overlay(source("one", app("developed"), false)))
+	r.post(runtimecontract.ReloadPath, reload(developed, false), http.StatusOK, "uv sync\n")
+	cut := overlay(source("one", app("cut"), false))
+	r.post(runtimecontract.BuildPath, build(save(held, cut[:len(cut)/2]), runtimecontract.Build{}), http.StatusBadRequest, "")
+	r.serves("developed")
+	first := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
+	manifest, image, layers, _ := frozen(t, r, held, first.Image)
+	start := []string{"tini", "-g", "--", ".venv/bin/python", "-m", "holon.serve", "server.py"}
+	if manifest.Config.MediaType != ocispec.MediaTypeImageConfig || image.Architecture != runtime.GOARCH ||
+		image.OS != runtime.GOOS || image.Config.WorkingDir != r.root || !slices.Equal(image.Config.Entrypoint, start) || !maps.Equal(image.Config.Labels, labels) ||
+		!slices.Equal(image.Config.Env, []string{"HOME=/tmp", "PATH=/bin"}) ||
+		len(manifest.Layers) != 3 || manifest.Layers[0].Digest != lowest.Digest || held["blobs/"+lowest.Digest.String()] == nil ||
+		len(image.History) != 4 || image.History[3].CreatedBy != frozenBy {
+		t.Fatalf("image %+v %+v", manifest, image)
 	}
-	first := r.post(runtimecontract.BuildPath, frozen(freeze, tools), http.StatusOK, "")
-	prefix := strings.TrimPrefix(r.root, "/")
-	var manifest ocispec.Manifest
-	var config ocispec.Image
-	_ = json.Unmarshal(held["manifests/"+first.Image], &manifest)
-	if json.Unmarshal(held["blobs/"+manifest.Config.Digest.String()], &config) != nil || manifest.Config.MediaType != ocispec.MediaTypeImageConfig || config.Architecture != runtime.GOARCH ||
-		config.OS != runtime.GOOS || config.Config.WorkingDir != r.root || !maps.Equal(manifest.Annotations, map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}) {
-		t.Fatalf("image %+v %+v", manifest, config)
+	dependencies := []string{
+		"/.toolchain/", "/.toolchain/current", "/.toolchain/default", "/.venv/", "/.venv/bin/", "/.venv/bin/python", "/.venv/installed",
+		"/.venv/stamped", "/.wh..wh..opq",
 	}
-	decoder, _ := zstd.NewReader(nil)
-	defer decoder.Close()
-	var layers [][]string
-	for i, layer := range manifest.Layers {
-		blob := held["blobs/"+layer.Digest.String()]
-		uncompressed, _ := decoder.DecodeAll(blob, nil)
-		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || config.RootFS.DiffIDs[i] != digest.FromBytes(uncompressed) {
-			t.Fatalf("layer %d %+v", i, layer)
-		}
-		var names []string
-		archive := tar.NewReader(bytes.NewReader(uncompressed))
-		for header, err := archive.Next(); err != io.EOF; header, err = archive.Next() {
-			name := strings.TrimPrefix(header.Name, prefix)
-			if err != nil || header.Uid != 10001 || header.Gid != 10001 || header.ModTime.Unix() != 0 ||
-				name == "/lib/tool" && header.Mode != 0o755 || name == "/tool" && header.Linkname != "lib/tool" {
-				t.Fatalf("header %+v: %v", header, err)
-			}
-			names = append(names, name)
-		}
-		layers = append(layers, slices.Sorted(slices.Values(names)))
+	rest := []string{
+		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/tool", "/package.json", "/pyproject.toml",
+		"/server.py", "/tool", "/uv.lock",
 	}
-	if len(layers) != 2 || !slices.Equal(layers[0], []string{"/.toolchain/", "/.toolchain/current", "/.toolchain/default", "/.wh..wh..opq", "/lib/", "/lib/tool"}) || !slices.Equal(layers[1], []string{"/", "/main.py", "/tool"}) {
+	if !slices.Equal(layers[0], dependencies) || !slices.Equal(layers[1], rest) {
 		t.Fatalf("layer entries %q", layers)
 	}
 	check := []string{"python3", "-c", `import sys; print("a" * 9999); print("finding", file=sys.stderr); raise SystemExit(2)`}
 	ran := runtimecontract.Ran{ExitCode: 2, Stdout: strings.Repeat("a", 9999) + "\n", Stderr: "finding\n"}
-	again := r.post(runtimecontract.BuildPath, frozen(runtimecontract.Build{Freeze: freeze.Freeze, Run: check}, tools), http.StatusOK, "")
+	again := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
 	if again.Image != first.Image || again.Ran == nil || *again.Ran != ran {
 		t.Fatalf("second build of one source, with a failing run: %+v", again)
 	}
-	if status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
-		t.Fatalf("after a build: %d", status)
+	// A build leaves no app, and the pod returns to what it recorded, from nothing of the build's.
+	r.poll("developed")
+	if _, err := os.Stat(filepath.Join(r.root, "dist")); err == nil {
+		t.Fatal("what a build made is in the directory a reload runs from")
 	}
-
-	failing := []string{"python3", "-c", `print("no such package"); raise SystemExit(3)`}
-	r.post(runtimecontract.BuildPath, frozen(freeze, failing), http.StatusInternalServerError, "no such package\n")
-	r.post(runtimecontract.ReloadPath, developed, http.StatusOK, "installing\n")
-	alone := r.post(runtimecontract.BuildPath, frozen(runtimecontract.Build{Run: check}), http.StatusOK, "")
+	r.post(runtimecontract.BuildPath, build(project("unknown"), freeze), http.StatusInternalServerError, "no such package\n")
+	r.poll("developed")
+	alone := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Run: check}), http.StatusOK, "")
 	if alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
 		t.Fatalf("run without a freeze: %+v", alone)
+	}
+}
+
+// TestADeploymentBuildsInOnePod is the two requests of a deployment, in a pod that has recorded nothing: the second
+// goes on from the first, and a step is over only when all it started is.
+func TestADeploymentBuildsInOnePod(t *testing.T) {
+	held := map[string][]byte{}
+	runtimeImage(t, held)
+	r := run(t, repository(t, held)("session"))
+	deployed := save(held, overlay(source("straggler", app("deployed"), true)))
+	contract := r.post(runtimecontract.BuildPath, build(deployed, runtimecontract.Build{Run: []string{"cat", "finished-late"}}), http.StatusOK, "")
+	if contract.Ran == nil || contract.Ran.Stdout != "late\n" {
+		t.Fatalf("the install was over before what it started was: %+v", contract.Ran)
+	}
+	installed, _ := os.Stat(filepath.Join(r.root, ".venv", "installed"))
+	image := r.post(runtimecontract.BuildPath, build(deployed, runtimecontract.Build{Page: true, Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
+	if after, err := os.Stat(filepath.Join(r.root, ".venv", "installed")); err != nil || !after.ModTime().Equal(installed.ModTime()) {
+		t.Fatal("the second build of a deployment installed again")
+	}
+	_, _, layers, _ := frozen(t, r, held, image.Image)
+	if !slices.Contains(layers[1], "/dist/index.html") || !slices.Contains(layers[1], "/finished-late") || slices.Contains(layers[0], "/node_modules/") {
+		t.Fatalf("layer entries %q", layers)
+	}
+}
+
+// poll fails the test unless the app comes to answer as the one whose reply names message.
+func (r *running) poll(message string) {
+	r.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for status, body := r.send(http.MethodGet, "/", nil); status != http.StatusOK || !strings.Contains(body, message); status, body = r.send(http.MethodGet, "/", nil) {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("want %s: %d %s", message, status, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
+	held := map[string][]byte{}
+	recorded := overlay(source("one", app("recorded"), false))
+	tagged(held, "session", digest.FromBytes(recorded).String(), recorded)
+	r := run(t, repository(t, held)("session"))
+	r.poll("recorded")
+
+	crashing := `import sys; print("Traceback: no such tool", file=sys.stderr); raise SystemExit(1)`
+	reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", crashing, false))), false), http.StatusInternalServerError, "Traceback: no such tool\n")
+	if !strings.Contains(reply.Error, "exited before ready") {
+		t.Fatalf("reply %+v", reply)
+	}
+	r.poll("recorded")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+	r.poll("recorded")
+	if source, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() {
+		t.Fatalf("a save that failed was recorded: %s", source)
+	}
+
+	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
+	scripted := func(schema string) []byte {
+		files := source("daemon", app(schema), false)
+		files["package.json"], files["schema.json"] = `{"scripts":{"postinstall":"generate"}}`, schema
+		return reload(save(held, overlay(files)), false)
+	}
+	for _, schema := range []string{"first schema", "second schema"} {
+		r.post(runtimecontract.ReloadPath, scripted(schema), http.StatusOK, "uv sync\nnpm install\n")
+		if generated, _ := os.ReadFile(filepath.Join(r.root, "node_modules", "schema.json")); string(generated) != schema {
+			t.Fatalf("generated from %q, want %q", generated, schema)
+		}
+	}
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest, "")
+	r.serves("second schema")
+
+	// A save that cannot be recorded is not kept: the pod and its record never name different overlays.
+	unrecorded := reload(save(held, overlay(source("daemon", app("unrecorded"), false))), false)
+	request, _ := http.NewRequest(http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(unrecorded))
+	request.Header.Set(runtimecontract.RegistryTokenHeader, "pull")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil || response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("a reload whose token cannot record: %v %v", response, err)
+	}
+	_ = response.Body.Close()
+	r.poll("second schema")
+
+	// A request that is refused costs the pod's return to its record nothing, however many there are.
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("unknown", app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+	for range 20 {
+		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
+		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
+	}
+	r.poll("second schema")
+}
+
+func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	post := func(files map[string]string, output string) {
+		t.Helper()
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, output)
+	}
+	// The app keeps a directory of its own that refuses writes, around a file the next save takes away.
+	keeping := strings.Replace(app("keeping"), `print("serving"`, "os.makedirs('cache/kept', exist_ok=True); os.chmod('cache', 0o555)\nprint(\"serving\"", 1)
+	files := source("one", keeping, false)
+	files["cache/seed.txt"], files["notes/a.txt"] = "seed", "a"
+	post(files, "uv sync\n")
+	delete(files, "cache/seed.txt")
+	files["server.py"] = app("kept")
+	post(files, "")
+	r.serves("kept")
+	if _, err := os.Stat(filepath.Join(r.root, "cache", "kept")); err != nil {
+		t.Fatal("what the app made is gone:", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.root, "cache", "seed.txt")); err == nil {
+		t.Fatal("a file the save took away is still there")
+	}
+
+	// A save puts its own files where it names them, whatever a tool had put there: the install's lib/tool gives
+	// way to a link the save brings, and nothing is written through it.
+	files["lib"], files["pkg/tool"], files["server.py"] = "-> pkg", "the developer's own", app("linked")
+	post(files, "")
+	if target, err := os.Readlink(filepath.Join(r.root, "lib")); err != nil || target != "pkg" {
+		t.Fatalf("lib: %q %v", target, err)
+	}
+	if tool, _ := os.ReadFile(filepath.Join(r.root, "pkg", "tool")); string(tool) != "the developer's own" {
+		t.Fatalf("pkg/tool = %q", tool)
+	}
+	// And a file where a directory was, and back.
+	delete(files, "notes/a.txt")
+	files["notes"], files["server.py"] = "a file now", app("typed")
+	post(files, "")
+	delete(files, "notes")
+	files["notes/b.txt"], files["server.py"] = "b", app("typed back")
+	post(files, "")
+	if b, _ := os.ReadFile(filepath.Join(r.root, "notes", "b.txt")); string(b) != "b" {
+		t.Fatalf("notes/b.txt = %q", b)
+	}
+
+	// What an install leaves running outside its process group does not hold the pod.
+	files["uv.lock"], files["server.py"] = "daemon", app("after a daemon")
+	post(files, "uv sync\n")
+	r.serves("after a daemon")
+
+	// An install that is cut short leaves nothing to go on from: the next start is from the seed.
+	files["uv.lock"] = "slow"
+	slow := reload(save(held, overlay(files)), false)
+	ctx, cancel := context.WithCancel(t.Context())
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+runtimecontract.ReloadPath, bytes.NewReader(slow))
+	request.Header.Set(runtimecontract.RegistryTokenHeader, "push")
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(filepath.Join(r.root, "half-installed")); err == nil {
+				cancel()
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	if response, err := http.DefaultClient.Do(request); err == nil {
+		_ = response.Body.Close()
+		t.Fatal("the reload that was left was answered")
+	}
+	r.poll("after a daemon")
+	for _, gone := range []string{"half-installed", "cache"} {
+		if _, err := os.Stat(filepath.Join(r.root, gone)); err == nil {
+			t.Fatalf("%s is left from before the install that was cut short", gone)
+		}
+	}
+}
+
+func TestBuildFreezesWhatToolsLeave(t *testing.T) {
+	held := map[string][]byte{}
+	runtimeImage(t, held)
+	r := run(t, repository(t, held)("session"))
+	special := save(held, overlay(source("special", app("built"), false)))
+	reply := r.post(runtimecontract.BuildPath, build(special, runtimecontract.Build{Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
+	_, _, _, kinds := frozen(t, r, held, reply.Image)
+	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
+		t.Fatalf("frozen %v", kinds)
 	}
 }
