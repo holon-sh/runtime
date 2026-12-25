@@ -700,6 +700,17 @@ func TestBuild(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.root, "dist")); err == nil {
 		t.Fatal("what a build made is in the directory a reload runs from")
 	}
+	// Another builder makes its own image of the same source.
+	before := builder
+	builder = "the next release"
+	t.Cleanup(func() { builder = before })
+	if err := os.WriteFile(filepath.Join(r.seed, ".toolchain", "newer"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
+	if _, _, layers, _ := frozen(t, r, held, rebuilt.Image); !slices.Contains(layers[0], "/.toolchain/newer") {
+		t.Fatalf("the image of the builder before: %q", layers[0])
+	}
 	r.post(runtimecontract.BuildPath, build(project(unknown), freeze), http.StatusInternalServerError, "no such package\n")
 	r.poll("developed")
 	alone := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Run: check}), http.StatusOK, "")
@@ -799,7 +810,7 @@ func TestASaveWhoseRecordFails(t *testing.T) {
 	registryNow.Store(losesTheAnswer)
 	r.post(runtimecontract.ReloadPath, reload(third, false), http.StatusBadGateway, "")
 	r.poll("third")
-	registryNow.Store(works)
+	registryNow.Store(refuses)
 	app := r.pid()
 	r.post(runtimecontract.ReloadPath, reload(third, false), http.StatusOK, "")
 	if r.serves("third"); r.pid() != app {
@@ -863,14 +874,15 @@ func TestAHookRunsWhereAsked(t *testing.T) {
 }
 
 func TestARequestDuringThePodsReturn(t *testing.T) {
-	recorded := overlay(source("#!/bin/sh\necho x >> installs\nsleep 1\n", `open("starts", "a").write("x\n")`+"\n"+app("recorded"), false))
+	recorded := overlay(source("#!/bin/sh\necho x >> installs\nsleep 1\n", `open("starts", "a").write("x\n")`+"\n"+app("recorded"), true))
 	other := overlay(source("one", app("other"), false))
 	for _, test := range []struct {
 		name, serves, installs, starts string
+		page                           bool
 		asked                          []byte
 	}{
-		{"for the overlay it is bringing back waits for it", "recorded", "x\n", "x\n", recorded},
-		{"for another one does not wait for its app", "other", "x\n", "nothing", other},
+		{"for the overlay it is bringing back waits for it", "recorded", "x\n", "x\n", true, recorded},
+		{"for another one waits for no more than the tool that runs", "other", "x\n", "nothing", false, other},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			held := map[string][]byte{}
@@ -884,7 +896,89 @@ func TestARequestDuringThePodsReturn(t *testing.T) {
 			if installs, starts := r.holds("installs"), r.holds("starts"); installs != test.installs || starts != test.starts {
 				t.Fatalf("installs %q, starts %q", installs, starts)
 			}
+			if _, err := os.Stat(filepath.Join(r.root, "node_modules")); (err == nil) != test.page {
+				t.Fatalf("the return's second install: %v", err)
+			}
 		})
+	}
+	returning := func(t *testing.T, recorded []byte) (*running, func(ctx context.Context, asked []byte) string) {
+		held := map[string][]byte{}
+		tagged(held, "session", digest.FromBytes(recorded).String(), recorded)
+		r := run(t, repository(t, held)("session"))
+		return r, func(ctx context.Context, asked []byte) string {
+			return r.ask(ctx, runtimecontract.ReloadPath, reload(save(held, asked), false))
+		}
+	}
+	briefly := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	t.Run("whose caller leaves costs it nothing", func(t *testing.T) {
+		r, ask := returning(t, overlay(source("#!/bin/sh\necho x >> installs\nsleep 1\n", app("recorded"), true)))
+		r.wait("the pod's own install", func() bool { return r.holds("installs") != "nothing" })
+		ask(briefly(t), other)
+		r.poll("recorded")
+		if installs := r.holds("installs"); installs != "x\n" {
+			t.Fatalf("installs %q", installs)
+		}
+	})
+	t.Run("replaces an app that never listens, whoever waits for that", func(t *testing.T) {
+		silent := overlay(source("one", "import time\nopen('started', 'w').close()\ntime.sleep(600)", false))
+		r, ask := returning(t, silent)
+		r.wait("the recorded app", func() bool { return r.holds("started") != "nothing" })
+		waits := make(chan string, 1)
+		go func() { waits <- ask(t.Context(), silent) }()
+		ask(briefly(t), silent)
+		r.within(3*time.Second, func() {
+			if reply := ask(t.Context(), other); !strings.HasPrefix(reply, "200 ") {
+				t.Fatalf("reload: %s", reply)
+			}
+		})
+		if reply := <-waits; !strings.HasPrefix(reply, `500 {"error":"a later request`) {
+			t.Fatalf("who waited for the recorded app was answered %q", reply)
+		}
+		r.serves("other")
+	})
+	t.Run("follows a tool that hangs once the return's time is up", func(t *testing.T) {
+		limit := returnLimit
+		returnLimit = time.Second
+		t.Cleanup(func() { returnLimit = limit })
+		r, ask := returning(t, overlay(source(slow, app("recorded"), false)))
+		r.within(5*time.Second, func() {
+			if reply := ask(t.Context(), other); !strings.HasPrefix(reply, "200 ") {
+				t.Fatalf("reload: %s", reply)
+			}
+		})
+	})
+}
+
+// TestAPodOutlastsItsRegistry is of a pod whose app is gone after a failed save, and that cannot read what it recorded.
+func TestAPodOutlastsItsRegistry(t *testing.T) {
+	pause := returnPause
+	returnPause = 50 * time.Millisecond
+	t.Cleanup(func() { returnPause = pause })
+	held := map[string][]byte{}
+	recorded := save(held, overlay(source("one", app("recorded"), false)))
+	var failing atomic.Pointer[string]
+	var failures atomic.Int32
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if read := failing.Load(); read != nil && r.Method != http.MethodPut && strings.HasSuffix(r.URL.Path, *read) && failures.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	r.post(runtimecontract.ReloadPath, reload(recorded, false), http.StatusOK, "uv sync\n")
+	exits := save(held, overlay(source("one", "raise SystemExit(1)", false)))
+	for _, read := range []string{"/manifests/session", "/blobs/" + recorded} {
+		failures.Store(3)
+		failing.Store(&read)
+		r.post(runtimecontract.ReloadPath, reload(exits, false), http.StatusInternalServerError, "")
+		r.poll("recorded")
+		if left := failures.Load(); left >= 0 {
+			t.Fatalf("%s was not read again after it failed", read)
+		}
 	}
 }
 
@@ -903,13 +997,24 @@ func TestWhoeverWaitsIsAnswered(t *testing.T) {
 		return replies
 	}
 	t.Run("because it is stopped", func(t *testing.T) {
-		r := run(t, registry("stopped"))
-		replies := both(r)
+		fetched := save(held, overlay(source("one", app("fetched"), false)))
+		fetching := make(chan struct{})
+		r := run(t, behind(t, registry("stopped"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+			if strings.HasSuffix(r.URL.Path, "/blobs/"+fetched) {
+				close(fetching)
+				<-r.Context().Done()
+				return
+			}
+			registry.ServeHTTP(w, r)
+		}))
+		replies, third := both(r), make(chan string, 1)
+		go func() { third <- r.ask(t.Context(), runtimecontract.ReloadPath, reload(fetched, false)) }()
+		<-fetching
 		r.stop()
 		_ = r.exits(3 * time.Second)
-		for range 2 {
-			if reply := <-replies; !strings.HasPrefix(reply, `503 {"error":`) && !strings.HasPrefix(reply, `500 {"error":`) {
-				t.Fatalf("answered %q", reply)
+		for _, reply := range []string{<-replies, <-replies, <-third} {
+			if !strings.HasPrefix(reply, `503 {"error":`) {
+				t.Errorf("answered %q", reply)
 			}
 		}
 	})

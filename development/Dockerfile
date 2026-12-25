@@ -14,7 +14,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd cmd
 COPY host host
-RUN CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -ldflags='-s -w' -o /out/holon-mcp-runtime ./cmd/holon-mcp-runtime
+COPY development development
+# The supervisor names the images it freezes after what builds them: its own code, and the tools this file pins.
+RUN builder=$(find go.* cmd host development -type f ! -name '*_test.go' | sort | xargs cat | sha256sum | cut -c1-64) \
+ && CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -ldflags="-s -w -X github.com/holon-sh/runtime/host.builder=$builder" -o /out/holon-mcp-runtime ./cmd/holon-mcp-runtime
 
 # runtime is what an app runs on, in a development pod and in production: the operating system, an init, Node and the
 # two Pythons. Its environment is the one an app sees in production.

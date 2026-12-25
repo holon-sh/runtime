@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,14 +42,20 @@ type supervisor struct {
 	// the app, and the fields below.
 	asked chan *job
 	held  tree
+	// back is the overlay the pod is bringing back by itself, and nil while it does what a request asks.
+	back *runtimecontract.Reload
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
 	// of. It does not change.
 	seeded []string
+	// waiting are the jobs that the loop has yet to take, in the order they came.
+	waiting []*job
+	mu      sync.Mutex
 }
 
 // job is a reload or a build that was asked for, with its overlay staged.
 type job struct {
 	ctx    context.Context
+	refuse context.CancelCauseFunc
 	place  runtimecontract.OverlayRecord
 	token  string
 	reload runtimecontract.Reload
@@ -55,6 +63,17 @@ type job struct {
 	build *runtimecontract.Build
 	next  *staged
 	done  chan answer
+}
+
+// why returns err, or why asked ended if it has: whatever failed then, that is the reason.
+func (asked *job) why(err error) error {
+	switch {
+	case err == nil || asked.ctx.Err() == nil:
+		return err
+	case errors.Is(context.Cause(asked.ctx), errReplaced):
+		return errReplaced
+	}
+	return errEnded
 }
 
 type answer struct {
@@ -75,6 +94,18 @@ var (
 	// errUnusable marks a volume on which the supervisor could neither change the source directory nor start it again.
 	errUnusable = errors.New("the source directory is unusable")
 	errEnded    = fault{errors.New("the request ended, or the pod is stopping"), http.StatusServiceUnavailable}
+	// errGaveWay ends the pod's return to its record when a request waits, and errReplaced is for those who waited
+	// for that return.
+	errGaveWay  = errors.New("a request came")
+	errReplaced = errors.New("a later request came before the app accepted connections")
+)
+
+var (
+	// returnLimit is how long the pod's return may take. It is twice what the platform gives a save, because it can
+	// have to install at once what several saves did.
+	returnLimit = 10 * time.Minute
+	// returnPause is how long the pod waits before it tries again to read what it recorded.
+	returnPause = 5 * time.Second
 )
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
@@ -121,120 +152,170 @@ func Run(ctx context.Context) error {
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
-// after a request that left no app running, it returns to the overlay the pod recorded, once. An app that exits by
-// itself it leaves to the next request. It ends with the server, or over something it cannot put right in place: the
-// container then starts again from nothing.
+// after a request that left no app running, it returns to the overlay the pod recorded. An app that exits by itself it
+// leaves to the next request. It ends with the server, when it cannot read at boot what the pod recorded, or over a
+// directory it cannot put right in place: the container then starts again from nothing.
 func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
-	for started := false; ; {
-		var next *job
-		var err error
-		if !started && s.app.Load() == nil {
-			if next, err = s.restore(ctx); err != nil {
-				return err
-			}
-		}
-		if next == nil {
-			select {
-			case next = <-s.asked:
-			case err := <-served:
-				return err
-			case <-ctx.Done():
+	for boot, runs := true, false; ; boot = false {
+		var again <-chan time.Time
+		if !runs && s.app.Load() == nil {
+			err := s.restore(ctx)
+			unread := status(err) == http.StatusBadGateway
+			switch {
+			case ctx.Err() != nil:
 				return ctx.Err()
+			case errors.Is(err, errUnusable) || boot && unread:
+				return fmt.Errorf("recorded overlay: %w", err)
+			case errors.Is(err, errGaveWay):
+				// Whoever it gave way to may have left.
+				again = time.After(20 * time.Millisecond)
+			case err != nil:
+				fmt.Fprintln(os.Stderr, "the recorded overlay does not run:", err)
+				if unread {
+					again = time.After(returnPause)
+				}
 			}
 		}
-		if started, err = s.do(ctx, next); err != nil {
+		select {
+		case next := <-s.asked:
+			s.leave(next)
+			var err error
+			if runs, err = s.do(ctx, next); err != nil {
+				return err
+			}
+		case <-again:
+		case err := <-served:
 			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
 
-// restore reloads the overlay this pod recorded, which is the last one it started and recorded: at boot, and after a
-// request that left no app running. It gives way to a request, which it returns: at once where that costs nothing,
-// and at the end of a tool that is running, or when the request's patience ends if that is sooner. A request for the
-// very overlay it is bringing back waits for it instead.
-func (s *supervisor) restore(ctx context.Context) (*job, error) {
-	tools, cut := context.WithCancel(ctx)
-	defer cut()
-	ctx, giveWay := context.WithCancel(ctx)
-	defer giveWay()
-	var last atomic.Pointer[runtimecontract.Reload]
-	over, gave := make(chan struct{}), make(chan *job, 1)
-	go func() {
-		var asked *job
-		select {
-		case asked = <-s.asked:
-			if back := last.Load(); back == nil || asked.build != nil || asked.reload != *back {
-				giveWay()
-				defer context.AfterFunc(asked.ctx, cut)()
-			}
-			<-over
-		case <-over:
-		}
-		gave <- asked
-	}()
-	var reply runtimecontract.BuildReply
-	err := func() error {
+// restore reloads the overlay this pod recorded, which is the last one it started and recorded. It is the least of what
+// the pod does. It gives way to a request for anything else: at once where that costs nothing, or else at the end of
+// the tool that is running, if someone still waits then. A tool is not cut short for a request, whose caller may be
+// gone by the time the pod has started again from the toolchains. returnLimit bounds it all instead.
+func (s *supervisor) restore(ctx context.Context) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, returnLimit, fmt.Errorf("it did not start within %s", returnLimit))
+	defer cancel()
+	s.back = new(runtimecontract.Reload)
+	defer func() { s.back = nil }()
+	var next *staged
+	if err := s.unasked(ctx, func(ctx context.Context) error {
 		place, err := where()
 		if err != nil {
-			return fmt.Errorf("%w: %w", errUnusable, err)
+			return fault{err, http.StatusBadGateway}
 		}
 		repository := s.repository(place, place.Repository, place.Token)
 		recorded, err := recorded(ctx, repository, place.Tag)
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
-		if recorded == nil {
-			return nil
+		if recorded != nil {
+			next, err = s.stage(ctx, repository, recorded.Source, recipe.Development)
+			s.back = recorded
 		}
-		last.Store(recorded)
-		next, err := s.stage(ctx, repository, recorded.Source, recipe.Development)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = remove(next.dir) }()
-		return s.reload(ctx, tools, next, *recorded, &reply)
-	}()
-	close(over)
-	asked := <-gave
-	if err == nil || asked != nil || ctx.Err() != nil {
-		return asked, nil
+		return err
+	}); err != nil || next == nil {
+		return err
 	}
-	if errors.Is(err, errUnusable) || status(err) == http.StatusBadGateway {
-		return nil, fmt.Errorf("recorded overlay: %w", err)
+	defer func() { _ = remove(next.dir) }()
+	var reply runtimecontract.BuildReply
+	err := s.reload(ctx, next, *s.back, &reply)
+	if err != nil && !errors.Is(err, errGaveWay) {
+		fmt.Fprint(os.Stderr, reply.Output)
 	}
-	fmt.Fprint(os.Stderr, reply.Output)
-	fmt.Fprintln(os.Stderr, "application did not start:", err)
-	return nil, nil
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
 }
 
-// do answers a request whose overlay is staged, and reports whether it started that overlay's app. A reload that starts
-// is recorded before it is answered, by the pod and in the pod's one order of things, so the record and the pod never
-// name different overlays.
-func (s *supervisor) do(ctx context.Context, asked *job) (started bool, err error) {
+// unasked does a step that costs nothing to do again. While the pod returns to its record, the step ends as soon as a
+// request waits that the return gives way to.
+func (s *supervisor) unasked(ctx context.Context, step func(context.Context) error) error {
+	if s.back == nil {
+		return step(ctx)
+	}
+	back := *s.back
+	ctx, end := context.WithCancelCause(ctx)
+	defer end(nil)
+	go func() {
+		for !s.wanted(back) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		end(errGaveWay)
+	}()
+	err := step(ctx)
+	if err != nil && errors.Is(context.Cause(ctx), errGaveWay) {
+		return errGaveWay
+	}
+	return err
+}
+
+// wanted reports whether a request waits for anything else than back. Who has waited longer, for back, is then refused:
+// doing that first would hold up the later request, and doing it afterwards would undo it.
+func (s *supervisor) wanted(back runtimecontract.Reload) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	other := func(asked *job) bool { return asked.build != nil || asked.reload != back }
+	for i, asked := range slices.Backward(s.waiting) {
+		if other(asked) {
+			for _, before := range s.waiting[:i] {
+				if !other(before) {
+					before.refuse(errReplaced)
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// leave takes asked from those that wait.
+func (s *supervisor) leave(asked *job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waiting = slices.DeleteFunc(s.waiting, func(other *job) bool { return other == asked })
+}
+
+// do answers a request whose overlay is staged, and reports whether that overlay's app runs. A reload that starts it is
+// recorded before it is answered, by the pod and in the pod's one order of things, so the record and the pod never name
+// different overlays. An app that already runs was recorded when it started.
+func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) {
 	var a answer
 	repository := s.repository(asked.place, asked.place.Repository, asked.token)
-	switch {
+	switch app := s.app.Load(); {
 	case asked.ctx.Err() != nil:
-		a.err = errEnded
+		a.err = asked.ctx.Err()
 	case asked.build != nil:
 		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
+	case app != nil && app.running == asked.reload:
+		runs = true
 	default:
-		if a.err = s.reload(asked.ctx, asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
+		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
+		runs = true
 		// The app runs, whether or not who asked for it is still there.
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
 		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload.Page); err != nil {
-			a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
+			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
 			s.app.Swap(nil).stop()
 		}
 		cancel()
 	}
-	asked.done <- a
 	if errors.Is(a.err, errUnusable) {
-		return false, a.err
+		err = a.err
 	}
-	return a.err == nil && asked.build == nil, nil
+	a.err = asked.why(a.err)
+	asked.done <- a
+	return runs, err
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +353,9 @@ func status(err error) int {
 func (s *supervisor) ask(r *http.Request) answer {
 	// A request this supervisor does not know is refused whole: an API and a pod of different versions fail, and
 	// never do half of what was asked.
-	asked := &job{ctx: r.Context(), token: r.Header.Get(runtimecontract.RegistryTokenHeader), done: make(chan answer, 1)}
+	asked := &job{token: r.Header.Get(runtimecontract.RegistryTokenHeader), done: make(chan answer, 1)}
+	asked.ctx, asked.refuse = context.WithCancelCause(r.Context())
+	defer asked.refuse(nil)
 	profile := recipe.Development
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
 	if err == nil && r.URL.Path == runtimecontract.BuildPath {
@@ -295,36 +378,37 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case s.staging <- struct{}{}:
 		defer func() { <-s.staging }()
 	case <-asked.ctx.Done():
-		return answer{err: errEnded}
+		return answer{err: asked.why(asked.ctx.Err())}
 	}
 	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload.Source, profile); err != nil {
-		return answer{err: err}
+		return answer{err: asked.why(err)}
 	}
 	defer func() { _ = remove(asked.next.dir) }()
+	s.mu.Lock()
+	s.waiting = append(s.waiting, asked)
+	s.mu.Unlock()
 	select {
 	case s.asked <- asked:
 		return <-asked.done
 	case <-asked.ctx.Done():
-		return answer{err: errEnded}
+		s.leave(asked)
+		return answer{err: asked.why(asked.ctx.Err())}
 	}
 }
 
 // reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections.
 // An overlay whose install or build fails, or whose app does not start, leaves no app, and the loop then returns to
-// the overlay the pod recorded. The app's hook runs only where asked, which the pod's own return never does. The
-// app's tools run until tools ends, which is no sooner than ctx does.
-func (s *supervisor) reload(ctx, tools context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
-	running := runtimecontract.Reload{Source: asked.Source, Page: asked.Page}
-	if app := s.app.Load(); app != nil && app.running == running && !asked.Hook {
-		return nil
-	}
+// the overlay the pod recorded. The app's hook runs only where asked, which the pod's own return never does.
+func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, tools, next, asked.Page, asked.Hook, &output)
-	reply.Output = output.String()
-	if err != nil {
-		return err
+	err := s.prepare(ctx, next, asked.Page, asked.Hook, &output)
+	if err == nil {
+		reply.Output = output.String()
+		err = s.unasked(ctx, func(ctx context.Context) error {
+			return s.launch(ctx, runtimecontract.Reload{Source: asked.Source, Page: asked.Page}, next.steps.Start, &output)
+		})
 	}
-	if err = s.launch(ctx, running, next.steps.Start, &output); err != nil {
+	if err != nil {
 		reply.Output = output.String()
 	}
 	return err
@@ -334,9 +418,9 @@ func (s *supervisor) reload(ctx, tools context.Context, next *staged, asked runt
 // an image and runs a command there. It leaves no app.
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, ctx, next, asked.Page, false, &output)
+	err := s.prepare(ctx, next, asked.Page, false, &output)
 	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
-		err = s.run(ctx, ctx, next.steps.Prune, &output)
+		err = s.run(ctx, next.steps.Prune, &output)
 	}
 	if err != nil {
 		reply.Output = output.String()
@@ -371,7 +455,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 // asked, the server's, and the hook where asked. For reloads the directory is a working directory, which the app's tools
 // go on from. It starts from the seed again for the other profile, after a step that left nothing to go on from, and for
 // a build, unless resume finds that starting there would only repeat the install before.
-func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hook bool, output io.Writer) error {
+func (s *supervisor) prepare(ctx context.Context, next *staged, page, hook bool, output io.Writer) error {
 	s.app.Swap(nil).stop()
 	fresh := s.held.torn || s.held.profile != next.profile || next.profile == recipe.Deployment && !s.resume(next)
 	if !fresh {
@@ -392,7 +476,7 @@ func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hoo
 	s.held = tree{profile: next.profile, entries: next.entries, installed: s.held.installed}
 	if due {
 		s.held.installed = ""
-		if err := s.run(ctx, tools, next.steps.Install, output); err != nil {
+		if err := s.run(ctx, next.steps.Install, output); err != nil {
 			return err
 		}
 		s.held.installed = next.install
@@ -408,7 +492,7 @@ func (s *supervisor) prepare(ctx, tools context.Context, next *staged, page, hoo
 	if hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	return s.run(ctx, tools, after, output)
+	return s.run(ctx, after, output)
 }
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads

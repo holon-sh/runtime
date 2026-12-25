@@ -29,15 +29,15 @@ var stepGrace = 10 * time.Second
 // errCut marks a step that was ended before it was over.
 var errCut = errors.New("cut short")
 
-// run runs commands one after another until tools ends, and starts none once ctx has ended. A step that was cut short
-// leaves no directory to go on from, nor does a build's step that failed: a reload goes on from what one left, as in a
-// working directory, but a build must not ship it.
-func (s *supervisor) run(ctx, tools context.Context, commands [][]string, output io.Writer) error {
+// run runs commands one after another until ctx ends. While the pod returns to its record, it starts none once a request
+// waits that the return gives way to. A step that was cut short leaves no directory to go on from, nor does a build's
+// step that failed: a reload goes on from what one left, as in a working directory, but a build must not ship it.
+func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Writer) error {
 	for _, argv := range commands {
-		if err := ctx.Err(); err != nil {
-			return err
+		if s.back != nil && s.wanted(*s.back) {
+			return errGaveWay
 		}
-		if err := s.finish(tools, argv, output, output); err != nil {
+		if err := s.finish(ctx, argv, output, output); err != nil {
 			s.held.torn = s.held.profile == recipe.Deployment || errors.Is(err, errCut)
 			return fmt.Errorf("the install or build failed: %w", err)
 		}
@@ -204,7 +204,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	if err := dial(ctx, address, c.done); err != nil {
 		c.stop()
 		if ctx.Err() != nil {
-			return errEnded
+			return ctx.Err()
 		}
 		return fmt.Errorf("application exited before ready: %v", command.ProcessState)
 	}

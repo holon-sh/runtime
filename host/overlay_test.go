@@ -126,6 +126,24 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	}
 }
 
+// TestAnInstallFollowsTheLinksAmongItsInputs is of links that a project may hold wherever they point: what one points
+// to in the project decides the install, and otherwise its target alone does.
+func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("one", app("linked"), false)
+	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> docs", "-> ../pins.txt", "a"
+	for _, change := range []struct{ name, content, output string }{
+		{"notes", "first", "uv sync\n"},
+		{"notes", "second", ""},
+		{"pins.txt", "b", "uv sync\n"},
+		{".nvmrc", "-> ../../.nvmrc", "uv sync\n"},
+	} {
+		files[change.name] = change.content
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
+	}
+}
+
 func TestAnOverlayThatPutsAFileBeneathItsOwnLink(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))

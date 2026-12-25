@@ -378,11 +378,13 @@ func installKey(source fs.FS, steps recipe.Recipe) (digest.Digest, error) {
 	key := digest.SHA256.Digester()
 	_ = json.NewEncoder(key.Hash()).Encode(steps.Install)
 	for _, name := range steps.Inputs {
+		// A link decides by what it points to in the project, and by its target alone where that is elsewhere.
+		target, linked := fs.ReadLink(source, name)
 		data, err := fs.ReadFile(source, name)
-		if err != nil {
+		if err != nil && linked != nil {
 			return "", err
 		}
-		_, _ = fmt.Fprintf(key.Hash(), "%s\x00%d\x00", name, len(data))
+		_, _ = fmt.Fprintf(key.Hash(), "%s\x00%s\x00%d\x00", name, target, len(data))
 		_, _ = key.Hash().Write(data)
 	}
 	return key.Digest(), nil
@@ -405,14 +407,18 @@ const opaque = ".wh..wh..opq"
 // frozenBy is the history entry of a frozen layer, which names the app's source layer to the platform.
 const frozenBy = "holon deploy"
 
+// builder names what makes a frozen image besides its source: this program and the tools beside it. The development
+// image's build sets it.
+var builder string
+
 // freeze pushes to repository the image of the source directory on the runtime image, which this pod's image is built
 // on: that image's layers, then what installs and builds added to the directory, then what next's overlay brought. The
-// image starts the app as a reload does. An overlay frozen before on the same image, with the same labels, has the
-// image it had then: tools do not all write the same bytes twice, and one source is one image.
+// image starts the app as a reload does. An overlay frozen before by the same builder, on the same image and with the same
+// labels, has the image it had then: tools do not all write the same bytes twice, and one source is one image.
 func (s *supervisor) freeze(ctx context.Context, repository, base *remote.Repository, next *staged, build runtimecontract.Build) (digest.Digest, error) {
 	_, pinned, _ := strings.Cut(os.Getenv(runtimecontract.BaseImageEnv), "@")
 	labels := build.Freeze.Labels
-	asked, _ := json.Marshal([]any{next.overlay.Digest, build.Page, pinned, runtime.GOARCH, labels})
+	asked, _ := json.Marshal([]any{next.overlay.Digest, build.Page, pinned, runtime.GOARCH, labels, builder})
 	memo := "holon-frozen-" + digest.FromBytes(asked).Encoded()
 	if before, err := repository.Resolve(ctx, memo); err == nil {
 		return before.Digest, nil
