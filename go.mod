@@ -3,7 +3,7 @@ module github.com/holon-sh/runtime
 go 1.27.0
 
 require (
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225052307-4a4dd2f5d7eb
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225060419-f27b77f3646b
 	github.com/klauspost/compress v1.20.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1

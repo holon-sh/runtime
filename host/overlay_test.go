@@ -257,10 +257,10 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 			"x\n", []string{"/lib/tool"}, []string{"/made/", "/made/x", "/lib/cache/", "/.venv/__pycache__/", "/link"}},
 		{"the CLI packed other files of its own", "true", func(files map[string]string) {
 			delete(files, ".holon/check.json")
-			files["generated/types.ts"], files["holon/client.py"] = "", ""
-		}, "x\n", []string{"/generated/types.ts", "/holon/client.py"}, []string{"/.holon/", "/.holon/check.json"}},
+			files["generated/holon-ui/client.ts"], files["holon/client.py"] = "", "newer"
+		}, "x\n", []string{"/generated/holon-ui/client.ts", "/holon/client.py"}, []string{"/.holon/", "/.holon/check.json"}},
 		{"a file of the project differs", "true", func(files map[string]string) { files["VERSION"] = "2" }, "x\nx\n", []string{"/VERSION"}, nil},
-		{"the project has another file", "true", func(files map[string]string) { files["extra"] = "" }, "x\nx\n", []string{"/extra"}, nil},
+		{"the project has another file", "true", func(files map[string]string) { files["generated/own.ts"] = "" }, "x\nx\n", []string{"/generated/own.ts"}, nil},
 		{"the project lacks a file", "true", func(files map[string]string) { delete(files, "VERSION") }, "x\nx\n", nil, []string{"/VERSION"}},
 		{"the first's command wrote to what the install left", "printf loot > lib/tool", nil, "x\nx\n", nil, nil},
 		{"and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
@@ -276,7 +276,7 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 			runtimeImage(t, held)
 			r := run(t, repository(t, held)("session"))
 			files := source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)
-			files["VERSION"], files[".holon/check.json"] = "1", "{}"
+			files["VERSION"], files[".holon/check.json"], files["holon/client.py"] = "1", "{}", "older"
 			first := r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{Run: []string{"sh", "-c", test.run}}), http.StatusOK, "")
 			if first.Ran == nil || first.Ran.ExitCode != 0 {
 				t.Fatalf("%+v", first.Ran)

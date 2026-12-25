@@ -101,7 +101,7 @@ exit 3
 func source(lock, main string, page bool) map[string]string {
 	files := map[string]string{"pyproject.toml": "", "uv.lock": lock, "server.py": main}
 	if page {
-		files["package.json"] = `{"scripts":{"build":"vite build"}}`
+		files["package.json"], files["package-lock.json"] = `{"scripts":{"build":"vite build"}}`, `{"packages":{"":{}}}`
 	}
 	return files
 }
@@ -662,8 +662,8 @@ func TestBuild(t *testing.T) {
 		"/.venv/stamped", "/.wh..wh..opq",
 	}
 	rest := []string{
-		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/tool", "/package.json", "/pyproject.toml",
-		"/server.py", "/tool", "/uv.lock",
+		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/tool", "/package-lock.json", "/package.json",
+		"/pyproject.toml", "/server.py", "/tool", "/uv.lock",
 	}
 	if !slices.Equal(layers[0], dependencies) || !slices.Equal(layers[1], rest) {
 		t.Fatalf("layer entries %q", layers)

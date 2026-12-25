@@ -301,27 +301,23 @@ func (s *supervisor) scan() map[string]trace {
 	return nil
 }
 
-// madeByCLI are the directories of a project that the CLI fills when it packs an overlay, each time as it needs.
-var madeByCLI = []string{".holon", "generated", "holon"}
+// project returns what an overlay holds of the project itself, without the directories that the CLI adds.
+func project(entries map[string]entry) map[string]entry {
+	own := maps.Clone(entries)
+	maps.DeleteFunc(own, func(name string, brought entry) bool {
+		return slices.ContainsFunc(recipe.Generated, func(dir string) bool {
+			return name == dir || strings.HasPrefix(name, dir+"/") || brought.mode.IsDir() && strings.HasPrefix(dir, name+"/")
+		})
+	})
+	return own
+}
 
 // resume puts the source directory back to how the build before left it after its install, and reports whether next's
 // build can go on from there. It can where a build from the seed would come to the same: the install is the same and
 // runs none of the project's scripts, the project's own files are the same, and nothing the install left has changed
 // since. What was made since is removed. Otherwise the directory is left in no particular state.
 func (s *supervisor) resume(next *staged) bool {
-	if s.held.left == nil || next.installs(s.held) {
-		return false
-	}
-	alike := func(one, other map[string]entry) bool {
-		for name, brought := range one {
-			top, _, _ := strings.Cut(name, "/")
-			if there, both := other[name]; both && there != brought || !both && !slices.Contains(madeByCLI, top) {
-				return false
-			}
-		}
-		return true
-	}
-	if !alike(next.entries, s.held.entries) || !alike(s.held.entries, next.entries) {
+	if s.held.left == nil || next.installs(s.held) || !maps.Equal(project(next.entries), project(s.held.entries)) {
 		return false
 	}
 	found := 0

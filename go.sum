@@ -1,5 +1,5 @@
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225052307-4a4dd2f5d7eb h1:2lz2wZNRshq7lGXZ6f8uCU5JweD1jmSC1s1ZepC+OL4=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225052307-4a4dd2f5d7eb/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225060419-f27b77f3646b h1:KW6rSaNTtR1kwcU9R0/dIemJLjxxdQxYp/IWNx1tTyY=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225060419-f27b77f3646b/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=
