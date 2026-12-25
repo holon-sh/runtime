@@ -13,13 +13,6 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-// grace sets how long a step's processes have to finish in this test. Call it before run.
-func grace(t *testing.T, d time.Duration) {
-	before := stepGrace
-	stepGrace = d
-	t.Cleanup(func() { stepGrace = before })
-}
-
 // left names a file outside the source directory, as LEFT to the tools, and returns the pid a tool wrote there.
 func left(t *testing.T) func() int {
 	file := filepath.Join(t.TempDir(), "left")
@@ -32,6 +25,9 @@ func left(t *testing.T) func() int {
 }
 
 func TestAStepIsAllTheProcessesOfItsGroup(t *testing.T) {
+	grace := stepGrace
+	stepGrace = time.Second
+	t.Cleanup(func() { stepGrace = grace })
 	for _, test := range []struct {
 		name, install string
 		over          bool
@@ -43,7 +39,6 @@ func TestAStepIsAllTheProcessesOfItsGroup(t *testing.T) {
 		{"a daemon that prints nothing", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			grace(t, time.Second)
 			daemon := left(t)
 			held := map[string][]byte{}
 			r := run(t, repository(t, held)("session"))
@@ -72,13 +67,10 @@ func TestAStepIsAllTheProcessesOfItsGroup(t *testing.T) {
 
 func TestAStepEndsWithItsRequest(t *testing.T) {
 	for _, test := range []struct{ name, install string }{
-		{"while it runs", "sleep 600 &\necho $! > $LEFT\nwait"},
-		{"while what it left runs", "sleep 600 &\necho $! > $LEFT"},
-		{"while what it left runs and prints nothing", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT"},
+		{"while only what it left runs", "(while kill -0 $PPID; do sleep 0.02; done; exec sh -c 'echo $$ > $LEFT; exec sleep 600') > /dev/null 2>&1 &"},
 		{"while it runs, with a daemon of another group", "setsid sleep 60 &\nsleep 600 &\necho $! > $LEFT\nwait"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			grace(t, time.Minute)
 			process := left(t)
 			held := map[string][]byte{}
 			r := run(t, repository(t, held)("session"))
