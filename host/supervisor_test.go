@@ -548,6 +548,8 @@ func TestViewReads(t *testing.T) {
 		"ui://page?x=1":         "resources/read",
 		read("ui://page?x=1"):   "tools/call",
 		read("ui://page?x=1\n"): "resources/read",
+		`{"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"_meta": {"a": "` + strings.Repeat("a", viewReadBytes) +
+			`"}, "uri": "ui://page?x=1"}}`: "resources/read",
 	} {
 		_ = os.Remove(filepath.Join(r.root, "posted"))
 		got, err := call(t.Context(), method, body)

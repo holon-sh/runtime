@@ -103,12 +103,16 @@ func (s *supervisor) tell(ctx context.Context, applied delta) error {
 // which means something only to those two.
 const viewURI = "ui://page?"
 
+// viewReadBytes bounds the request that readView holds in memory to tell whose it is. A view's read is far smaller, and
+// a longer request is the app's.
+const viewReadBytes = 64 << 10
+
 // readView answers r, an MCP [resources/read], if it reads such a resource and the page server runs. If not, it leaves
 // r as it came and returns false.
 //
 // [resources/read]: https://modelcontextprotocol.io/specification/2026-07-28/server/resources#reading-resources
 func (s *supervisor) readView(w http.ResponseWriter, r *http.Request) bool {
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, viewReadBytes))
 	r.Body = struct {
 		io.Reader
 		io.Closer
