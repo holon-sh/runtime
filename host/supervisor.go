@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,8 +44,12 @@ type supervisor struct {
 	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
 	// loop alone changes it.
 	idle atomic.Bool
-	// staging has room for the overlays that may lie beside the source directory at once.
+	// staging has room for the requests whose overlays may lie beside the source directory at once.
 	staging chan struct{}
+	// base is the last base that a save lay over, once there was one. Nothing changes it, but another can take its
+	// place, which basing guards.
+	base   unpacked
+	basing sync.RWMutex
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
 	// the children, and the fields below. waiting counts those that it has yet to take.
 	asked   chan *job
@@ -228,7 +233,7 @@ func (s *supervisor) restore(ctx context.Context) error {
 			return fault{err, http.StatusBadGateway}
 		}
 		if back != nil {
-			next, err = s.stage(ctx, repository, back.Source, recipe.Development)
+			next, err = s.stage(ctx, repository, *back, recipe.Development)
 		}
 		return err
 	}); err != nil || next == nil {
@@ -291,7 +296,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if err := record(recording, repository, asked.place.Tag, asked.next.overlay, asked.reload); err != nil {
+		if err := record(recording, repository, asked.place.Tag, asked.next, asked.reload); err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
 			s.app.Swap(nil).stop()
 		}
@@ -399,6 +404,9 @@ func (s *supervisor) ask(r *http.Request) answer {
 	if err == nil && !protocol.ValidDigest(asked.reload.Source) {
 		err = errors.New("source must be the digest of an overlay")
 	}
+	if err == nil && asked.reload.Base != "" && !protocol.ValidDigest(asked.reload.Base) {
+		err = errors.New("base must be the digest of an overlay")
+	}
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}
 	}
@@ -411,7 +419,7 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
-	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload.Source, profile); err != nil {
+	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, profile); err != nil {
 		return answer{err: asked.why(err)}
 	}
 	defer func() { _ = remove(asked.next.dir) }()

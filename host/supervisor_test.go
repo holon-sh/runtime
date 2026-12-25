@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -195,13 +196,18 @@ func paged(server, main string) map[string]string {
 	return files
 }
 
-// overlay packs files, of which one whose content starts with "-> " is a link to what follows, and one that starts with
-// "#!" is executable.
+// overlay packs files, of which one whose content starts with "-> " is a link to what follows, one that starts with
+// "#!" is executable, and one whose name ends in a slash is a directory.
 func overlay(files map[string]string) []byte {
+	return pack(files, slices.Sorted(maps.Keys(files)))
+}
+
+// pack packs files as overlay does, in the order of names.
+func pack(files map[string]string, names []string) []byte {
 	var compressed bytes.Buffer
 	encoder, _ := zstd.NewWriter(&compressed)
 	archive := tar.NewWriter(encoder)
-	for _, name := range slices.Sorted(maps.Keys(files)) {
+	for _, name := range names {
 		if target, link := strings.CutPrefix(files[name], "-> "); link {
 			_ = archive.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target})
 			continue
@@ -304,6 +310,12 @@ func save(held map[string][]byte, overlay []byte) string {
 // reload asks a pod to run the overlay named source, with its page if page.
 func reload(source string, page bool) []byte {
 	request, _ := json.Marshal(runtimecontract.Reload{Source: source, Page: page})
+	return request
+}
+
+// over asks a pod to run the overlay named source, which lies over the one named base.
+func over(source, base string) []byte {
+	request, _ := json.Marshal(runtimecontract.Reload{Source: source, Base: base})
 	return request
 }
 
@@ -659,6 +671,9 @@ func TestReload(t *testing.T) {
 		"a request this pod does not know": {[]byte(`{"source":"` + second + `","install":{"commands":[["uv","sync"]]}}`), http.StatusBadRequest},
 		"an overlay the registry lacks":    {reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound},
 		"no overlay":                       {reload("latest", false), http.StatusBadRequest},
+		"a base the registry lacks":        {over(second, "sha256:"+strings.Repeat("0", 64)), http.StatusNotFound},
+		"a base cut short":                 {over(second, save(held, cut[:len(cut)/2])), http.StatusBadRequest},
+		"a base that is no overlay":        {over(second, "latest"), http.StatusBadRequest},
 	} {
 		r.post(runtimecontract.ReloadPath, refused.request, refused.status, "")
 		if _, err := os.Stat(filepath.Join(filepath.Dir(r.root), "escaped")); err == nil {
@@ -726,7 +741,9 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			r.serves("recorded")
 		})
 	}
-	for _, session := range []string{"tampered", "malformed"} {
+	three := `{"digest":"` + digest.FromBytes(recorded).String() + `"}`
+	held["manifests/several"] = []byte(`{"layers":[` + three + "," + three + "," + three + `]}`)
+	for _, session := range []string{"tampered", "malformed", "several"} {
 		t.Run(session, func(t *testing.T) {
 			setup(t, record(session))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -738,6 +755,34 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	}
 	t.Run("a save recorded by an older CLI", func(t *testing.T) {
 		run(t, record("older")).poll("older")
+	})
+	t.Run("over the base the pod before it recorded", func(t *testing.T) {
+		files := source("one", app("base"), false)
+		files["data"], files["gone"] = "the base's", ""
+		base, saved := overlay(files), overlay(map[string]string{"server.py": app("over"), ".wh.gone": ""})
+		asked := over(save(held, saved), save(held, base))
+		t.Run("the pod that records", func(t *testing.T) {
+			r := run(t, record("over"))
+			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "uv sync\n")
+			holding.Lock()
+			defer holding.Unlock()
+			var manifest ocispec.Manifest
+			_ = json.Unmarshal(held["manifests/over"], &manifest)
+			if want := []ocispec.Descriptor{
+				{MediaType: runtimecontract.OverlayMediaType, Digest: digest.FromBytes(base), Size: int64(len(base))},
+				{MediaType: runtimecontract.OverlayMediaType, Digest: digest.FromBytes(saved), Size: int64(len(saved))},
+			}; !reflect.DeepEqual(manifest.Layers, want) {
+				t.Fatalf("recorded %+v, want %+v", manifest.Layers, want)
+			}
+		})
+		t.Run("the pod after it", func(t *testing.T) {
+			r := run(t, record("over"))
+			r.poll("over")
+			if data, gone := r.holds("data"), r.holds("gone"); data != "the base's" || gone != "nothing" {
+				t.Fatalf("booted with data %q and gone %q", data, gone)
+			}
+			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
+		})
 	})
 	t.Run("with the page the pod before it recorded", func(t *testing.T) {
 		paged := save(held, overlay(source("one", app("paged"), true)))
@@ -1036,6 +1081,28 @@ func TestPageServer(t *testing.T) {
 	r.serves("second")
 	if alive(page) {
 		t.Fatal("the page server runs beside an app that serves its page")
+	}
+}
+
+func TestASaveOfThePageOverABase(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := paged(pageServer, app("first"))
+	files["ui/old.ts"], files["ui/kept.ts"] = "old", "kept"
+	base := save(held, overlay(files))
+	r.post(runtimecontract.ReloadPath, mounted(base, "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+	server, page := r.pid(), r.process("page.pid")
+	saved := save(held, overlay(map[string]string{"ui/main.ts": "main", "ui/.wh.old.ts": ""}))
+	asked, _ := json.Marshal(runtimecontract.Reload{Source: saved, Base: base, Page: true, Mount: "/chat/"})
+	r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
+	if r.pid() != server || r.process("page.pid") != page || !alive(server) || !alive(page) {
+		t.Fatalf("the app was %d and is %d, the page server was %d and is %d", server, r.pid(), page, r.process("page.pid"))
+	}
+	if told := r.holds("changes"); told != `/changed {"changed":["ui/main.ts"],"removed":["ui/old.ts"]}`+"\n" {
+		t.Fatalf("the page server was told %s", told)
+	}
+	if main, old := r.holds("ui/main.ts"), r.holds("ui/old.ts"); main != "main" || old != "nothing" {
+		t.Fatalf("ui/main.ts holds %q, ui/old.ts %q", main, old)
 	}
 }
 
