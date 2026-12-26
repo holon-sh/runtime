@@ -25,7 +25,6 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sys/unix"
 	"oras.land/oras-go/v2"
@@ -376,7 +375,7 @@ func (s *supervisor) bring(dir string, entries map[string]entry, exactly bool) e
 				return err
 			}
 			continue
-		case there.Mode().Type() == brought.mode.Type() && (exactly && read(path) == brought || !exactly && s.held.entries[name] == brought):
+		case there.Mode().Type() == brought.mode.Type() && (exactly && read(path, there) == brought || !exactly && s.held.entries[name] == brought):
 			continue
 		default:
 			if err := remove(path); err != nil {
@@ -527,12 +526,8 @@ func (s *supervisor) resume(next *staged) bool {
 	}) == nil && found == len(s.held.left)
 }
 
-// read returns the file or link at path as an overlay would hold it, or nothing if it cannot be read.
-func read(path string) entry {
-	there, err := os.Lstat(path)
-	if err != nil {
-		return entry{}
-	}
+// read returns the file or link there is at path as an overlay would hold it, or nothing if it cannot be read.
+func read(path string, there fs.FileInfo) entry {
 	if there.Mode().Type() == fs.ModeSymlink {
 		target, _ := os.Readlink(path)
 		return entry{mode: fs.ModeSymlink, held: target}
@@ -713,58 +708,54 @@ func (s *supervisor) layer(w io.Writer, kept []string, upper bool) (digest.Diges
 	archive := tar.NewWriter(io.MultiWriter(encoder, uncompressed.Hash()))
 	prefix := strings.TrimPrefix(s.root, "/")
 	buffer := make([]byte, 32<<10)
-	var err error
-	if !upper {
-		err = archive.WriteHeader(&tar.Header{Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser})
-	}
-	if err == nil {
-		err = filepath.WalkDir(s.root, func(file string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			name, _ := filepath.Rel(s.root, file)
-			top, _, _ := strings.Cut(name, string(filepath.Separator))
-			switch {
-			case entry.Type() == fs.ModeSocket || name == "." && !upper:
-				return nil
-			case upper == (name == "." || !slices.Contains(kept, top)):
-			case entry.IsDir():
-				return fs.SkipDir
-			default:
-				return nil
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			header := &tar.Header{Name: path.Join(prefix, name), Mode: int64(info.Mode().Perm()), Uid: appUser, Gid: appUser}
-			switch info.Mode().Type() {
-			case fs.ModeDir:
-				header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
-			case fs.ModeSymlink:
-				header.Typeflag = tar.TypeSymlink
-				header.Linkname, err = os.Readlink(file)
-			case fs.ModeNamedPipe:
-				header.Typeflag = tar.TypeFifo
-			case 0:
-				header.Typeflag, header.Size = tar.TypeReg, info.Size()
-			default:
-				err = fmt.Errorf("unsupported entry %q", name)
-			}
-			if err == nil {
-				err = archive.WriteHeader(header)
-			}
-			if err != nil || header.Typeflag != tar.TypeReg {
-				return err
-			}
-			opened, err := os.Open(file)
-			if err != nil {
-				return err
-			}
-			_, err = io.CopyBuffer(archive, io.LimitReader(opened, header.Size), buffer)
-			return errors.Join(err, opened.Close())
-		})
-	}
+	err := filepath.WalkDir(s.root, func(file string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name, _ := filepath.Rel(s.root, file)
+		top, _, _ := strings.Cut(name, string(filepath.Separator))
+		switch {
+		case name == "." && !upper:
+			return archive.WriteHeader(&tar.Header{Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser})
+		case entry.Type() == fs.ModeSocket:
+			return nil
+		case upper == (name == "." || !slices.Contains(kept, top)):
+		case entry.IsDir():
+			return fs.SkipDir
+		default:
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		header := &tar.Header{Name: path.Join(prefix, name), Mode: int64(info.Mode().Perm()), Uid: appUser, Gid: appUser}
+		switch info.Mode().Type() {
+		case fs.ModeDir:
+			header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
+		case fs.ModeSymlink:
+			header.Typeflag = tar.TypeSymlink
+			header.Linkname, err = os.Readlink(file)
+		case fs.ModeNamedPipe:
+			header.Typeflag = tar.TypeFifo
+		case 0:
+			header.Typeflag, header.Size = tar.TypeReg, info.Size()
+		default:
+			err = fmt.Errorf("unsupported entry %q", name)
+		}
+		if err == nil {
+			err = archive.WriteHeader(header)
+		}
+		if err != nil || header.Typeflag != tar.TypeReg {
+			return err
+		}
+		opened, err := os.Open(file)
+		if err != nil {
+			return err
+		}
+		_, err = io.CopyBuffer(archive, io.LimitReader(opened, header.Size), buffer)
+		return errors.Join(err, opened.Close())
+	})
 	err = errors.Join(err, archive.Close(), encoder.Close())
 	return uncompressed.Digest(), err
 }
@@ -776,7 +767,7 @@ func record(ctx context.Context, repository *remote.Repository, tag string, next
 		layers = []ocispec.Descriptor{next.base, next.overlay}
 	}
 	manifest := ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
+		SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest,
 		ArtifactType: runtimecontract.OverlayMediaType, Config: ocispec.DescriptorEmptyJSON, Layers: layers,
 		Annotations: map[string]string{ocispec.AnnotationCreated: time.Now().UTC().Format(time.RFC3339)},
 	}
