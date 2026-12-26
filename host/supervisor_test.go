@@ -338,15 +338,18 @@ func tagged(held map[string][]byte, session, reference string, blob []byte) {
 	held["blobs/"+reference] = blob
 }
 
-// recordedFor returns the overlay that held has recorded for session, and whether with its page.
-func recordedFor(held map[string][]byte, session string) (string, bool) {
+// recordedFor returns the overlay that held has recorded for session, the base it lies over if any, and whether with its page.
+func recordedFor(held map[string][]byte, session string) (source, base string, page bool) {
 	holding.Lock()
 	defer holding.Unlock()
 	var manifest ocispec.Manifest
-	if json.Unmarshal(held["manifests/"+session], &manifest) != nil || len(manifest.Layers) == 0 {
-		return "", false
+	if json.Unmarshal(held["manifests/"+session], &manifest) != nil || len(manifest.Layers) == 0 || len(manifest.Layers) > 2 {
+		return "", "", false
 	}
-	return manifest.Layers[len(manifest.Layers)-1].Digest.String(), manifest.Annotations[runtimecontract.PageAnnotation] == "true"
+	if len(manifest.Layers) == 2 {
+		base = manifest.Layers[0].Digest.String()
+	}
+	return manifest.Layers[len(manifest.Layers)-1].Digest.String(), base, manifest.Annotations[runtimecontract.PageAnnotation] == "true"
 }
 
 // runtimeImage puts into held the image a build freezes onto, of one layer, and returns that layer.
@@ -611,8 +614,8 @@ func TestReload(t *testing.T) {
 	first := save(held, overlay(files))
 	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
 	r.serves("first")
-	if source, page := recordedFor(held, "session"); source != first || !page {
-		t.Fatalf("the pod recorded %s, page %v", source, page)
+	if source, base, page := recordedFor(held, "session"); source != first || base != "" || !page {
+		t.Fatalf("the pod recorded %s over %q, page %v", source, base, page)
 	}
 	// The platform reads the save as the artifact that oras packs, and its time from there.
 	recorded := held["manifests/session"]
@@ -697,8 +700,8 @@ func TestReload(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil || string(installed) != "two" {
 		t.Fatalf("the working directory: installed %q, what the app made %v", installed, err)
 	}
-	if source, page := recordedFor(held, "session"); source != last || page {
-		t.Fatalf("the pod recorded %s, page %v", source, page)
+	if source, base, page := recordedFor(held, "session"); source != last || base != "" || page {
+		t.Fatalf("the pod recorded %s over %q, page %v", source, base, page)
 	}
 	if logged, _ := os.ReadFile(log.Name()); !strings.Contains(string(logged), "serving") || strings.Contains(string(logged), "uv sync\n") {
 		t.Fatalf("log %q", logged)
@@ -1022,8 +1025,8 @@ func TestPageServer(t *testing.T) {
 	if main, old := r.holds("ui/main.ts"), r.holds("ui/old.ts"); main != "main" || old != "nothing" {
 		t.Fatalf("ui/main.ts holds %q, ui/old.ts %q", main, old)
 	}
-	if recorded, page := recordedFor(held, "session"); recorded != delta || !page {
-		t.Fatalf("the pod recorded %s, page %v, want %s", recorded, page, delta)
+	if recorded, base, page := recordedFor(held, "session"); recorded != delta || base != source || !page {
+		t.Fatalf("the pod recorded %s over %q, page %v, want %s over %s", recorded, base, page, delta, source)
 	}
 	recordFails.Store(true)
 	r.post(runtimecontract.ReloadPath, overBase, http.StatusOK, "")
@@ -1231,8 +1234,8 @@ func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
 	r.poll("recorded")
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	r.poll("recorded")
-	if source, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() {
-		t.Fatalf("a save that failed was recorded: %s", source)
+	if source, base, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() || base != "" {
+		t.Fatalf("a save that failed was recorded: %s over %q", source, base)
 	}
 
 	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
