@@ -169,8 +169,7 @@ const (
 python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'
 exit 3
 `
-	slow    = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
-	special = "#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n"
+	slow = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
 )
 
 // source is a Python project locked to lock that serves main, with a page to build if page.
@@ -826,8 +825,9 @@ func TestBuild(t *testing.T) {
 	cut := overlay(source("one", app("cut"), false))
 	r.post(runtimecontract.BuildPath, build(save(held, cut[:len(cut)/2]), runtimecontract.Build{}), http.StatusBadRequest, "")
 	r.serves("developed")
-	first := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
-	manifest, image, layers, _ := frozen(t, r, held, first.Image)
+	built := project("#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n")
+	first := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
+	manifest, image, layers, kinds := frozen(t, r, held, first.Image)
 	start := []string{"tini", "-g", "--", ".venv/bin/python", "-m", "holon.serve", "server.py"}
 	if manifest.Config.MediaType != ocispec.MediaTypeImageConfig || image.Architecture != runtime.GOARCH ||
 		image.OS != runtime.GOOS || image.Config.WorkingDir != r.root || !slices.Equal(image.Config.Entrypoint, start) || !maps.Equal(image.Config.Labels, labels) ||
@@ -841,15 +841,18 @@ func TestBuild(t *testing.T) {
 		"/.venv/stamped", "/.wh..wh..opq",
 	}
 	rest := []string{
-		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/tool", "/package-lock.json", "/package.json",
+		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/pipe", "/lib/tool", "/package-lock.json", "/package.json",
 		"/pyproject.toml", "/server.py", "/tool", "/uv.lock",
 	}
 	if !slices.Equal(layers[0], dependencies) || !slices.Equal(layers[1], rest) {
 		t.Fatalf("layer entries %q", layers)
 	}
+	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
+		t.Fatalf("frozen %v", kinds)
+	}
 	check := []string{"python3", "-c", `import sys; print("a" * 9999); print("finding", file=sys.stderr); raise SystemExit(2)`}
 	ran := runtimecontract.Ran{ExitCode: 2, Stdout: strings.Repeat("a", 9999) + "\n", Stderr: "finding\n"}
-	again := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
+	again := r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
 	if again.Image != first.Image || again.Ran == nil || *again.Ran != ran {
 		t.Fatalf("second build of one source, with a failing run: %+v", again)
 	}
@@ -865,13 +868,13 @@ func TestBuild(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.seed, ".toolchain", "newer"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rebuilt := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
+	rebuilt := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
 	if _, _, layers, _ := frozen(t, r, held, rebuilt.Image); !slices.Contains(layers[0], "/.toolchain/newer") {
 		t.Fatalf("the image of the builder before: %q", layers[0])
 	}
 	r.post(runtimecontract.BuildPath, build(project(unknown), freeze), http.StatusInternalServerError, "no such package\n")
 	r.poll("developed")
-	alone := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Run: check}), http.StatusOK, "")
+	alone := r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Run: check}), http.StatusOK, "")
 	if alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
 		t.Fatalf("run without a freeze: %+v", alone)
 	}
@@ -1685,17 +1688,5 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	post(files, "")
 	if b, _ := os.ReadFile(filepath.Join(r.root, "notes", "b.txt")); string(b) != "b" {
 		t.Fatalf("notes/b.txt = %q", b)
-	}
-}
-
-func TestBuildFreezesWhatToolsLeave(t *testing.T) {
-	held := map[string][]byte{}
-	runtimeImage(t, held)
-	r := run(t, repository(t, held)("session"))
-	special := save(held, overlay(source(special, app("built"), false)))
-	reply := r.post(runtimecontract.BuildPath, build(special, runtimecontract.Build{Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
-	_, _, _, kinds := frozen(t, r, held, reply.Image)
-	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
-		t.Fatalf("frozen %v", kinds)
 	}
 }
