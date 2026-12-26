@@ -537,12 +537,12 @@ func read(path string) entry {
 		target, _ := os.Readlink(path)
 		return entry{mode: fs.ModeSymlink, held: target}
 	}
-	file, err := os.Open(path)
+	file, _ := os.Open(path)
+	sum, err := digest.SHA256.FromReader(file)
+	_ = file.Close()
 	if err != nil {
 		return entry{}
 	}
-	defer func() { _ = file.Close() }()
-	sum, _ := digest.SHA256.FromReader(file)
 	return entry{mode: there.Mode().Perm(), held: sum.Encoded()}
 }
 
