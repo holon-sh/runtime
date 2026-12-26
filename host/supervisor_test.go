@@ -64,8 +64,8 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever
 
 // pageServer is a fake development server of a page. It records its pid, writes the view when it starts, appends what
 // it is told of changes to the file changes, refusing those of a file called refused, and serves its base path, the
-// files below it that are not called missing, and an echo. It answers the view, refuses it, exits, or makes the file
-// polled and waits for the view to go, and then makes the file left.
+// files below it that are not called missing, and an echo. It answers the view, refuses it, or makes the file polled
+// and waits for the view to go, and then makes the file left.
 const pageServer = `import os, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import ThreadingMixIn, UnixStreamServer
@@ -107,8 +107,6 @@ class Page(Handler):
 
 class Control(Handler):
     def do_GET(self):
-        if self.path == "/view?exit":
-            os._exit(1)
         if self.path == "/view?wait":
             open("polled", "w").write("")
             self.connection.recv(1)
@@ -521,7 +519,6 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Setenv("PORT", port)
 	t.Setenv(reloadDirEnv, root)
 	t.Setenv(runtimecontract.OverlayFileEnv, file)
-	terminationLog = filepath.Join(t.TempDir(), "termination-log")
 	return &running{t: t, address: address, root: root, seed: seed}
 }
 
@@ -647,9 +644,8 @@ func TestReload(t *testing.T) {
 	if after, err := os.Stat(filepath.Join(r.root, "uv.lock")); err != nil || !os.SameFile(unchanged, after) || !after.ModTime().Equal(unchanged.ModTime()) {
 		t.Fatal("a file the save did not change was written again")
 	}
-	// The process that started the server exits with a status of its own once the server is gone.
 	exited := r.pid()
-	if syscall.Kill(exited, syscall.SIGKILL) != nil {
+	if leader, err := syscall.Getpgid(exited); err != nil || syscall.Kill(leader, syscall.SIGKILL) != nil {
 		t.Fatal("the second app does not run")
 	}
 	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
@@ -1039,12 +1035,8 @@ func TestPageServer(t *testing.T) {
 	files["ui/refused.ts"] = ""
 	post("")
 	ran(true, false)
-	gone, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+r.address+"/mcp", strings.NewReader(`{"id": 1, "params": {"uri": "ui://page?exit"}}`))
-	gone.Header.Set("Mcp-Method", "resources/read")
-	if response, err := http.DefaultClient.Do(gone); err != nil {
+	if err := syscall.Kill(page, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
-	} else {
-		_ = response.Body.Close()
 	}
 	r.wait("the page server's exit", func() bool {
 		status, _ := r.send(http.MethodGet, "/", nil)
