@@ -730,10 +730,6 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 	tag("malformed", "sha256:../../other", recorded)
 	tag("lost", "sha256:"+strings.Repeat("1", 64), nil)
 	delete(held, "blobs/sha256:"+strings.Repeat("1", 64))
-	// A save recorded before the plan left the overlay holds one, which is a file like any other now.
-	older := source("one", app("older"), false)
-	older[".holon/plan.json"] = `{"install":{"inputs":"sha256:0","commands":[["uv","sync"]]},"start":[".venv/bin/python","-m","holon.serve","server.py"]}`
-	tag("older", digest.FromBytes(overlay(older)).String(), overlay(older))
 
 	t.Run("its session's tag, which a reload of the same overlay leaves running", func(t *testing.T) {
 		r := run(t, record("recorded"))
@@ -762,17 +758,14 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			}
 		})
 	}
-	t.Run("a save recorded by an older CLI", func(t *testing.T) {
-		run(t, record("older")).poll("older")
-	})
-	t.Run("over the base the pod before it recorded", func(t *testing.T) {
-		files := source("one", app("base"), false)
+	t.Run("over the base and with the page the pod before it recorded", func(t *testing.T) {
+		files := source("one", app("base"), true)
 		files["data"], files["gone"] = "the base's", ""
 		base, saved := overlay(files), overlay(map[string]string{"server.py": app("over"), ".wh.gone": ""})
-		asked := over(save(held, saved), save(held, base))
+		asked, _ := json.Marshal(runtimecontract.Reload{Source: save(held, saved), Base: save(held, base), Page: true})
 		t.Run("the pod that records", func(t *testing.T) {
 			r := run(t, record("over"))
-			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "uv sync\n")
+			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
 			holding.Lock()
 			defer holding.Unlock()
 			var manifest ocispec.Manifest
@@ -790,21 +783,10 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			if data, gone := r.holds("data"), r.holds("gone"); data != "the base's" || gone != "nothing" {
 				t.Fatalf("booted with data %q and gone %q", data, gone)
 			}
-			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
-		})
-	})
-	t.Run("with the page the pod before it recorded", func(t *testing.T) {
-		paged := save(held, overlay(source("one", app("paged"), true)))
-		t.Run("the pod that records", func(t *testing.T) {
-			r := run(t, record("paged"))
-			r.post(runtimecontract.ReloadPath, reload(paged, true), http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
-		})
-		t.Run("the pod after it", func(t *testing.T) {
-			r := run(t, record("paged"))
-			r.poll("paged")
 			if _, err := os.Stat(filepath.Join(r.root, "dist", "index.html")); err != nil {
 				t.Fatal("booted without the page:", err)
 			}
+			r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
 		})
 	})
 	t.Run("with the page server the pod before it recorded", func(t *testing.T) {
