@@ -19,7 +19,7 @@ COPY host host
 COPY development development
 # The supervisor names the images it freezes after what builds them: its own code, and the tools this file pins.
 RUN builder=$(find go.* cmd host development -type f ! -name '*_test.go' | sort | xargs cat | sha256sum | cut -c1-64) \
- && CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -ldflags="-s -w -X github.com/holon-sh/runtime/host.builder=$builder" -o /out/holon-mcp-runtime ./cmd/holon-mcp-runtime
+ && CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/holon-sh/runtime/host.builder=$builder" -o /out/holon-mcp-runtime ./cmd/holon-mcp-runtime
 
 # runtime is what an app runs on, in a development pod and in production: the operating system, an init, Node and the
 # two Pythons. Its environment is the one an app sees in production.
@@ -47,7 +47,7 @@ COPY --from=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c19
 COPY --from=build /out/pkg /usr/local/go/pkg
 COPY --from=uv /uv /uvx /usr/local/bin/
 COPY --from=build /out/fnm /usr/local/bin/
-RUN npm install -g pnpm@10.34.9 && rm -rf /root/.npm /tmp/node-compile-cache /tmp/.npm
+RUN npm install -g pnpm@10.34.9 && rm -rf /tmp/node-compile-cache /tmp/.npm
 RUN node=/opt/holon/seed/.toolchain/node && version=node-versions/$(node --version)/installation \
  && mkdir -p $node/$version $node/aliases && ln -s /usr/local/bin $node/$version/bin && ln -s ../$version $node/aliases/default
 ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IMAGE=$RUNTIME_IMAGE \
