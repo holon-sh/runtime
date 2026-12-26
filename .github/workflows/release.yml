@@ -14,6 +14,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      SOURCE_DATE_EPOCH: 0
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -26,8 +28,6 @@ jobs:
       - name: Publish the runtime image
         id: runtime
         uses: docker/build-push-action@v7
-        env:
-          SOURCE_DATE_EPOCH: 0
         with:
           context: .
           file: development/Dockerfile
@@ -37,8 +37,6 @@ jobs:
       - name: Publish the development image
         id: development
         uses: docker/build-push-action@v7
-        env:
-          SOURCE_DATE_EPOCH: 0
         with:
           context: .
           file: development/Dockerfile
@@ -49,4 +47,3 @@ jobs:
         run: |
           echo "ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
           echo "ghcr.io/holon-sh/development@${{ steps.development.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "GitHub creates a package private, and only a person can change that: the first release of runtime needs the visibility and access of development." >> "$GITHUB_STEP_SUMMARY"
