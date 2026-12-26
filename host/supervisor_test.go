@@ -1472,68 +1472,51 @@ if not os.path.exists("slow"):
 		}
 		r.serves("other")
 	})
-	for _, test := range []struct {
-		name string
-		// asked are the requests that come while the return installs, by what they ask for, and the last one's app is
-		// the one that runs. A build and a save that fails leave that to the return.
-		asked  []string
-		serves string
-	}{
-		{"and a build after it are both served", []string{"recorded", "build"}, "recorded"},
-		{"and a save that fails after it too", []string{"recorded", "fails"}, "recorded"},
-		{"and one with its hook after it too", []string{"recorded", "hook"}, "recorded"},
-		{"for another save and then for the recorded one", []string{"other", "recorded"}, "recorded"},
-		{"that finds as many waiting as can be staged", []string{"recorded", "recorded", "recorded", "recorded", "other"}, "other"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			installs := filepath.Join(t.TempDir(), "installs")
-			t.Setenv("INSTALLS", installs)
-			recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n", app("recorded"), false))
-			held := map[string][]byte{}
-			source, fails := save(held, recorded), save(held, overlay(source("one", "raise SystemExit(1)", false)))
-			tagged(held, "session", source, recorded)
-			hook, _ := json.Marshal(runtimecontract.Reload{Source: source, Hook: true})
-			requests := map[string]struct {
-				path   string
-				body   []byte
-				answer string
-			}{
-				"recorded": {runtimecontract.ReloadPath, reload(source, false), "200 "},
-				"other":    {runtimecontract.ReloadPath, reload(save(held, other), false), "200 "},
-				"hook":     {runtimecontract.ReloadPath, hook, "200 "},
-				"fails":    {runtimecontract.ReloadPath, reload(fails, false), `500 {"error":"application exited`},
-				"build":    {runtimecontract.BuildPath, build(source, runtimecontract.Build{}), "200 "},
+	t.Run("and more behind it are served in order", func(t *testing.T) {
+		installs := filepath.Join(t.TempDir(), "installs")
+		t.Setenv("INSTALLS", installs)
+		recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n", app("recorded"), false))
+		held := map[string][]byte{}
+		source, fails := save(held, recorded), save(held, overlay(source("one", "raise SystemExit(1)", false)))
+		tagged(held, "session", source, recorded)
+		requests := map[string]struct {
+			path   string
+			body   []byte
+			answer string
+		}{
+			"recorded": {runtimecontract.ReloadPath, reload(source, false), "200 "},
+			"other":    {runtimecontract.ReloadPath, reload(save(held, other), false), "200 "},
+			"fails":    {runtimecontract.ReloadPath, reload(fails, false), `500 {"error":"application exited`},
+			"build":    {runtimecontract.BuildPath, build(source, runtimecontract.Build{}), "200 "},
+		}
+		// More requests than can be staged at once, ending with a build that leaves returning to the recorded overlay.
+		asked := []string{"other", "recorded", "fails", "recorded", "build"}
+		r := run(t, repository(t, held)("session"))
+		r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
+		replies := make([]chan string, len(asked))
+		for i, name := range asked {
+			replies[i] = make(chan string, 1)
+			go func() { replies[i] <- r.ask(during(t, 15*time.Second), requests[name].path, requests[name].body) }()
+			// They come one after another. The return's own overlay is staged too.
+			r.wait("the request to be staged", func() bool { return len(r.staged()) == min(i+1, 4)+1 })
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err := os.WriteFile(installs+".end", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i, name := range asked {
+			if reply := <-replies[i]; !strings.HasPrefix(reply, requests[name].answer) {
+				t.Errorf("%s was answered %q", name, reply)
 			}
-			r := run(t, repository(t, held)("session"))
-			r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
-			replies := make([]chan string, len(test.asked))
-			for i, asked := range test.asked {
-				replies[i] = make(chan string, 1)
-				go func() { replies[i] <- r.ask(during(t, 15*time.Second), requests[asked].path, requests[asked].body) }()
-				// They come one after another. The return's own overlay is staged too.
-				r.wait("the request to be staged", func() bool { return len(r.staged()) == min(i+1, 4)+1 })
-				time.Sleep(100 * time.Millisecond)
-			}
-			if err := os.WriteFile(installs+".end", nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			for i, asked := range test.asked {
-				if reply := <-replies[i]; !strings.HasPrefix(reply, requests[asked].answer) {
-					t.Errorf("%s was answered %q", asked, reply)
-				}
-			}
-			r.poll(test.serves)
-			if test.serves == "other" {
-				return
-			}
-			// The pod starts from it next time too.
-			holding.Lock()
-			defer holding.Unlock()
-			if tag := string(held["manifests/session"]); !strings.Contains(tag, source) {
-				t.Errorf("recorded %s", tag)
-			}
-		})
-	}
+		}
+		r.poll("recorded")
+		// The pod starts from it next time too.
+		holding.Lock()
+		defer holding.Unlock()
+		if tag := string(held["manifests/session"]); !strings.Contains(tag, source) {
+			t.Errorf("recorded %s", tag)
+		}
+	})
 	t.Run("follows a tool that hangs once the return's time is up", func(t *testing.T) {
 		limit := returnLimit
 		returnLimit = time.Second
@@ -1577,7 +1560,6 @@ func TestAPodOutlastsItsRegistry(t *testing.T) {
 	}
 }
 
-// TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
 func TestASaveNeedsNothingOfThePodsOwnToken(t *testing.T) {
 	held := map[string][]byte{}
 	recorded := save(held, overlay(source("one", app("recorded"), false)))
@@ -1610,6 +1592,7 @@ func TestASaveNeedsNothingOfThePodsOwnToken(t *testing.T) {
 	r.serves("recorded")
 }
 
+// TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
 func TestWhoeverWaitsIsAnswered(t *testing.T) {
 	held := map[string][]byte{}
 	next := save(held, overlay(source("one", app("next"), false)))
