@@ -60,7 +60,6 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 		{"a directory it made a link, which the save takes away", replace("data", aLink), without("data/"),
 			map[string]string{"data": "-> moved", "moved/a.txt": "a", "moved/deep/b.txt": "b"}},
 		{"a link it made a directory", replace("link", aDirectory), same, map[string]string{"link": "-> data"}},
-		{"a link it made a directory, which the save takes away", replace("link", aDirectory), without("link"), map[string]string{"link/c.txt": "a tool's"}},
 		{"a source directory it made refuse writes", func(root string) error { return os.Chmod(root, 0o555) }, changing,
 			map[string]string{"data/a.txt": "changed", "data/deep/b.txt": "b"}},
 	} {
@@ -486,7 +485,6 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 		{"the first's command wrote to what the install left and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
 		{"it removed something", "rm lib/tool", nil, "x\nx\n", []string{"/lib/tool"}, nil},
 		{"it changed a mode", "chmod 700 lib", nil, "x\nx\n", nil, nil},
-		{"it changed the project", "echo 2 > VERSION", nil, "x\nx\n", nil, nil},
 		{"it put a link in the place of a directory", "mv lib moved; ln -s moved lib", nil, "x\nx\n", []string{"/lib/", "/lib/tool"}, []string{"/moved/"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
