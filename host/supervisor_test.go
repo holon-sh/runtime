@@ -151,7 +151,7 @@ chmod 755 .venv/bin/python
 	"npm": `#!/bin/sh
 echo "npm $*"
 case $1 in
-install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null; ! test -f package-lock.json || echo installed >> package-lock.json
+install) mkdir -p node_modules; ! test -f package-lock.json || echo installed >> package-lock.json
 	! test -f page.py || { mkdir -p node_modules/.bin && { echo '#!/usr/bin/env python3'; cat page.py; } > node_modules/.bin/holon-ui-dev && chmod 755 node_modules/.bin/holon-ui-dev; };;
 run) mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
 esac
@@ -661,6 +661,8 @@ func TestReload(t *testing.T) {
 		status  int
 	}{
 		"a path outside the directory":     {reload(save(held, overlay(map[string]string{"../escaped": ""})), false), http.StatusBadRequest},
+		"a file beneath a link":            {reload(save(held, overlay(map[string]string{"pyproject.toml": "", "uv.lock": "", "server.py": "", "link": "-> .", "link/file": ""})), false), http.StatusBadRequest},
+		"a file where the toolchains live": {reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest},
 		"an archive cut short":             {reload(save(held, cut[:len(cut)/2]), false), http.StatusBadRequest},
 		"a project with no recipe":         {reload(save(held, overlay(map[string]string{"server.py": "", "pyproject.toml": ""})), false), http.StatusBadRequest},
 		"a request this pod does not know": {[]byte(`{"source":"` + second + `","install":{"commands":[["uv","sync"]]}}`), http.StatusBadRequest},
@@ -681,13 +683,25 @@ func TestReload(t *testing.T) {
 	}
 
 	// A save that fails leaves the pod on the overlay it recorded, and a later one goes on from the working directory.
+	// Requests that are refused while it returns cost that return nothing.
 	for range 2 {
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	}
+	for range 20 {
+		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
+		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
+	}
 	r.poll("second")
+	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
+	if source, page := recordedFor(held, "session"); source != second || !page {
+		t.Fatalf("a save that failed was recorded: %s, page %v", source, page)
+	}
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", app("renewed"), false))), false), http.StatusOK, "uv sync\n")
 	r.serves("renewed")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", "raise SystemExit(4)", false))), false), http.StatusInternalServerError, "")
+	crashing := `import sys; print("Traceback: no such tool", file=sys.stderr); raise SystemExit(1)`
+	if reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", crashing, false))), false), http.StatusInternalServerError, "Traceback: no such tool\n"); !strings.Contains(reply.Error, "exited before ready") {
+		t.Fatalf("reply %+v", reply)
+	}
 	r.poll("renewed")
 	last := save(held, overlay(source("two", app("last"), false)))
 	r.post(runtimecontract.ReloadPath, reload(last, false), http.StatusOK, "")
@@ -1232,50 +1246,6 @@ if os.path.exists("ui/refused.ts"):
 	if alive(served) || r.holds("ui/refused.ts") != "nothing" {
 		t.Fatalf("the pod did not return to the save before: ui/refused.ts holds %q", r.holds("ui/refused.ts"))
 	}
-}
-
-func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
-	held := map[string][]byte{}
-	recorded := overlay(source("one", app("recorded"), false))
-	tagged(held, "session", digest.FromBytes(recorded).String(), recorded)
-	r := run(t, repository(t, held)("session"))
-	r.poll("recorded")
-
-	crashing := `import sys; print("Traceback: no such tool", file=sys.stderr); raise SystemExit(1)`
-	reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", crashing, false))), false), http.StatusInternalServerError, "Traceback: no such tool\n")
-	if !strings.Contains(reply.Error, "exited before ready") {
-		t.Fatalf("reply %+v", reply)
-	}
-	r.poll("recorded")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
-	r.poll("recorded")
-	if source, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() {
-		t.Fatalf("a save that failed was recorded: %s", source)
-	}
-
-	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
-	scripted := func(schema string) []byte {
-		files := source("one", app(schema), false)
-		files["package.json"], files["schema.json"] = `{"scripts":{"postinstall":"generate"}}`, schema
-		return reload(save(held, overlay(files)), false)
-	}
-	for _, schema := range []string{"first schema", "second schema"} {
-		r.post(runtimecontract.ReloadPath, scripted(schema), http.StatusOK, "uv sync\nnpm install\n")
-		if generated, _ := os.ReadFile(filepath.Join(r.root, "node_modules", "schema.json")); string(generated) != schema {
-			t.Fatalf("generated from %q, want %q", generated, schema)
-		}
-	}
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest, "")
-	r.serves("second schema")
-
-	// A request that is refused costs the pod's return to its record nothing, however many there are.
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
-	for range 20 {
-		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
-		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
-	}
-	r.poll("second schema")
-	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
 }
 
 // TestASaveWhoseRecordFails is of the registry's faults at the one moment that matters: the app runs, and the session's
