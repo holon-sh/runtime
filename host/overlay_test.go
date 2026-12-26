@@ -42,26 +42,27 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 	}
 	aLink := func(path string) error { return os.Symlink("moved", path) }
 	for _, test := range []struct {
-		name string
-		tool func(root string) error
-		save func(files map[string]string)
-		want map[string]string
+		name   string
+		tool   func(root string) error
+		save   func(files map[string]string)
+		want   map[string]string
+		output string
 	}{
 		{"a file it changed, which the save does not", func(root string) error {
 			return os.WriteFile(filepath.Join(root, "data/a.txt"), []byte("formatted"), 0o600)
-		}, same, map[string]string{"data/a.txt": "formatted"}},
-		{"a file it made a directory", replace("data/a.txt", aDirectory), same, map[string]string{"data/a.txt": "a"}},
+		}, same, map[string]string{"data/a.txt": "formatted"}, ""},
+		{"a file it made a directory", replace("data/a.txt", aDirectory), same, map[string]string{"data/a.txt": "a"}, ""},
 		{"a directory it removed", func(root string) error { return os.RemoveAll(filepath.Join(root, "data")) }, same,
-			map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}},
-		{"a directory it made a file", replace("data", aFile), same, map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}},
-		{"a directory it made a file, which the save takes away", replace("data", aFile), without("data/"), map[string]string{"data": "a tool's"}},
+			map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}, ""},
+		{"a directory it made a file", replace("data", aFile), same, map[string]string{"data/a.txt": "a", "data/deep/b.txt": "b"}, ""},
+		{"a directory it made a file, which the save takes away", replace("data", aFile), without("data/"), map[string]string{"data": "a tool's"}, ""},
 		{"a directory it made a link", replace("data", aLink), changing,
-			map[string]string{"data": "a directory", "data/a.txt": "changed", "data/deep/b.txt": "b", "moved/a.txt": "a"}},
+			map[string]string{"data": "a directory", "data/a.txt": "changed", "data/deep/b.txt": "b", "moved/a.txt": "a"}, ""},
 		{"a directory it made a link, which the save takes away", replace("data", aLink), without("data/"),
-			map[string]string{"data": "-> moved", "moved/a.txt": "a", "moved/deep/b.txt": "b"}},
-		{"a link it made a directory", replace("link", aDirectory), same, map[string]string{"link": "-> data"}},
+			map[string]string{"data": "-> moved", "moved/a.txt": "a", "moved/deep/b.txt": "b"}, ""},
+		{"a link it made a directory", replace("link", aDirectory), same, map[string]string{"link": "-> data"}, ""},
 		{"a source directory it made refuse writes", func(root string) error { return os.Chmod(root, 0o555) }, changing,
-			map[string]string{"data/a.txt": "changed", "data/deep/b.txt": "b"}},
+			map[string]string{"data/a.txt": "changed", "data/deep/b.txt": "b"}, "uv sync\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			held := map[string][]byte{}
@@ -74,9 +75,7 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 			}
 			test.save(files)
 			files["server.py"] = app("after")
-			if status, reply := r.send(http.MethodPost, runtimecontract.ReloadPath, reload(save(held, overlay(files)), false)); status != http.StatusOK {
-				t.Fatalf("reload: %d %s", status, reply)
-			}
+			r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, test.output)
 			r.serves("after")
 			for name, want := range test.want {
 				if there := r.holds(name); there != want {
@@ -485,6 +484,7 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 		{"the first's command wrote to what the install left and set its time back", "touch -r lib/tool ../time; printf loot > lib/tool; touch -r ../time lib/tool", nil, "x\nx\n", nil, nil},
 		{"it removed something", "rm lib/tool", nil, "x\nx\n", []string{"/lib/tool"}, nil},
 		{"it changed a mode", "chmod 700 lib", nil, "x\nx\n", nil, nil},
+		{"it changed the project", "echo 2 > VERSION", nil, "x\nx\n", nil, nil},
 		{"it put a link in the place of a directory", "mv lib moved; ln -s moved lib", nil, "x\nx\n", []string{"/lib/", "/lib/tool"}, []string{"/moved/"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
