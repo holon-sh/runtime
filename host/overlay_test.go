@@ -59,6 +59,7 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 			map[string]string{"data": "a directory", "data/a.txt": "changed", "data/deep/b.txt": "b", "moved/a.txt": "a"}},
 		{"a directory it made a link, which the save takes away", replace("data", aLink), without("data/"),
 			map[string]string{"data": "-> moved", "moved/a.txt": "a", "moved/deep/b.txt": "b"}},
+		{"a link it made a directory", replace("link", aDirectory), same, map[string]string{"link": "-> data"}},
 		{"a link it made a directory, which the save takes away", replace("link", aDirectory), without("link"), map[string]string{"link/c.txt": "a tool's"}},
 		{"a source directory it made refuse writes", func(root string) error { return os.Chmod(root, 0o555) }, changing,
 			map[string]string{"data/a.txt": "changed", "data/deep/b.txt": "b"}},
