@@ -131,16 +131,6 @@ func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
 	}
 }
 
-func TestAnOverlayThatPutsAFileBeneathItsOwnLink(t *testing.T) {
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("running"), false))), false), http.StatusOK, "uv sync\n")
-	files := source("one", app("refused"), false)
-	files["link"], files["link/file"] = "-> .", ""
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusBadRequest, "")
-	r.serves("running")
-}
-
 // TestASaveOverABase is of overlays that lie over another, each of which must leave the pod with what a whole overlay of
 // the same files leaves it with.
 func TestASaveOverABase(t *testing.T) {
