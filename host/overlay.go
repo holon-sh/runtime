@@ -316,14 +316,9 @@ func (u *unpacked) hides(name string, below entry) bool {
 	return false
 }
 
-// apply makes the source directory hold next's overlay, or its project alone for an install, beside what the app's tools
-// made there.
-func (s *supervisor) apply(next *staged, install bool) error {
-	entries := next.entries
-	if install {
-		entries, _ = split(entries)
-	}
-	if err := s.bring(next.dir, entries, install); err != nil {
+// apply makes the source directory hold entries, whose files are staged in dir, beside what the app's tools made there.
+func (s *supervisor) apply(dir string, entries map[string]entry, install bool) error {
+	if err := s.bring(dir, entries, install); err != nil {
 		return err
 	}
 	if install {
@@ -501,8 +496,7 @@ func split(entries map[string]entry) (project, generated map[string]entry) {
 // build can go on from there. It can if the project is the same, because no install sees anything else of an overlay,
 // and if nothing the install left has changed since. What was made since is removed, and what the CLI generated too.
 // Otherwise the directory is left in no particular state.
-func (s *supervisor) resume(next *staged) bool {
-	project, _ := split(next.entries)
+func (s *supervisor) resume(project map[string]entry) bool {
 	if before, _ := split(s.held.entries); s.held.left == nil || !maps.Equal(project, before) {
 		return false
 	}
