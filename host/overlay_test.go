@@ -600,13 +600,13 @@ func TestAChangeRightAfterAnInstallShows(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.held.left = s.scan()
-		if !s.resume(new(staged)) {
+		if !s.resume(nil) {
 			t.Fatalf("%d: what did not change is taken for changed", i)
 		}
 		if err := os.WriteFile(path, []byte("loot"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if s.resume(new(staged)) {
+		if s.resume(nil) {
 			t.Fatalf("%d: a change was missed", i)
 		}
 	}
