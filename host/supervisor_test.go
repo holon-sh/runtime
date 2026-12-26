@@ -337,15 +337,18 @@ func tagged(held map[string][]byte, session, reference string, blob []byte) {
 	held["blobs/"+reference] = blob
 }
 
-// recordedFor returns the overlay that held has recorded for session, and whether with its page.
-func recordedFor(held map[string][]byte, session string) (string, bool) {
+// recordedFor returns the overlay that held has recorded for session, the base it lies over if any, and whether with its page.
+func recordedFor(held map[string][]byte, session string) (source, base string, page bool) {
 	holding.Lock()
 	defer holding.Unlock()
 	var manifest ocispec.Manifest
-	if json.Unmarshal(held["manifests/"+session], &manifest) != nil || len(manifest.Layers) != 1 {
-		return "", false
+	if json.Unmarshal(held["manifests/"+session], &manifest) != nil || len(manifest.Layers) == 0 || len(manifest.Layers) > 2 {
+		return "", "", false
 	}
-	return manifest.Layers[0].Digest.String(), manifest.Annotations[runtimecontract.PageAnnotation] == "true"
+	if len(manifest.Layers) == 2 {
+		base = manifest.Layers[0].Digest.String()
+	}
+	return manifest.Layers[len(manifest.Layers)-1].Digest.String(), base, manifest.Annotations[runtimecontract.PageAnnotation] == "true"
 }
 
 // runtimeImage puts into held the image a build freezes onto, of one layer, and returns that layer.
@@ -610,8 +613,8 @@ func TestReload(t *testing.T) {
 	first := save(held, overlay(files))
 	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "uv sync\nnpm install\nnpm run build\n")
 	r.serves("first")
-	if source, page := recordedFor(held, "session"); source != first || !page {
-		t.Fatalf("the pod recorded %s, page %v", source, page)
+	if source, base, page := recordedFor(held, "session"); source != first || base != "" || !page {
+		t.Fatalf("the pod recorded %s over %q, page %v", source, base, page)
 	}
 	// The platform reads the save as the artifact that oras packs, and its time from there.
 	recorded := held["manifests/session"]
@@ -693,8 +696,8 @@ func TestReload(t *testing.T) {
 	}
 	r.poll("second")
 	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
-	if source, page := recordedFor(held, "session"); source != second || !page {
-		t.Fatalf("a save that failed was recorded: %s, page %v", source, page)
+	if source, base, page := recordedFor(held, "session"); source != second || base != "" || !page {
+		t.Fatalf("a save that failed was recorded: %s over %q, page %v", source, base, page)
 	}
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", app("renewed"), false))), false), http.StatusOK, "uv sync\n")
 	r.serves("renewed")
@@ -710,8 +713,8 @@ func TestReload(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.root, "made")); err != nil || string(installed) != "two" {
 		t.Fatalf("the working directory: installed %q, what the app made %v", installed, err)
 	}
-	if source, page := recordedFor(held, "session"); source != last || page {
-		t.Fatalf("the pod recorded %s, page %v", source, page)
+	if source, base, page := recordedFor(held, "session"); source != last || base != "" || page {
+		t.Fatalf("the pod recorded %s over %q, page %v", source, base, page)
 	}
 	if logged, _ := os.ReadFile(log.Name()); !strings.Contains(string(logged), "serving") || strings.Contains(string(logged), "uv sync\n") {
 		t.Fatalf("log %q", logged)
@@ -1009,16 +1012,23 @@ func TestPageServer(t *testing.T) {
 		t.Fatalf("over the upgraded connection: %q", line)
 	}
 
-	// The app runs on through a save of the page alone, which is recorded and then runs like any other.
+	// The app runs on through a save of the page alone, also over a base, which is recorded and then runs like any other.
 	delete(files, "ui/old.ts")
 	files["ui/main.ts"], files["generated/holon-ui/index.mjs"], files["vite.config.ts"] = "main", "client", files["vite.config.ts"]+"\n"
-	post("")
+	delta := save(held, overlay(map[string]string{
+		"ui/.wh.old.ts": "", "ui/main.ts": "main", "generated/holon-ui/index.mjs": "client", "vite.config.ts": files["vite.config.ts"],
+	}))
+	overBase, _ := json.Marshal(runtimecontract.Reload{Source: delta, Base: source, Page: true, Mount: "/chat/"})
+	r.post(runtimecontract.ReloadPath, overBase, http.StatusOK, "")
 	ran(true, true)
-	if recorded, page := recordedFor(held, "session"); recorded != source || !page {
-		t.Fatalf("the pod recorded %s, page %v, want %s", recorded, page, source)
+	if main, old := r.holds("ui/main.ts"), r.holds("ui/old.ts"); main != "main" || old != "nothing" {
+		t.Fatalf("ui/main.ts holds %q, ui/old.ts %q", main, old)
+	}
+	if recorded, base, page := recordedFor(held, "session"); recorded != delta || base != source || !page {
+		t.Fatalf("the pod recorded %s over %q, page %v, want %s over %s", recorded, base, page, delta, source)
 	}
 	recordFails.Store(true)
-	post("")
+	r.post(runtimecontract.ReloadPath, overBase, http.StatusOK, "")
 	recordFails.Store(false)
 	ran(true, true)
 	files["server.go"], files["ui.go"], files["ui/main.ts"] = app("second"), "", "main again"
@@ -1072,28 +1082,6 @@ func TestPageServer(t *testing.T) {
 	r.serves("second")
 	if alive(page) {
 		t.Fatal("the page server runs beside an app that serves its page")
-	}
-}
-
-func TestASaveOfThePageOverABase(t *testing.T) {
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	files := paged(pageServer, app("first"))
-	files["ui/old.ts"], files["ui/kept.ts"] = "old", "kept"
-	base := save(held, overlay(files))
-	r.post(runtimecontract.ReloadPath, mounted(base, "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
-	server, page := r.pid(), r.process("page.pid")
-	saved := save(held, overlay(map[string]string{"ui/main.ts": "main", "ui/.wh.old.ts": ""}))
-	asked, _ := json.Marshal(runtimecontract.Reload{Source: saved, Base: base, Page: true, Mount: "/chat/"})
-	r.post(runtimecontract.ReloadPath, asked, http.StatusOK, "")
-	if r.pid() != server || r.process("page.pid") != page || !alive(server) || !alive(page) {
-		t.Fatalf("the app was %d and is %d, the page server was %d and is %d", server, r.pid(), page, r.process("page.pid"))
-	}
-	if told := r.holds("changes"); told != `/changed {"changed":["ui/main.ts"],"removed":["ui/old.ts"]}`+"\n" {
-		t.Fatalf("the page server was told %s", told)
-	}
-	if main, old := r.holds("ui/main.ts"), r.holds("ui/old.ts"); main != "main" || old != "nothing" {
-		t.Fatalf("ui/main.ts holds %q, ui/old.ts %q", main, old)
 	}
 }
 
