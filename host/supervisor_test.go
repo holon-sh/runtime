@@ -733,7 +733,9 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 			r.serves("recorded")
 		})
 	}
-	for _, session := range []string{"tampered", "malformed"} {
+	three := `{"digest":"` + digest.FromBytes(recorded).String() + `"}`
+	held["manifests/several"] = []byte(`{"layers":[` + three + "," + three + "," + three + `]}`)
+	for _, session := range []string{"tampered", "malformed", "several"} {
 		t.Run(session, func(t *testing.T) {
 			setup(t, record(session))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
