@@ -37,8 +37,6 @@ type supervisor struct {
 	client, control *http.Client
 	// app is the running app, and page the running development server of its page. Requests are proxied to them.
 	app, page atomic.Pointer[child]
-	// died carries to the loop the end of one of them that something else killed, with which the pod ends.
-	died chan error
 	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
 	paged atomic.Bool
 	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
@@ -123,7 +121,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job), died: make(chan error, 1)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
 	seeded, err := os.ReadDir(os.Getenv(seedEnv))
 	if err != nil {
 		return err
@@ -148,9 +146,6 @@ func Run(ctx context.Context) error {
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	err = s.loop(ctx, served)
-	if killed, ok := errors.AsType[Killed](err); ok {
-		leave(killed)
-	}
 	// Whoever still waits is told so before the pod is gone.
 	end()
 	closing, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -168,9 +163,8 @@ func (s *supervisor) stop() {
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
 // after a request that left no app running, it returns to the overlay the pod recorded. An app that exits by itself it
-// leaves to the next request. It ends with the server, when it cannot read at boot what the pod recorded, over a
-// directory it cannot put right in place, or once something else killed what it ran, which Kubernetes learns from
-// nothing but the container's end: the container then starts again from nothing.
+// leaves to the next request. It ends with the server, when it cannot read at boot what the pod recorded, or over a
+// directory it cannot put right in place: the container then starts again from nothing.
 func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 	for boot, runs := true, false; ; boot = false {
 		var again <-chan time.Time
@@ -180,7 +174,7 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 			switch {
 			case ctx.Err() != nil:
 				return ctx.Err()
-			case ends(err) || boot && unread:
+			case errors.Is(err, errUnusable) || boot && unread:
 				return fmt.Errorf("recorded overlay: %w", err)
 			case errors.Is(err, errGaveWay):
 				// Whoever it gave way to may have left.
@@ -202,8 +196,6 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 				return err
 			}
 		case <-again:
-		case err := <-s.died:
-			return err
 		case err := <-served:
 			return err
 		case <-ctx.Done():
@@ -302,7 +294,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		}
 		cancel()
 	}
-	if ends(a.err) {
+	if errors.Is(a.err, errUnusable) {
 		err = a.err
 	}
 	a.err = asked.why(a.err)
@@ -368,12 +360,6 @@ func (s *supervisor) await(ctx context.Context, find func() *child) *child {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-}
-
-// ends reports whether the pod ends over err.
-func ends(err error) bool {
-	_, killed := errors.AsType[Killed](err)
-	return killed || errors.Is(err, errUnusable)
 }
 
 func status(err error) int {
@@ -464,7 +450,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	var output tail
 	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
 	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
-		err = s.run(ctx, phaseBuild, next.steps.Prune, &output)
+		err = s.run(ctx, next.steps.Prune, &output)
 	}
 	if err != nil {
 		reply.Output = output.String()
@@ -480,15 +466,10 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	if len(asked.Run) != 0 {
 		var stdout bytes.Buffer
 		var stderr tail
-		err := s.finish(ctx, phaseBuild, asked.Run, &stdout, &stderr)
+		err := s.finish(ctx, asked.Run, &stdout, &stderr)
 		failed, exited := errors.AsType[*exec.ExitError](err)
 		if err != nil && !exited {
 			s.held.torn = true
-			// No result goes back of a command that was cut short or killed, so the end of what it printed does.
-			var printed tail
-			_, _ = printed.Write(stdout.Bytes()[max(0, stdout.Len()-2*tailBytes):])
-			_, _ = printed.Write([]byte(stderr.String()))
-			reply.Output = printed.String()
 			return fmt.Errorf("the run command: %w", err)
 		}
 		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
@@ -541,7 +522,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 				_ = os.Remove(filepath.Join(next.dir, name))
 			}
 		}
-		if err := s.run(ctx, phaseInstall, next.steps.Install, output); err != nil {
+		if err := s.run(ctx, next.steps.Install, output); err != nil {
 			return err
 		}
 		s.held.installed = next.install
@@ -571,7 +552,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	return s.run(ctx, phaseBuild, after, output)
+	return s.run(ctx, after, output)
 }
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads
