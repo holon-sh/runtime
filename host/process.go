@@ -30,15 +30,16 @@ var stepGrace = 10 * time.Second
 // errCut marks a step that was ended before it was over.
 var errCut = errors.New("cut short")
 
-// run runs commands one after another until ctx ends. While the pod returns to its record, it starts none once a request
-// waits that the return gives way to. A step that was cut short leaves no directory to go on from, nor does a build's
-// step that failed: a reload goes on from what one left, as in a working directory, but a build must not ship it.
-func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Writer) error {
+// run runs commands, which are of phase, one after another until ctx ends. While the pod returns to its record, it starts
+// none once a request waits that the return gives way to. A step that was cut short leaves no directory to go on from,
+// nor does a build's step that failed: a reload goes on from what one left, as in a working directory, but a build must
+// not ship it.
+func (s *supervisor) run(ctx context.Context, phase string, commands [][]string, output io.Writer) error {
 	for _, argv := range commands {
 		if s.returning && s.waiting.Load() != 0 {
 			return errGaveWay
 		}
-		if err := s.finish(ctx, argv, output, output); err != nil {
+		if err := s.finish(ctx, phase, argv, output, output); err != nil {
 			s.held.torn = s.held.profile == recipe.Deployment || errors.Is(err, errCut)
 			return fmt.Errorf("the install or build failed: %w", err)
 		}
@@ -46,13 +47,16 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 	return nil
 }
 
-// finish runs a step, which is all the processes of its group, also those its first one did not wait for: what they
-// make is the step's result. The step fails if ctx ends, or if any of them still runs after stepGrace, and none of
-// them outlives it.
-func (s *supervisor) finish(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
+// finish runs a step of phase, which is all the processes of its group, also those its first one did not wait for: what
+// they make is the step's result. The step fails if ctx ends, or if any of them still runs after stepGrace, and none of
+// them outlives it. One that something else killed fails as [Killed].
+func (s *supervisor) finish(ctx context.Context, phase string, argv []string, stdout, stderr io.Writer) error {
 	command := s.command(ctx, argv)
+	before := begin(phase)
 	passed, err := start(command, stdout, stderr)
 	if err != nil {
+		// Nothing writes to stdout or stderr once a step has failed, whose caller may read them then.
+		passed()
 		return err
 	}
 	err = command.Wait()
@@ -69,6 +73,9 @@ func (s *supervisor) finish(ctx context.Context, argv []string, stdout, stderr i
 	passed()
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w: %w", errCut, ctx.Err())
+	}
+	if killed, ok := killedIn(phase, command.ProcessState, before); ok {
+		return killed
 	}
 	return err
 }
@@ -178,8 +185,10 @@ type child struct {
 	// alone uses it.
 	running runtimecontract.Reload
 	command *exec.Cmd
-	cancel  context.CancelFunc
-	done    chan struct{}
+	// before is how many processes the kernel had killed for memory when the child started.
+	before int
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // launch starts the app and waits until it accepts connections.
@@ -192,7 +201,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		return err
 	}
 	target := &url.URL{Scheme: "http", Host: app.address}
-	app.serve(&s.app, running, &httputil.ReverseProxy{
+	app.serve(&s.app, s.died, running, &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -219,12 +228,13 @@ func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...
 	command := s.command(alive, argv, append(env, "HOST="+host, "PORT="+port)...)
 	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
 	command.WaitDelay = 5 * time.Second
+	before := begin(phaseRun)
 	passed, err := start(command, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr))
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
-	c := &child{name: name, address: address, command: command, cancel: cancel, done: make(chan struct{})}
+	c := &child{name: name, address: address, command: command, before: before, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		_ = command.Wait()
 		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
@@ -244,17 +254,28 @@ func (c *child) accepts(ctx context.Context, network, address string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if killed, ok := killedIn(phaseRun, c.command.ProcessState, c.before); ok {
+		return fmt.Errorf("%s exited before ready: %w", c.name, killed)
+	}
 	return fmt.Errorf("%s exited before ready: %v", c.name, c.command.ProcessState)
 }
 
-// serve has the child answer the requests for slot with handler, until it exits or the loop takes it out of there.
-func (c *child) serve(slot *atomic.Pointer[child], running runtimecontract.Reload, handler http.Handler) {
+// serve has the child answer the requests for slot with handler, until it exits or the loop takes it out of there. If
+// something else killed it, died is told so.
+func (c *child) serve(slot *atomic.Pointer[child], died chan<- error, running runtimecontract.Reload, handler http.Handler) {
 	c.running, c.Handler = running, handler
 	slot.Store(c)
 	go func() {
 		<-c.done
-		if slot.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, c.name, "exited:", c.command.ProcessState)
+		if !slot.CompareAndSwap(c, nil) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, c.name, "exited:", c.command.ProcessState)
+		if killed, ok := killedIn(phaseRun, c.command.ProcessState, c.before); ok {
+			select {
+			case died <- fmt.Errorf("%s: %w", c.name, killed):
+			default:
+			}
 		}
 	}()
 }

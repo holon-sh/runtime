@@ -61,7 +61,7 @@ func (s *supervisor) startPage(ctx context.Context, argv []string, mount string,
 		_, _ = io.WriteString(output, said.String())
 		return err
 	}
-	page.serve(&s.page, runtimecontract.Reload{Mount: mount}, s.pageHandler(&url.URL{Scheme: "http", Host: page.address, Path: mount}))
+	page.serve(&s.page, s.died, runtimecontract.Reload{Mount: mount}, s.pageHandler(&url.URL{Scheme: "http", Host: page.address, Path: mount}))
 	return nil
 }
 

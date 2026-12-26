@@ -16,6 +16,10 @@ func main() {
 	defer stop()
 	if err := host.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		_, _ = fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		status := 1
+		if killed, ok := errors.AsType[host.Killed](err); ok {
+			status = killed.Status
+		}
+		os.Exit(status)
 	}
 }
