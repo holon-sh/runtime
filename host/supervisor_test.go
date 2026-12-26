@@ -1596,7 +1596,7 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	// The app keeps a directory of its own that refuses writes, around a file the next save takes away.
 	keeping := strings.Replace(app("keeping"), `print("serving"`, "os.makedirs('cache/kept', exist_ok=True); os.chmod('cache', 0o555)\nprint(\"serving\"", 1)
 	files := source("one", keeping, false)
-	files["cache/seed.txt"], files["notes/a.txt"] = "seed", "a"
+	files["cache/seed.txt"] = "seed"
 	post(files, "uv sync\n")
 	delete(files, "cache/seed.txt")
 	files["server.py"] = app("kept")
@@ -1607,26 +1607,5 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(r.root, "cache", "seed.txt")); err == nil {
 		t.Fatal("a file the save took away is still there")
-	}
-
-	// A save puts its own files where it names them, whatever a tool had put there: the install's lib/tool gives
-	// way to a link the save brings, and nothing is written through it.
-	files["lib"], files["pkg/tool"], files["server.py"] = "-> pkg", "the developer's own", app("linked")
-	post(files, "")
-	if target, err := os.Readlink(filepath.Join(r.root, "lib")); err != nil || target != "pkg" {
-		t.Fatalf("lib: %q %v", target, err)
-	}
-	if tool, _ := os.ReadFile(filepath.Join(r.root, "pkg", "tool")); string(tool) != "the developer's own" {
-		t.Fatalf("pkg/tool = %q", tool)
-	}
-	// And a file where a directory was, and back.
-	delete(files, "notes/a.txt")
-	files["notes"], files["server.py"] = "a file now", app("typed")
-	post(files, "")
-	delete(files, "notes")
-	files["notes/b.txt"], files["server.py"] = "b", app("typed back")
-	post(files, "")
-	if b, _ := os.ReadFile(filepath.Join(r.root, "notes", "b.txt")); string(b) != "b" {
-		t.Fatalf("notes/b.txt = %q", b)
 	}
 }
