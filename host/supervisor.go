@@ -449,7 +449,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
 	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
-	if err == nil && asked.Freeze != nil && len(next.steps.Prune) != 0 {
+	if err == nil && asked.Freeze != nil {
 		err = s.run(ctx, next.steps.Prune, &output)
 	}
 	if err != nil {
@@ -490,7 +490,8 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
 func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) error {
-	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(next)
+	project, generated := split(next.entries)
+	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
 	due := fresh || !resumed && (next.steps.Open || next.install != s.held.installed)
 	changes, app := since(s.held.entries, next.entries), s.app.Load()
@@ -501,19 +502,22 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		s.app.Swap(nil).stop()
 	}
 	if !fresh && !resumed {
-		if err := s.apply(next, due); err != nil {
+		entries := next.entries
+		if due {
+			entries = project
+		}
+		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
 			s.stop()
 			fresh, due = true, true
 		}
 	}
 	if fresh {
-		if err := errors.Join(s.empty(), s.apply(next, due)); err != nil {
+		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
 			s.held.torn = true
 			return fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
-	project, generated := split(next.entries)
 	if due {
 		s.held = tree{profile: next.profile, entries: project}
 		// The files there are links to the staged ones, whose removal shows as a change of them.

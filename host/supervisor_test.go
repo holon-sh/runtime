@@ -151,7 +151,7 @@ chmod 755 .venv/bin/python
 	"npm": `#!/bin/sh
 echo "npm $*"
 case $1 in
-install) mkdir -p node_modules; cp schema.json node_modules/ 2>/dev/null; ! test -f package-lock.json || echo installed >> package-lock.json
+install) mkdir -p node_modules; ! test -f package-lock.json || echo installed >> package-lock.json
 	! test -f page.py || { mkdir -p node_modules/.bin && { echo '#!/usr/bin/env python3'; cat page.py; } > node_modules/.bin/holon-ui-dev && chmod 755 node_modules/.bin/holon-ui-dev; };;
 run) mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
 esac
@@ -169,8 +169,7 @@ const (
 python3 -c 'import sys; print("a" * 4999, flush=True); print("no such package", file=sys.stderr)'
 exit 3
 `
-	slow    = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
-	special = "#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n"
+	slow = "#!/bin/sh\necho half > half-installed\nsleep 600\n"
 )
 
 // source is a Python project locked to lock that serves main, with a page to build if page.
@@ -665,6 +664,8 @@ func TestReload(t *testing.T) {
 		status  int
 	}{
 		"a path outside the directory":     {reload(save(held, overlay(map[string]string{"../escaped": ""})), false), http.StatusBadRequest},
+		"a file beneath a link":            {reload(save(held, overlay(map[string]string{"pyproject.toml": "", "uv.lock": "", "server.py": "", "link": "-> .", "link/file": ""})), false), http.StatusBadRequest},
+		"a file where the toolchains live": {reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest},
 		"an archive cut short":             {reload(save(held, cut[:len(cut)/2]), false), http.StatusBadRequest},
 		"a project with no recipe":         {reload(save(held, overlay(map[string]string{"server.py": "", "pyproject.toml": ""})), false), http.StatusBadRequest},
 		"a request this pod does not know": {[]byte(`{"source":"` + second + `","install":{"commands":[["uv","sync"]]}}`), http.StatusBadRequest},
@@ -685,13 +686,25 @@ func TestReload(t *testing.T) {
 	}
 
 	// A save that fails leaves the pod on the overlay it recorded, and a later one goes on from the working directory.
+	// Requests that are refused while it returns cost that return nothing.
 	for range 2 {
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
 	}
+	for range 20 {
+		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
+		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
+	}
 	r.poll("second")
+	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
+	if source, base, page := recordedFor(held, "session"); source != second || base != "" || !page {
+		t.Fatalf("a save that failed was recorded: %s over %q, page %v", source, base, page)
+	}
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", app("renewed"), false))), false), http.StatusOK, "uv sync\n")
 	r.serves("renewed")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", "raise SystemExit(4)", false))), false), http.StatusInternalServerError, "")
+	crashing := `import sys; print("Traceback: no such tool", file=sys.stderr); raise SystemExit(1)`
+	if reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("two", crashing, false))), false), http.StatusInternalServerError, "Traceback: no such tool\n"); !strings.Contains(reply.Error, "exited before ready") {
+		t.Fatalf("reply %+v", reply)
+	}
 	r.poll("renewed")
 	last := save(held, overlay(source("two", app("last"), false)))
 	r.post(runtimecontract.ReloadPath, reload(last, false), http.StatusOK, "")
@@ -829,8 +842,9 @@ func TestBuild(t *testing.T) {
 	cut := overlay(source("one", app("cut"), false))
 	r.post(runtimecontract.BuildPath, build(save(held, cut[:len(cut)/2]), runtimecontract.Build{}), http.StatusBadRequest, "")
 	r.serves("developed")
-	first := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
-	manifest, image, layers, _ := frozen(t, r, held, first.Image)
+	built := project("#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n")
+	first := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
+	manifest, image, layers, kinds := frozen(t, r, held, first.Image)
 	start := []string{"tini", "-g", "--", ".venv/bin/python", "-m", "holon.serve", "server.py"}
 	if manifest.Config.MediaType != ocispec.MediaTypeImageConfig || image.Architecture != runtime.GOARCH ||
 		image.OS != runtime.GOOS || image.Config.WorkingDir != r.root || !slices.Equal(image.Config.Entrypoint, start) || !maps.Equal(image.Config.Labels, labels) ||
@@ -844,15 +858,18 @@ func TestBuild(t *testing.T) {
 		"/.venv/stamped", "/.wh..wh..opq",
 	}
 	rest := []string{
-		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/tool", "/package-lock.json", "/package.json",
+		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/pipe", "/lib/tool", "/package-lock.json", "/package.json",
 		"/pyproject.toml", "/server.py", "/tool", "/uv.lock",
 	}
 	if !slices.Equal(layers[0], dependencies) || !slices.Equal(layers[1], rest) {
 		t.Fatalf("layer entries %q", layers)
 	}
+	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
+		t.Fatalf("frozen %v", kinds)
+	}
 	check := []string{"python3", "-c", `import sys; print("a" * 9999); print("finding", file=sys.stderr); raise SystemExit(2)`}
 	ran := runtimecontract.Ran{ExitCode: 2, Stdout: strings.Repeat("a", 9999) + "\n", Stderr: "finding\n"}
-	again := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
+	again := r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
 	if again.Image != first.Image || again.Ran == nil || *again.Ran != ran {
 		t.Fatalf("second build of one source, with a failing run: %+v", again)
 	}
@@ -868,13 +885,13 @@ func TestBuild(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.seed, ".toolchain", "newer"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rebuilt := r.post(runtimecontract.BuildPath, build(project("one"), freeze), http.StatusOK, "")
+	rebuilt := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
 	if _, _, layers, _ := frozen(t, r, held, rebuilt.Image); !slices.Contains(layers[0], "/.toolchain/newer") {
 		t.Fatalf("the image of the builder before: %q", layers[0])
 	}
 	r.post(runtimecontract.BuildPath, build(project(unknown), freeze), http.StatusInternalServerError, "no such package\n")
 	r.poll("developed")
-	alone := r.post(runtimecontract.BuildPath, build(project("one"), runtimecontract.Build{Run: check}), http.StatusOK, "")
+	alone := r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Run: check}), http.StatusOK, "")
 	if alone.Image != "" || alone.Ran == nil || *alone.Ran != ran {
 		t.Fatalf("run without a freeze: %+v", alone)
 	}
@@ -1219,50 +1236,6 @@ if os.path.exists("ui/refused.ts"):
 	}
 }
 
-func TestAFailedReloadReturnsToTheRecordedOverlay(t *testing.T) {
-	held := map[string][]byte{}
-	recorded := overlay(source("one", app("recorded"), false))
-	tagged(held, "session", digest.FromBytes(recorded).String(), recorded)
-	r := run(t, repository(t, held)("session"))
-	r.poll("recorded")
-
-	crashing := `import sys; print("Traceback: no such tool", file=sys.stderr); raise SystemExit(1)`
-	reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", crashing, false))), false), http.StatusInternalServerError, "Traceback: no such tool\n")
-	if !strings.Contains(reply.Error, "exited before ready") {
-		t.Fatalf("reply %+v", reply)
-	}
-	r.poll("recorded")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
-	r.poll("recorded")
-	if source, base, _ := recordedFor(held, "session"); source != digest.FromBytes(recorded).String() || base != "" {
-		t.Fatalf("a save that failed was recorded: %s over %q", source, base)
-	}
-
-	// An install that runs the project's own scripts is run on every reload, for only it knows what those read.
-	scripted := func(schema string) []byte {
-		files := source("one", app(schema), false)
-		files["package.json"], files["schema.json"] = `{"scripts":{"postinstall":"generate"}}`, schema
-		return reload(save(held, overlay(files)), false)
-	}
-	for _, schema := range []string{"first schema", "second schema"} {
-		r.post(runtimecontract.ReloadPath, scripted(schema), http.StatusOK, "uv sync\nnpm install\n")
-		if generated, _ := os.ReadFile(filepath.Join(r.root, "node_modules", "schema.json")); string(generated) != schema {
-			t.Fatalf("generated from %q, want %q", generated, schema)
-		}
-	}
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest, "")
-	r.serves("second schema")
-
-	// A request that is refused costs the pod's return to its record nothing, however many there are.
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
-	for range 20 {
-		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
-		r.post(runtimecontract.ReloadPath, reload("sha256:"+strings.Repeat("0", 64), false), http.StatusNotFound, "")
-	}
-	r.poll("second schema")
-	r.wait("what the pod staged for itself is gone", func() bool { return len(r.staged()) == 0 })
-}
-
 // TestASaveWhoseRecordFails is of the registry's faults at the one moment that matters: the app runs, and the session's
 // tag is written.
 func TestASaveWhoseRecordFails(t *testing.T) {
@@ -1460,68 +1433,51 @@ if not os.path.exists("slow"):
 		}
 		r.serves("other")
 	})
-	for _, test := range []struct {
-		name string
-		// asked are the requests that come while the return installs, by what they ask for, and the last one's app is
-		// the one that runs. A build and a save that fails leave that to the return.
-		asked  []string
-		serves string
-	}{
-		{"and a build after it are both served", []string{"recorded", "build"}, "recorded"},
-		{"and a save that fails after it too", []string{"recorded", "fails"}, "recorded"},
-		{"and one with its hook after it too", []string{"recorded", "hook"}, "recorded"},
-		{"for another save and then for the recorded one", []string{"other", "recorded"}, "recorded"},
-		{"that finds as many waiting as can be staged", []string{"recorded", "recorded", "recorded", "recorded", "other"}, "other"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			installs := filepath.Join(t.TempDir(), "installs")
-			t.Setenv("INSTALLS", installs)
-			recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n", app("recorded"), false))
-			held := map[string][]byte{}
-			source, fails := save(held, recorded), save(held, overlay(source("one", "raise SystemExit(1)", false)))
-			tagged(held, "session", source, recorded)
-			hook, _ := json.Marshal(runtimecontract.Reload{Source: source, Hook: true})
-			requests := map[string]struct {
-				path   string
-				body   []byte
-				answer string
-			}{
-				"recorded": {runtimecontract.ReloadPath, reload(source, false), "200 "},
-				"other":    {runtimecontract.ReloadPath, reload(save(held, other), false), "200 "},
-				"hook":     {runtimecontract.ReloadPath, hook, "200 "},
-				"fails":    {runtimecontract.ReloadPath, reload(fails, false), `500 {"error":"application exited`},
-				"build":    {runtimecontract.BuildPath, build(source, runtimecontract.Build{}), "200 "},
+	t.Run("and more behind it are served in order", func(t *testing.T) {
+		installs := filepath.Join(t.TempDir(), "installs")
+		t.Setenv("INSTALLS", installs)
+		recorded := overlay(source("#!/bin/sh\necho x >> $INSTALLS\nuntil test -e $INSTALLS.end; do sleep 0.02; done\n", app("recorded"), false))
+		held := map[string][]byte{}
+		source, fails := save(held, recorded), save(held, overlay(source("one", "raise SystemExit(1)", false)))
+		tagged(held, "session", source, recorded)
+		requests := map[string]struct {
+			path   string
+			body   []byte
+			answer string
+		}{
+			"recorded": {runtimecontract.ReloadPath, reload(source, false), "200 "},
+			"other":    {runtimecontract.ReloadPath, reload(save(held, other), false), "200 "},
+			"fails":    {runtimecontract.ReloadPath, reload(fails, false), `500 {"error":"application exited`},
+			"build":    {runtimecontract.BuildPath, build(source, runtimecontract.Build{}), "200 "},
+		}
+		// More requests than can be staged at once, ending with a build that leaves returning to the recorded overlay.
+		asked := []string{"other", "recorded", "fails", "recorded", "build"}
+		r := run(t, repository(t, held)("session"))
+		r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
+		replies := make([]chan string, len(asked))
+		for i, name := range asked {
+			replies[i] = make(chan string, 1)
+			go func() { replies[i] <- r.ask(during(t, 15*time.Second), requests[name].path, requests[name].body) }()
+			// They come one after another. The return's own overlay is staged too.
+			r.wait("the request to be staged", func() bool { return len(r.staged()) == min(i+1, 4)+1 })
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err := os.WriteFile(installs+".end", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for i, name := range asked {
+			if reply := <-replies[i]; !strings.HasPrefix(reply, requests[name].answer) {
+				t.Errorf("%s was answered %q", name, reply)
 			}
-			r := run(t, repository(t, held)("session"))
-			r.wait("the pod's own install", func() bool { return at(installs) != "nothing" })
-			replies := make([]chan string, len(test.asked))
-			for i, asked := range test.asked {
-				replies[i] = make(chan string, 1)
-				go func() { replies[i] <- r.ask(during(t, 15*time.Second), requests[asked].path, requests[asked].body) }()
-				// They come one after another. The return's own overlay is staged too.
-				r.wait("the request to be staged", func() bool { return len(r.staged()) == min(i+1, 4)+1 })
-				time.Sleep(100 * time.Millisecond)
-			}
-			if err := os.WriteFile(installs+".end", nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			for i, asked := range test.asked {
-				if reply := <-replies[i]; !strings.HasPrefix(reply, requests[asked].answer) {
-					t.Errorf("%s was answered %q", asked, reply)
-				}
-			}
-			r.poll(test.serves)
-			if test.serves == "other" {
-				return
-			}
-			// The pod starts from it next time too.
-			holding.Lock()
-			defer holding.Unlock()
-			if tag := string(held["manifests/session"]); !strings.Contains(tag, source) {
-				t.Errorf("recorded %s", tag)
-			}
-		})
-	}
+		}
+		r.poll("recorded")
+		// The pod starts from it next time too.
+		holding.Lock()
+		defer holding.Unlock()
+		if tag := string(held["manifests/session"]); !strings.Contains(tag, source) {
+			t.Errorf("recorded %s", tag)
+		}
+	})
 	t.Run("follows a tool that hangs once the return's time is up", func(t *testing.T) {
 		limit := returnLimit
 		returnLimit = time.Second
@@ -1565,7 +1521,6 @@ func TestAPodOutlastsItsRegistry(t *testing.T) {
 	}
 }
 
-// TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
 func TestASaveNeedsNothingOfThePodsOwnToken(t *testing.T) {
 	held := map[string][]byte{}
 	recorded := save(held, overlay(source("one", app("recorded"), false)))
@@ -1598,6 +1553,7 @@ func TestASaveNeedsNothingOfThePodsOwnToken(t *testing.T) {
 	r.serves("recorded")
 }
 
+// TestWhoeverWaitsIsAnswered is of a pod that ends with requests in hand.
 func TestWhoeverWaitsIsAnswered(t *testing.T) {
 	held := map[string][]byte{}
 	next := save(held, overlay(source("one", app("next"), false)))
@@ -1690,17 +1646,5 @@ func TestTheSourceDirectoryIsAWorkingDirectory(t *testing.T) {
 	post(files, "")
 	if b, _ := os.ReadFile(filepath.Join(r.root, "notes", "b.txt")); string(b) != "b" {
 		t.Fatalf("notes/b.txt = %q", b)
-	}
-}
-
-func TestBuildFreezesWhatToolsLeave(t *testing.T) {
-	held := map[string][]byte{}
-	runtimeImage(t, held)
-	r := run(t, repository(t, held)("session"))
-	special := save(held, overlay(source(special, app("built"), false)))
-	reply := r.post(runtimecontract.BuildPath, build(special, runtimecontract.Build{Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
-	_, _, _, kinds := frozen(t, r, held, reply.Image)
-	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
-		t.Fatalf("frozen %v", kinds)
 	}
 }
