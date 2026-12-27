@@ -133,7 +133,6 @@ ThreadingHTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Page).serve_f
 // view too, which a server may embed. An install first runs a uv.lock that is a script, and the page's build ends with
 // the script page, if there is one.
 var tools = map[string]string{
-	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
 	"uv": `#!/bin/sh
 echo "uv $*"
 case "$*" in *--locked*) epoch=0;; *) epoch=unset;; esac
@@ -220,8 +219,8 @@ func pack(files map[string]string, names []string) []byte {
 	return compressed.Bytes()
 }
 
-// repository serves what held has of holon/app and, under development/, of the development image. It adds to
-// holon/app what is pushed or mounted there, and returns the record of one of its tags.
+// repository serves what held has of holon/app. It adds to holon/app what is pushed there, and returns the record of
+// one of its tags.
 func repository(t *testing.T, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		holding.Lock()
@@ -235,13 +234,9 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 		data, _ := io.ReadAll(r.Body)
 		stored, found := held[name]
 		manifest := r.Header.Get("Content-Type") == ocispec.MediaTypeImageManifest
-		mounted, mountable := held[query.Get("from")+"/blobs/"+query.Get("mount")]
 		switch {
 		case token != "Bearer push" && (token != "Bearer pull" || !reads):
 			w.WriteHeader(http.StatusUnauthorized)
-		case r.Method == http.MethodPost && name == "blobs/uploads" && mountable:
-			held["blobs/"+query.Get("mount")] = mounted
-			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && name == "blobs/uploads":
 			w.Header().Set("Location", "/upload?_state=started")
 			w.WriteHeader(http.StatusAccepted)
@@ -254,11 +249,7 @@ func repository(t *testing.T, held map[string][]byte) func(tag string) runtimeco
 			held[name] = data
 			w.WriteHeader(http.StatusCreated)
 		case found && reads:
-			var document ocispec.Index
 			w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
-			if json.Unmarshal(stored, &document) == nil && document.Manifests != nil {
-				w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
-			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(stored)))
 			w.Header().Set("Docker-Content-Digest", digest.FromBytes(stored).String())
 			_, _ = w.Write(stored)
@@ -351,33 +342,33 @@ func recordedFor(held map[string][]byte, session string) (source, base string, p
 	return manifest.Layers[len(manifest.Layers)-1].Digest.String(), base, manifest.Annotations[runtimecontract.PageAnnotation] == "true"
 }
 
-// runtimeImage puts into held the image a build freezes onto, of one layer, and returns that layer.
-func runtimeImage(t *testing.T, held map[string][]byte) ocispec.Descriptor {
-	put := func(kind string, document any) ocispec.Descriptor {
-		data, _ := json.Marshal(document)
-		held["development/"+kind+"/"+digest.FromBytes(data).String()] = data
-		return ocispec.Descriptor{Digest: digest.FromBytes(data), Size: int64(len(data))}
+// embeddedBases writes fake embedded production base layers to a temp directory, sets HOLON_BASES_DIR, and returns
+// the layer descriptors by name ("os", "node", "python").
+func embeddedBases(t *testing.T) map[string]baseLayer {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "blobs", "sha256"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	lowest := put("blobs", "the runtime image's layer")
-	lowest.MediaType = ocispec.MediaTypeImageLayerGzip
-	config := put("blobs", ocispec.Image{
-		Platform: ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS},
-		Config:   ocispec.ImageConfig{Env: []string{"HOME=/tmp", "PATH=/bin"}, Entrypoint: []string{"tini", "-g", "--"}, WorkingDir: "/app"},
-		RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{digest.FromString("lowest")}},
-		History:  []ocispec.History{{CreatedBy: "ENV", EmptyLayer: true}, {CreatedBy: "COPY"}},
-	})
-	config.MediaType = ocispec.MediaTypeImageConfig
-	child := put("manifests", ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Config: config, Layers: []ocispec.Descriptor{lowest}})
-	child.MediaType, child.Platform = ocispec.MediaTypeImageManifest, &ocispec.Platform{Architecture: runtime.GOARCH, OS: runtime.GOOS}
-	other := child
-	other.Platform = &ocispec.Platform{Architecture: "other", OS: runtime.GOOS}
-	base := put("manifests", ocispec.Index{MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{other, child}})
-	t.Setenv(runtimecontract.BaseImageEnv, "registry.example/holon/development@"+base.Digest.String())
-	return lowest
+	layers := map[string]baseLayer{}
+	for _, name := range []string{"os", "node", "python"} {
+		blob := []byte("embedded base layer " + name)
+		d := digest.FromBytes(blob)
+		if err := os.WriteFile(filepath.Join(dir, "blobs", "sha256", d.Encoded()), blob, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		layers[name] = baseLayer{Digest: d, DiffID: digest.FromString("uncompressed-" + name), Size: int64(len(blob))}
+	}
+	data, _ := json.Marshal(baseManifest{Arch: runtime.GOARCH, Layers: layers})
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(basesDirEnv, dir)
+	return layers
 }
 
 // frozen reads from held the image a build answered with: its manifest and configuration, and the names in each of
-// the layers the build added, with what kind of entry each is.
+// the layers the build added (those marked frozenBy in History), with what kind of entry each is.
 func frozen(t *testing.T, r *running, held map[string][]byte, reference string) (ocispec.Manifest, ocispec.Image, [][]string, map[string]byte) {
 	t.Helper()
 	holding.Lock()
@@ -387,15 +378,21 @@ func frozen(t *testing.T, r *running, held map[string][]byte, reference string) 
 	if json.Unmarshal(held["manifests/"+reference], &manifest) != nil || json.Unmarshal(held["blobs/"+manifest.Config.Digest.String()], &image) != nil || len(manifest.Layers) < 2 {
 		t.Fatalf("image %s: %+v", reference, manifest)
 	}
+	if len(image.History) != len(manifest.Layers) || len(image.RootFS.DiffIDs) != len(manifest.Layers) {
+		t.Fatalf("mismatched layers/history/diffIDs: %d / %d / %d", len(manifest.Layers), len(image.History), len(image.RootFS.DiffIDs))
+	}
 	decoder, _ := zstd.NewReader(nil)
 	defer decoder.Close()
 	prefix := strings.TrimPrefix(r.root, "/")
 	var layers [][]string
 	kinds := map[string]byte{}
-	for i, layer := range manifest.Layers[len(manifest.Layers)-2:] {
+	for i, layer := range manifest.Layers {
+		if image.History[i].CreatedBy != frozenBy {
+			continue
+		}
 		blob := held["blobs/"+layer.Digest.String()]
 		uncompressed, _ := decoder.DecodeAll(blob, nil)
-		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || image.RootFS.DiffIDs[len(image.RootFS.DiffIDs)-2+i] != digest.FromBytes(uncompressed) {
+		if layer.MediaType != ocispec.MediaTypeImageLayerZstd || layer.Size != int64(len(blob)) || image.RootFS.DiffIDs[i] != digest.FromBytes(uncompressed) {
 			t.Fatalf("layer %d %+v", i, layer)
 		}
 		var names []string
@@ -417,7 +414,6 @@ type running struct {
 	t       *testing.T
 	address string
 	root    string
-	seed    string
 	// stop ends the supervisor, and err is what it returned once exited is closed.
 	stop   context.CancelFunc
 	exited chan struct{}
@@ -503,13 +499,9 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Helper()
 	address, err := loopbackAddress()
 	_, port, _ := net.SplitHostPort(address)
-	seed, bin, root, file := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "overlay")
+	bin, root, file := t.TempDir(), filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "overlay")
 	data, _ := json.Marshal(record)
-	err = errors.Join(err,
-		os.Mkdir(filepath.Join(seed, ".toolchain"), 0o755),
-		os.WriteFile(filepath.Join(seed, ".toolchain", "default"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755),
-		os.WriteFile(file, data, 0o600),
-	)
+	err = errors.Join(err, os.WriteFile(file, data, 0o600))
 	for name, script := range tools {
 		err = errors.Join(err, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700))
 	}
@@ -517,11 +509,10 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("HOLON_SOURCE_SEED", seed)
 	t.Setenv("PORT", port)
 	t.Setenv(reloadDirEnv, root)
 	t.Setenv(runtimecontract.OverlayFileEnv, file)
-	return &running{t: t, address: address, root: root, seed: seed}
+	return &running{t: t, address: address, root: root}
 }
 
 func (r *running) send(method, path string, body []byte) (int, string) {
@@ -665,7 +656,6 @@ func TestReload(t *testing.T) {
 	}{
 		"a path outside the directory":     {reload(save(held, overlay(map[string]string{"../escaped": ""})), false), http.StatusBadRequest},
 		"a file beneath a link":            {reload(save(held, overlay(map[string]string{"pyproject.toml": "", "uv.lock": "", "server.py": "", "link": "-> .", "link/file": ""})), false), http.StatusBadRequest},
-		"a file where the toolchains live": {reload(save(held, overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), false), http.StatusBadRequest},
 		"an archive cut short":             {reload(save(held, cut[:len(cut)/2]), false), http.StatusBadRequest},
 		"a project with no recipe":         {reload(save(held, overlay(map[string]string{"server.py": "", "pyproject.toml": ""})), false), http.StatusBadRequest},
 		"a request this pod does not know": {[]byte(`{"source":"` + second + `","install":{"commands":[["uv","sync"]]}}`), http.StatusBadRequest},
@@ -808,7 +798,7 @@ func TestBootStartsTheRecordedOverlay(t *testing.T) {
 
 func TestBuild(t *testing.T) {
 	held := map[string][]byte{}
-	lowest := runtimeImage(t, held)
+	bases := embeddedBases(t)
 	r := run(t, repository(t, held)("session"))
 	project := func(lock string) string {
 		files := source(lock, app("built"), true)
@@ -824,31 +814,44 @@ func TestBuild(t *testing.T) {
 	cut := overlay(source("one", app("cut"), false))
 	r.post(runtimecontract.BuildPath, build(save(held, cut[:len(cut)/2]), runtimecontract.Build{}), http.StatusBadRequest, "")
 	r.serves("developed")
-	built := project("#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n")
+	built := project("#!/bin/sh\nmkdir -p lib && mkfifo lib/pipe && printf exec > lib/exec && chmod 0111 lib/exec && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"lib/socket\")'\n")
 	first := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
 	manifest, image, layers, kinds := frozen(t, r, held, first.Image)
 	start := []string{"tini", "-g", "--", ".venv/bin/python", "-m", "holon.serve", "server.py"}
 	if manifest.Config.MediaType != ocispec.MediaTypeImageConfig || image.Architecture != runtime.GOARCH ||
-		image.OS != runtime.GOOS || image.Config.WorkingDir != r.root || !slices.Equal(image.Config.Entrypoint, start) || !maps.Equal(image.Config.Labels, labels) ||
-		!slices.Equal(image.Config.Env, []string{"HOME=/tmp", "PATH=/bin"}) ||
-		len(manifest.Layers) != 3 || manifest.Layers[0].Digest != lowest.Digest || held["blobs/"+lowest.Digest.String()] == nil ||
-		len(image.History) != 4 || image.History[3].CreatedBy != frozenBy {
+		image.OS != runtime.GOOS || image.Config.WorkingDir != r.root || image.Config.User != "10001:10001" ||
+		!slices.Equal(image.Config.Entrypoint, start) || !maps.Equal(image.Config.Labels, labels) ||
+		len(manifest.Layers) != 4 || manifest.Layers[0].Digest != bases["os"].Digest || manifest.Layers[1].Digest != bases["python"].Digest ||
+		held["blobs/"+bases["os"].Digest.String()] == nil || held["blobs/"+bases["python"].Digest.String()] == nil ||
+		len(image.History) != 4 || image.History[0].CreatedBy != "holon runtime os" || image.History[1].CreatedBy != "holon runtime python" ||
+		image.History[2].CreatedBy != frozenBy || image.History[3].CreatedBy != frozenBy {
 		t.Fatalf("image %+v %+v", manifest, image)
 	}
 	dependencies := []string{
-		"/.toolchain/", "/.toolchain/current", "/.toolchain/default", "/.venv/", "/.venv/bin/", "/.venv/bin/python", "/.venv/installed",
-		"/.venv/stamped", "/.wh..wh..opq",
+		"/.venv/", "/.venv/bin/", "/.venv/bin/python", "/.venv/installed", "/.venv/stamped", "/.wh..wh..opq",
 	}
 	rest := []string{
-		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/pipe", "/lib/tool", "/package-lock.json", "/package.json",
-		"/pyproject.toml", "/server.py", "/tool", "/uv.lock",
+		"/", "/.holon/", "/.holon/signatures.json", "/dist/", "/dist/index.html", "/lib/", "/lib/exec", "/lib/pipe", "/lib/tool",
+		"/package-lock.json", "/package.json", "/pyproject.toml", "/server.py", "/tool", "/uv.lock",
 	}
 	if !slices.Equal(layers[0], dependencies) || !slices.Equal(layers[1], rest) {
 		t.Fatalf("layer entries %q", layers)
 	}
-	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/tool"] != tar.TypeSymlink {
+	if _, socket := kinds["/lib/socket"]; socket || kinds["/lib/pipe"] != tar.TypeFifo || kinds["/lib/exec"] != tar.TypeReg || kinds["/tool"] != tar.TypeSymlink {
 		t.Fatalf("frozen %v", kinds)
 	}
+	// A Go app without dependencies freezes onto the shared OS layer alone plus one app layer.
+	goSrc := save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": app("go")}))
+	goBuilt := r.post(runtimecontract.BuildPath, build(goSrc, runtimecontract.Build{Freeze: &runtimecontract.Freeze{Labels: labels}}), http.StatusOK, "")
+	goManifest, goImage, goLayers, _ := frozen(t, r, held, goBuilt.Image)
+	if len(goManifest.Layers) != 2 || goManifest.Layers[0].Digest != bases["os"].Digest ||
+		goImage.History[0].CreatedBy != "holon runtime os" || goImage.History[1].CreatedBy != frozenBy ||
+		len(goLayers) != 1 || !slices.Contains(goLayers[0], "/.wh..wh..opq") || !slices.Contains(goLayers[0], "/.holon/server") {
+		t.Fatalf("go image %+v %+v %q", goManifest, goImage, goLayers)
+	}
+	// A whiteout created on disk by an install or build is refused during freeze.
+	whiteout := project("#!/bin/sh\ntouch .wh.sneaky\n")
+	r.post(runtimecontract.BuildPath, build(whiteout, freeze), http.StatusBadGateway, "")
 	check := []string{"python3", "-c", `import sys; print("a" * 9999); print("finding", file=sys.stderr); raise SystemExit(2)`}
 	ran := runtimecontract.Ran{ExitCode: 2, Stdout: strings.Repeat("a", 9999) + "\n", Stderr: "finding\n"}
 	again := r.post(runtimecontract.BuildPath, build(built, runtimecontract.Build{Page: true, Freeze: freeze.Freeze, Run: check}), http.StatusOK, "")
@@ -860,16 +863,13 @@ func TestBuild(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.root, "dist")); err == nil {
 		t.Fatal("what a build made is in the directory a reload runs from")
 	}
-	// Another builder makes its own image of the same source.
+	// Another builder makes its own image of the same source (re-evaluating rather than returning the memoized tag).
 	before := builder
 	builder = "the next release"
 	t.Cleanup(func() { builder = before })
-	if err := os.WriteFile(filepath.Join(r.seed, ".toolchain", "newer"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	rebuilt := r.post(runtimecontract.BuildPath, build(built, freeze), http.StatusOK, "")
-	if _, _, layers, _ := frozen(t, r, held, rebuilt.Image); !slices.Contains(layers[0], "/.toolchain/newer") {
-		t.Fatalf("the image of the builder before: %q", layers[0])
+	if rebuilt.Image == "" {
+		t.Fatal("expected rebuilt image digest")
 	}
 	r.post(runtimecontract.BuildPath, build(project(unknown), freeze), http.StatusInternalServerError, "no such package\n")
 	r.poll("developed")
@@ -1574,9 +1574,11 @@ func TestWhoeverWaitsIsAnswered(t *testing.T) {
 	t.Run("because the source directory is unusable", func(t *testing.T) {
 		r := run(t, registry("unusable"))
 		r.post(runtimecontract.ReloadPath, waits, http.StatusOK, "uv sync\n")
-		if err := os.RemoveAll(r.seed); err != nil {
+		parent := filepath.Dir(r.root)
+		if err := os.Chmod(parent, 0o500); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
 		if reply := r.ask(t.Context(), runtimecontract.BuildPath, build(next, runtimecontract.Build{})); !strings.HasPrefix(reply, `500 {"error":"the source directory is unusable`) {
 			t.Fatalf("answered %q", reply)
 		}

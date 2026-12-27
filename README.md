@@ -1,8 +1,8 @@
 # runtime
 
 `docker buildx build --platform linux/amd64,linux/arm64 -f development/Dockerfile .` builds the development image: the
-supervisor, Go 1.27, fnm, pnpm, and uv, on the runtime image. With `--target runtime` it builds the runtime image alone,
-which is what an app runs on: Node 24, Python 3.13 and 3.15, and tini.
+supervisor, Go 1.27, Node 24, pnpm, Python 3.13, uv, tini, and embedded production base layers (Debian Bookworm slim,
+Node 24, and Python 3.13) that `/.holon/build` composes into minimal production images.
 
 ## Community
 
