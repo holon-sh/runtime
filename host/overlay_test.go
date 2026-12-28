@@ -310,13 +310,17 @@ func TestReloadCarriesItsOverlay(t *testing.T) {
 	held := map[string][]byte{}
 	var mu sync.Mutex
 	var requests []string
-	var refuses atomic.Bool
+	var refuses, rejects atomic.Bool
 	arrived, taken := make(chan struct{}, 100), make(chan struct{}, 100)
 	record := behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
 		name := r.Method + " " + strings.TrimPrefix(r.URL.Path, "/v2/holon/app/")
 		mu.Lock()
 		requests = append(requests, name)
 		mu.Unlock()
+		if rejects.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if name == "PUT /upload" && refuses.Load() {
 			http.Error(w, "no space", http.StatusInternalServerError)
 			return
@@ -422,6 +426,23 @@ func TestReloadCarriesItsOverlay(t *testing.T) {
 	if got := asked(); !slices.Equal(got, []string{"GET blobs/" + missing}) {
 		t.Errorf("over a base that is gone: requests %q", got)
 	}
+
+	// Nothing of a save runs before the registry has taken the request's token, so the app is not even stopped for it.
+	rejects.Store(true)
+	pid := r.pid()
+	for name, request := range map[string][]byte{
+		"whole":                            refused(overlay(source("one", app("third"), false))),
+		"over the base that the pod keeps": carrying(third, runtimecontract.Reload{Base: base}),
+	} {
+		if reply := r.post(runtimecontract.ReloadPath, request, http.StatusBadGateway, ""); !strings.HasPrefix(reply.Error, "record the save: ") {
+			t.Errorf("a token that the registry rejects, %s: %+v", name, reply)
+		}
+		if got := asked(); r.pid() != pid || !slices.Equal(got, []string{"POST blobs/uploads/"}) {
+			t.Fatalf("a token that the registry rejects, %s: another app runs, or requests %q", name, got)
+		}
+		r.serves("second")
+	}
+	rejects.Store(false)
 
 	// A save that the registry does not take has failed, whether or not its app runs, and so has one whose app does not
 	// start, whether or not the registry took it. The pod returns to the one before.
