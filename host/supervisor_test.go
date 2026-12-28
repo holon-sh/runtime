@@ -316,13 +316,6 @@ func over(source, base string) []byte {
 	return request
 }
 
-// bringing is asked with overlay, whose digest it names.
-func bringing(overlay []byte, asked runtimecontract.Reload) []byte {
-	asked.Source = digest.FromBytes(overlay).String()
-	request, _ := json.Marshal(runtimecontract.ReloadRequest{Reload: asked, Overlay: overlay})
-	return request
-}
-
 // mounted asks a pod to run the overlay named source and serve its page at mount while it is developed.
 func mounted(source, mount string) []byte {
 	request, _ := json.Marshal(runtimecontract.Reload{Source: source, Page: true, Mount: mount})

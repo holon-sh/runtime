@@ -21,7 +21,6 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2/registry/remote"
 )
 
@@ -285,28 +284,23 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
-		recording, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var pushing errgroup.Group
-		if asked.overlay != nil {
-			pushing.Go(func() error {
-				return repository.Blobs().Push(recording, asked.next.overlay, bytes.NewReader(asked.overlay))
-			})
-		}
+		pushed := make(chan error, 1)
+		go func() { pushed <- asked.push(ctx, repository) }()
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
-		time.AfterFunc(30*time.Second, cancel)
-		err := pushing.Wait()
+		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := <-pushed
 		if err == nil {
 			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
 		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			s.stop()
+			s.app.Swap(nil).stop()
 		}
+		cancel()
 	}
 	if errors.Is(a.err, errUnusable) {
 		err = a.err
@@ -314,6 +308,16 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	a.err = asked.why(a.err)
 	asked.done <- a
 	return runs, err
+}
+
+// push gives the registry the overlay that the request brought, if any.
+func (j *job) push(ctx context.Context, repository *remote.Repository) error {
+	if j.overlay == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return repository.Blobs().Push(ctx, j.next.overlay, bytes.NewReader(j.overlay))
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {

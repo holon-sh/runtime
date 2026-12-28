@@ -87,10 +87,10 @@ type staged struct {
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
-// stage unpacks the overlay that asked names into a directory of its own beside the source directory, and reads its recipe
-// there. The overlay is in repository, or brought by the request. One that lies over a base makes the directory that a
-// whole overlay of the same files makes, and nothing after this can tell them apart. Nothing the app runs from changes and
-// no other request is held up, so an overlay that is refused costs nothing. The caller removes the directory.
+// stage unpacks the overlay of repository that asked names into a directory of its own beside the source directory, and
+// reads its recipe there. One that lies over a base makes the directory that a whole overlay of the same files makes, and
+// nothing after this can tell them apart. Nothing the app runs from changes and no other request is held up, so an
+// overlay that is refused costs nothing. The caller removes the directory.
 func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, brought []byte, profile recipe.Profile) (_ *staged, err error) {
 	next := &staged{profile: profile}
 	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != "", brought); err != nil {
@@ -181,8 +181,8 @@ func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, w
 	defer func() { _ = blob.Close() }()
 	described.MediaType = runtimecontract.OverlayMediaType
 	next := unpacked{overlay: described, dir: dir, entries: map[string]entry{}, implied: map[string]bool{}, removed: map[string]bool{}}
-	// Bytes that are not the ones the digest names say nothing about the overlay: that is the fault of the registry, the
-	// network or the client that brought them, and not of the source.
+	// Bytes that are not the ones the digest names say nothing about the overlay: that is the registry's fault, or
+	// the network's, and not the caller's.
 	verified := content.NewVerifyReader(blob, described)
 	refused := next.unpack(root, verified, over)
 	if _, err = io.Copy(io.Discard, verified); err == nil {

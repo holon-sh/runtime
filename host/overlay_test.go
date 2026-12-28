@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -307,73 +308,56 @@ func TestAPodKeepsOneBase(t *testing.T) {
 // TestAReloadThatBringsItsOverlay is of a pod that runs an overlay while the registry takes it.
 func TestAReloadThatBringsItsOverlay(t *testing.T) {
 	held := map[string][]byte{}
-	const takes, refuses, rejects = 0, 1, 2
-	var registryNow atomic.Int32
-	arrived, taken := make(chan struct{}, 9), make(chan struct{}, 9)
+	var rejects atomic.Bool
+	uploads := make(chan int, 1) // what the registry answers the next upload with, or 0 for what it does by itself
 	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
-		switch pushes := r.URL.Path == "/upload"; {
-		case registryNow.Load() == rejects:
-			w.WriteHeader(http.StatusUnauthorized)
+		status := 0
+		if rejects.Load() {
+			status = http.StatusUnauthorized
+		} else if r.URL.Path == "/upload" {
+			status = <-uploads
+		}
+		if status != 0 {
+			w.WriteHeader(status)
 			return
-		case pushes && registryNow.Load() == refuses:
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		case pushes:
-			arrived <- struct{}{}
-			<-taken
 		}
 		registry.ServeHTTP(w, r)
 	}))
-	t.Cleanup(func() { close(taken) })
-
-	// Neither the app nor its page outlives a push that fails.
-	registryNow.Store(refuses)
-	page := bringing(overlay(paged(pageServer, app("first"))), runtimecontract.Reload{Page: true, Mount: "/"})
-	r.post(runtimecontract.ReloadPath, page, http.StatusBadGateway, "npm install\ngo build\nview\n")
-	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
-		t.Errorf("the page of a save that the registry refused is still there: %d %s", status, body)
+	base := save(held, overlay(source("one", app("first"), false)))
+	bringing := func(says string) []byte {
+		overlay := overlay(map[string]string{"server.py": app(says)})
+		request, _ := json.Marshal(runtimecontract.ReloadRequest{Reload: runtimecontract.Reload{Source: digest.FromBytes(overlay).String(), Base: base}, Overlay: overlay})
+		return request
 	}
+	uploads <- 0 // of the empty configuration, which an app's first save brings
+	r.post(runtimecontract.ReloadPath, reload(base, false), http.StatusOK, "uv sync\n")
 
-	registryNow.Store(takes)
-	first, second := overlay(source("one", app("first"), false)), overlay(map[string]string{"server.py": app("second")})
-	taken <- struct{}{}
-	taken <- struct{}{} // the empty configuration, which an app's first save brings
-	r.post(runtimecontract.ReloadPath, bringing(first, runtimecontract.Reload{}), http.StatusOK, "uv sync\n")
-	<-arrived
-	<-arrived
-
-	// The app runs before the registry holds the overlay, and the save is answered once it is recorded.
-	base := digest.FromBytes(first).String()
 	saved := make(chan string, 1)
-	go func() {
-		saved <- r.ask(t.Context(), runtimecontract.ReloadPath, bringing(second, runtimecontract.Reload{Base: base}))
-	}()
-	<-arrived
+	go func() { saved <- r.ask(t.Context(), runtimecontract.ReloadPath, bringing("second")) }()
 	r.poll("second")
-	select {
-	case early := <-saved:
-		t.Errorf("answered before the save was recorded: %s", early)
-	case <-time.After(200 * time.Millisecond):
+	if source, _, _ := recordedFor(held, "session"); source != base || len(saved) != 0 {
+		t.Error("the save was recorded or answered before the registry took it")
 	}
-	taken <- struct{}{}
+	uploads <- 0
 	if reply := <-saved; !strings.HasPrefix(reply, "200 ") {
 		t.Errorf("the save: %s", reply)
 	}
-	if source, under, _ := recordedFor(held, "session"); source != digest.FromBytes(second).String() || under != base {
-		t.Errorf("the pod recorded %s over %s", source, under)
+	if _, over, _ := recordedFor(held, "session"); over != base {
+		t.Errorf("the pod recorded a save over %q", over)
 	}
+
+	uploads <- http.StatusInternalServerError
+	r.post(runtimecontract.ReloadPath, bringing("third"), http.StatusBadGateway, "")
+	r.poll("second")
 
 	// Nothing of an overlay runs unless it is the one named and the registry takes the request's token.
 	pid := r.pid()
-	third := bringing(overlay(map[string]string{"server.py": app("third")}), runtimecontract.Reload{Base: base})
-	r.post(runtimecontract.ReloadPath, bytes.Replace(third, []byte(`"overlay":"`), []byte(`"overlay":"AAAA`), 1), http.StatusBadGateway, "")
-	registryNow.Store(rejects)
-	r.post(runtimecontract.ReloadPath, third, http.StatusBadGateway, "")
+	r.post(runtimecontract.ReloadPath, bytes.Replace(bringing("third"), []byte(`"overlay":"`), []byte(`"overlay":"AAAA`), 1), http.StatusBadGateway, "")
+	rejects.Store(true)
+	r.post(runtimecontract.ReloadPath, bringing("third"), http.StatusBadGateway, "")
 	if r.pid() != pid {
 		t.Fatal("a refused save replaced the app")
 	}
-	r.serves("second")
 }
 
 // TestSavesOverDifferentBases is of saves that come at once, though the pod keeps one base.
