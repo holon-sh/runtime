@@ -91,9 +91,9 @@ func (s *supervisor) beside() string { return s.root + ".staging" }
 // reads its recipe there. One that lies over a base makes the directory that a whole overlay of the same files makes, and
 // nothing after this can tell them apart. Nothing the app runs from changes and no other request is held up, so an
 // overlay that is refused costs nothing. The caller removes the directory.
-func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, profile recipe.Profile) (_ *staged, err error) {
+func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, brought []byte, profile recipe.Profile) (_ *staged, err error) {
 	next := &staged{profile: profile}
-	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != ""); err != nil {
+	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != "", brought); err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -136,7 +136,7 @@ func (s *supervisor) complete(ctx context.Context, repository *remote.Repository
 		return next.fill(root, s.base)
 	}
 	s.basing.RUnlock()
-	base, err := s.fetch(ctx, repository, "base", named, false)
+	base, err := s.fetch(ctx, repository, "base", named, false, nil)
 	if err != nil {
 		return err
 	}
@@ -151,8 +151,9 @@ func (s *supervisor) complete(ctx context.Context, repository *remote.Repository
 }
 
 // fetch unpacks the overlay named of repository into a directory of its own beside the source directory. What it is to
-// the request, a source or a base, tells the errors apart. Only one that lies over another can hold whiteouts.
-func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, what, named string, over bool) (_ unpacked, err error) {
+// the request, a source or a base, tells the errors apart. Only one that lies over another can hold whiteouts. The
+// registry is asked first also for one that the request brought, because that checks the request's token.
+func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, what, named string, over bool, brought []byte) (_ unpacked, err error) {
 	dir, err := os.MkdirTemp(s.beside(), what+"-")
 	if err != nil {
 		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, err)
@@ -168,6 +169,9 @@ func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, w
 	}
 	defer func() { _ = root.Close() }()
 	described, blob, err := repository.Blobs().FetchReference(ctx, named)
+	if errors.Is(err, errdef.ErrNotFound) && brought != nil {
+		described, blob, err = ocispec.Descriptor{Digest: digest.Digest(named), Size: int64(len(brought))}, io.NopCloser(bytes.NewReader(brought)), nil
+	}
 	if errors.Is(err, errdef.ErrNotFound) {
 		return unpacked{}, fault{fmt.Errorf("the app's repository holds no such %s", what), http.StatusNotFound}
 	}

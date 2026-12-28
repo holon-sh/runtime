@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +15,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"github.com/opencontainers/go-digest"
 )
 
 func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
@@ -298,6 +302,61 @@ func TestAPodKeepsOneBase(t *testing.T) {
 		if r.pid() != app {
 			t.Errorf("%s was started again", step.what)
 		}
+	}
+}
+
+// TestAReloadThatBringsItsOverlay is of a pod that runs an overlay while the registry takes it.
+func TestAReloadThatBringsItsOverlay(t *testing.T) {
+	held := map[string][]byte{}
+	var rejects atomic.Bool
+	uploads := make(chan int, 1) // what the registry answers the next upload with, or 0 for what it does by itself
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		status := 0
+		if rejects.Load() {
+			status = http.StatusUnauthorized
+		} else if r.URL.Path == "/upload" {
+			status = <-uploads
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	base := save(held, overlay(source("one", app("first"), false)))
+	bringing := func(says string) []byte {
+		overlay := overlay(map[string]string{"server.py": app(says)})
+		request, _ := json.Marshal(runtimecontract.ReloadRequest{Reload: runtimecontract.Reload{Source: digest.FromBytes(overlay).String(), Base: base}, Overlay: overlay})
+		return request
+	}
+	uploads <- 0 // of the empty configuration, which an app's first save brings
+	r.post(runtimecontract.ReloadPath, reload(base, false), http.StatusOK, "uv sync\n")
+
+	saved := make(chan string, 1)
+	go func() { saved <- r.ask(t.Context(), runtimecontract.ReloadPath, bringing("second")) }()
+	r.poll("second")
+	if source, _, _ := recordedFor(held, "session"); source != base || len(saved) != 0 {
+		t.Error("the save was recorded or answered before the registry took it")
+	}
+	uploads <- 0
+	if reply := <-saved; !strings.HasPrefix(reply, "200 ") {
+		t.Errorf("the save: %s", reply)
+	}
+	if _, over, _ := recordedFor(held, "session"); over != base {
+		t.Errorf("the pod recorded a save over %q", over)
+	}
+
+	uploads <- http.StatusInternalServerError
+	r.post(runtimecontract.ReloadPath, bringing("third"), http.StatusBadGateway, "")
+	r.poll("second")
+
+	// Nothing of an overlay runs unless it is the one named and the registry takes the request's token.
+	pid := r.pid()
+	r.post(runtimecontract.ReloadPath, bytes.Replace(bringing("third"), []byte(`"overlay":"`), []byte(`"overlay":"AAAA`), 1), http.StatusBadGateway, "")
+	rejects.Store(true)
+	r.post(runtimecontract.ReloadPath, bringing("third"), http.StatusBadGateway, "")
+	if r.pid() != pid {
+		t.Fatal("a refused save replaced the app")
 	}
 }
 
@@ -615,7 +674,7 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := runtimecontract.OverlayRecord{Registry: "https://registry.example", Repository: "holon/app", Tag: "session", Token: "pull"}
-	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, recipe.Development)
+	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, nil, recipe.Development)
 	if !errors.Is(err, errUnusable) || status(err) != http.StatusInternalServerError {
 		t.Fatalf("status %d: %v", status(err), err)
 	}

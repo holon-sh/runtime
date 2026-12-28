@@ -66,6 +66,8 @@ type job struct {
 	place  runtimecontract.OverlayRecord
 	token  string
 	reload runtimecontract.Reload
+	// overlay is the one that reload names, if the request brought it.
+	overlay []byte
 	// build is what a build asks for, and nil for a reload.
 	build *runtimecontract.Build
 	next  *staged
@@ -225,7 +227,7 @@ func (s *supervisor) restore(ctx context.Context) error {
 			return fault{err, http.StatusBadGateway}
 		}
 		if back != nil {
-			next, err = s.stage(ctx, repository, *back, recipe.Development)
+			next, err = s.stage(ctx, repository, *back, nil, recipe.Development)
 		}
 		return err
 	}); err != nil || next == nil {
@@ -282,13 +284,19 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
+		pushed := make(chan error, 1)
+		go func() { pushed <- asked.push(ctx, repository) }()
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if err := record(recording, repository, asked.place.Tag, asked.next, asked.reload); err != nil {
+		err := <-pushed
+		if err == nil {
+			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
+		}
+		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
 			s.app.Swap(nil).stop()
 		}
@@ -300,6 +308,16 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	a.err = asked.why(a.err)
 	asked.done <- a
 	return runs, err
+}
+
+// push gives the registry the overlay that the request brought, if any.
+func (j *job) push(ctx context.Context, repository *remote.Repository) error {
+	if j.overlay == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return repository.Blobs().Push(ctx, j.next.overlay, bytes.NewReader(j.overlay))
 }
 
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +403,9 @@ func (s *supervisor) ask(r *http.Request) answer {
 		err = protocol.DecodeJSONStrict(body, asked.build)
 		asked.reload = runtimecontract.Reload{Source: asked.build.Source, Page: asked.build.Page}
 	} else if err == nil {
-		err = protocol.DecodeJSONStrict(body, &asked.reload)
+		var request runtimecontract.ReloadRequest
+		err = protocol.DecodeJSONStrict(body, &request)
+		asked.reload, asked.overlay = request.Reload, request.Overlay
 	}
 	if err == nil && !protocol.ValidDigest(asked.reload.Source) {
 		err = errors.New("source must be the digest of an overlay")
@@ -405,7 +425,7 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
-	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, profile); err != nil {
+	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
 		return answer{err: asked.why(err)}
 	}
 	defer func() { _ = remove(asked.next.dir) }()
