@@ -59,26 +59,29 @@ type basis struct {
 	opened  map[string]bool
 }
 
-// stands reports whether the step would only repeat its last run if now is what there is, because it never opened what
-// differs. A step also looks for files that are not there, and lists the ones that are. It does that at the top of the
-// project and in the directories where it opened something, so a path that came or went there differs for it too.
-func (b *basis) stands(now map[string]entry) bool {
+// stands reports whether the step would only repeat its last run if now is what there is, because it opened nothing that
+// differs. Nothing shows which files a step looked for that were not there. A script of the project's own may look
+// anywhere. What installs its packages looks at the top, and in the directories where it opened something.
+func (b *basis) stands(now map[string]entry, anywhere bool) bool {
 	differs := since(b.entries, now)
 	return b.entries != nil && !slices.ContainsFunc(slices.Concat(differs.Changed, differs.Removed), func(name string) bool {
 		_, was := b.entries[name]
-		if _, is := now[name]; !was || !is {
-			for was = false; !was && name != "."; _, was = b.entries[name] {
-				name = filepath.Dir(name)
-			}
+		_, is := now[name]
+		if b.opened[name] || was && is {
+			return b.opened[name]
 		}
-		return b.opened[name]
+		at := filepath.Dir(name)
+		for at != "." && !b.entries[at].mode.IsDir() {
+			at = filepath.Dir(at)
+		}
+		return anywhere || at == "." || b.opened[at]
 	})
 }
 
 // step runs commands, which find entries in the source directory, and notes what they went by.
 func (s *supervisor) step(ctx context.Context, b *basis, entries map[string]entry, commands [][]string, output io.Writer) error {
 	if b.entries = nil; b.opened == nil {
-		b.opened = map[string]bool{".": true}
+		b.opened = map[string]bool{}
 	}
 	watcher, _ := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	defer func() { _ = unix.Close(watcher) }()
@@ -90,15 +93,9 @@ func (s *supervisor) step(ctx context.Context, b *basis, entries map[string]entr
 		// Nothing shows who reads a link. What cannot be watched counts as opened.
 		b.opened[name] = b.opened[name] || err != nil || brought.mode.Type() == fs.ModeSymlink
 	}
-	if err := s.run(ctx, commands, output); err != nil {
-		return err
-	}
+	err := s.run(ctx, commands, output)
 	events := make([]byte, 64<<10)
-	for {
-		n, err := unix.Read(watcher, events)
-		if n <= 0 || err != nil {
-			break
-		}
+	for n, _ := unix.Read(watcher, events); n > 0; n, _ = unix.Read(watcher, events) {
 		// https://man7.org/linux/man-pages/man7/inotify.7.html
 		for event := events[:n]; len(event) > 0; event = event[unix.SizeofInotifyEvent+binary.NativeEndian.Uint32(event[12:]):] {
 			names := []string{watched[binary.NativeEndian.Uint32(event)]}
@@ -110,8 +107,11 @@ func (s *supervisor) step(ctx context.Context, b *basis, entries map[string]entr
 			}
 		}
 	}
-	b.entries = entries
-	return nil
+	// A run that failed may have left something that the next one goes on from.
+	if err == nil {
+		b.entries = entries
+	}
+	return err
 }
 
 // finish runs a step, which is all the processes of its group, also those its first one did not wait for: what they

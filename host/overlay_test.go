@@ -120,8 +120,9 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 func TestAnInstallFollowsTheLinksItReads(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
-	files := source("#!/bin/sh\ncat docs/requirements.txt > /dev/null\n", app("linked"), false)
-	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> docs", "-> ../pins.txt", "a"
+	files := source("#!/bin/sh\ncat docs/requirements.txt > /dev/null 2>&1 || true\n", app("linked"), false)
+	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> .", "-> ../pins.txt", "a"
+	files["docs/other"] = ""
 	for _, change := range []struct{ name, content, output string }{
 		{"notes", "first", "uv sync\n"},
 		{"notes", "second", ""},
@@ -131,6 +132,22 @@ func TestAnInstallFollowsTheLinksItReads(t *testing.T) {
 		files[change.name] = change.content
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
 	}
+	delete(files, "docs/requirements.txt")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\n")
+}
+
+// TestAStepRunsAgainForWhatAFailedRunRead is of a build that goes on from what it made before it failed.
+func TestAStepRunsAgainForWhatAFailedRunRead(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("", app("one"), true)
+	files["page"], files["lib/read"] = "test -f dist/made || { cat lib/read > dist/made; exit 1; }\n", "one"
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusInternalServerError, "uv sync\nnpm install\nnpm run build\n")
+	for _, output := range []string{"npm run build\n", ""} {
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, output)
+	}
+	files["lib/read"] = "two"
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, "npm run build\n")
 }
 
 // TestAStepRunsAgainForWhatItReads is of an install that reads files of the project's own, the first time or whenever
@@ -151,9 +168,11 @@ func TestAStepRunsAgainForWhatItReads(t *testing.T) {
 		{"a file of the page", "ui/page.ts", "two", build},
 		{"a new file where an install read one", "lib/new", "one", install + build},
 		{"a new file where the build read one", "ui/new.ts", "one", build},
-		{"a new file elsewhere", "notes/new", "one", ""},
+		{"a new file elsewhere, which a build may look for", "notes/new", "one", build},
+		{"a directory in place of a file where an install read one", "lib/other/new", "one", install + build},
 		{"a new file that a tool may look for", ".npmrc", "", install + build},
 	} {
+		delete(files, filepath.Dir(step.name))
 		files[step.name] = step.content
 		t.Log(step.change)
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, step.output)

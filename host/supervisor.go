@@ -514,7 +514,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	project, generated := split(next.entries)
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
-	due := fresh || !resumed && !s.held.installed.stands(project)
+	due := fresh || !resumed && !s.held.installed.stands(project, false)
 	changes, app := since(s.held.entries, next.entries), s.app.Load()
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
@@ -568,7 +568,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if s.app.Load() != nil {
 		return nil
 	}
-	if asked.Page && !s.paged.Load() && (resumed || !s.held.built.stands(next.entries)) {
+	if asked.Page && !s.paged.Load() && (resumed || !s.held.built.stands(next.entries, true)) {
 		if err := s.step(ctx, &s.held.built, next.entries, next.steps.Build, output); err != nil {
 			return err
 		}

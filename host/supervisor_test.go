@@ -641,7 +641,7 @@ func TestReload(t *testing.T) {
 	r.post(runtimecontract.ReloadPath, reload(first, true), http.StatusOK, "")
 	unchanged, _ := os.Stat(filepath.Join(r.root, "uv.lock"))
 	second := save(held, overlay(source("one", app("second"), true)))
-	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "")
+	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "npm run build\n")
 	if _, err := os.Stat(filepath.Join(r.root, "old")); err == nil {
 		t.Fatal("what only an earlier overlay brought is still there")
 	}
