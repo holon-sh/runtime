@@ -181,8 +181,8 @@ func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, w
 	defer func() { _ = blob.Close() }()
 	described.MediaType = runtimecontract.OverlayMediaType
 	next := unpacked{overlay: described, dir: dir, entries: map[string]entry{}, implied: map[string]bool{}, removed: map[string]bool{}}
-	// Bytes that are not the ones the digest names say nothing about the overlay: that is the registry's fault, or
-	// the network's, and not the caller's.
+	// Bytes that are not the ones the digest names say nothing about the overlay: that is the fault of the registry, the
+	// network or the client that brought them, and not of the source.
 	verified := content.NewVerifyReader(blob, described)
 	refused := next.unpack(root, verified, over)
 	if _, err = io.Copy(io.Discard, verified); err == nil {
