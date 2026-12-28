@@ -22,12 +22,13 @@ RUN builder=$(find go.* cmd host development -type f ! -name '*_test.go' | sort 
  && CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X github.com/holon-sh/runtime/host.builder=$builder" -o /out/holon-mcp-runtime ./cmd/holon-mcp-runtime
 
 # runtime is what an app runs on, in a development pod and in production: the operating system, an init, Node and the
-# two Pythons. Its environment is the one an app sees in production.
+# two Pythons. Its environment is the one an app sees in production. Python's compiled files go by the hash of their source,
+# here and in what is installed below, because images do not keep the files' times.
 FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS runtime
 RUN apt-get update && apt-get upgrade -y && apt-get install -y ca-certificates libatomic1 netbase tini \
  && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache
 RUN --mount=from=uv,source=/uv,target=/uv \
-    UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin /uv python install 3.13 3.15 && chmod -R a+rX /opt/uv && rm -rf /root/.cache
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin PYC_INVALIDATION_MODE=CHECKED_HASH /uv python install --compile-bytecode 3.13 3.15 && chmod -R a+rX /opt/uv && rm -rf /root/.cache
 ENV HOME=/tmp NODE_ENV=production PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     PATH=/app/source/.toolchain/node/current/bin:$PATH
 WORKDIR /app
@@ -54,7 +55,7 @@ RUN node=/opt/holon/seed/.toolchain/node && version=node-versions/$(node --versi
 ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IMAGE=$RUNTIME_IMAGE \
     HOME=/app NODE_ENV= \
     FNM_DIR=/app/source/.toolchain/node FNM_MULTISHELL_PATH=/app/source/.toolchain/node/current FNM_VERSION_FILE_STRATEGY=recursive \
-    UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 UV_NO_DEV=1 \
+    UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 PYC_INVALIDATION_MODE=CHECKED_HASH UV_NO_DEV=1 \
     GOPATH=/app/.cache/go GOMODCACHE=/app/.cache/go/pkg/mod GOCACHE=/app/.cache/go-build GOTMPDIR=/app \
     CGO_ENABLED=0 GODEBUG=installgoroot=all \
     npm_config_cache=/app/.cache/npm npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false \
