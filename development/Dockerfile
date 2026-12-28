@@ -36,8 +36,9 @@ USER 10001:10001
 ENTRYPOINT ["tini", "-g", "--"]
 
 # development is runtime with what builds an app: Go, uv, fnm, pnpm and the supervisor. Its tools keep their files on the
-# pod's volume, and install development dependencies too. The volume starts empty, and the first build of a Go app on it
-# would compile the standard library, so the image holds that compiled, and [GODEBUG] has Go read it from there.
+# pod's volume. Development dependencies are installed for Node, whose build needs them, and not for Python. The volume
+# starts empty, and the first build of a Go app on it would compile the standard library, so the image holds that compiled,
+# and [GODEBUG] has Go read it from there.
 #
 # [GODEBUG]: https://pkg.go.dev/cmd/go#hdr-Compile_and_install_packages_and_dependencies
 FROM ${RUNTIME_IMAGE} AS development
@@ -53,7 +54,7 @@ RUN node=/opt/holon/seed/.toolchain/node && version=node-versions/$(node --versi
 ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IMAGE=$RUNTIME_IMAGE \
     HOME=/app NODE_ENV= \
     FNM_DIR=/app/source/.toolchain/node FNM_MULTISHELL_PATH=/app/source/.toolchain/node/current FNM_VERSION_FILE_STRATEGY=recursive \
-    UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 \
+    UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 UV_NO_DEV=1 \
     GOPATH=/app/.cache/go GOMODCACHE=/app/.cache/go/pkg/mod GOCACHE=/app/.cache/go-build GOTMPDIR=/app \
     CGO_ENABLED=0 GODEBUG=installgoroot=all \
     npm_config_cache=/app/.cache/npm npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false \
