@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,12 +14,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"github.com/opencontainers/go-digest"
 )
 
 func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
@@ -299,6 +302,152 @@ func TestAPodKeepsOneBase(t *testing.T) {
 			t.Errorf("%s was started again", step.what)
 		}
 	}
+}
+
+// TestReloadCarriesItsOverlay is of saves that come with their overlay. The pod runs it from the request, and the registry
+// holds it by the time that the save is recorded and answered.
+func TestReloadCarriesItsOverlay(t *testing.T) {
+	held := map[string][]byte{}
+	var mu sync.Mutex
+	var requests []string
+	var refuses atomic.Bool
+	arrived, taken := make(chan struct{}, 100), make(chan struct{}, 100)
+	record := behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		name := r.Method + " " + strings.TrimPrefix(r.URL.Path, "/v2/holon/app/")
+		mu.Lock()
+		requests = append(requests, name)
+		mu.Unlock()
+		if name == "PUT /upload" && refuses.Load() {
+			http.Error(w, "no space", http.StatusInternalServerError)
+			return
+		}
+		if name == "PUT /upload" {
+			// The server notices that the pod gave up only once it has read the body.
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			arrived <- struct{}{}
+			select {
+			case <-taken:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		registry.ServeHTTP(w, r)
+	})
+	asked := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		defer func() { requests = nil }()
+		return requests
+	}
+	recorded := func(what string, overlay []byte, over string) {
+		t.Helper()
+		named := digest.FromBytes(overlay).String()
+		source, base, _ := recordedFor(held, "session")
+		holding.Lock()
+		defer holding.Unlock()
+		if source != named || base != over || !bytes.Equal(held["blobs/"+named], overlay) {
+			t.Errorf("%s: the pod recorded %s over %q, want %s over %q", what, source, base, named, over)
+		}
+	}
+	r := run(t, record)
+	files := source("one", app("first"), false)
+	files["data"] = "of the base"
+	whole := overlay(files)
+	base := digest.FromBytes(whole).String()
+	taken <- struct{}{}
+	taken <- struct{}{} // the empty configuration, which an app's first save brings
+	r.post(runtimecontract.ReloadPath, carrying(whole, runtimecontract.Reload{}), http.StatusOK, "uv sync\n")
+	r.serves("first")
+	recorded("a whole overlay", whole, "")
+	if got := asked(); slices.ContainsFunc(got, func(request string) bool { return strings.HasPrefix(request, "GET blobs/") }) {
+		t.Errorf("the pod fetched what the request brought: %q", got)
+	}
+	r.post(runtimecontract.ReloadPath, carrying(whole, runtimecontract.Reload{}), http.StatusOK, "")
+	if got := asked(); len(got) != 0 {
+		t.Errorf("a save that already runs asked the registry for %q", got)
+	}
+
+	// The registry has yet to take the overlay when the app it holds runs. The save is answered once it is recorded.
+	<-arrived
+	<-arrived
+	second := overlay(map[string]string{"server.py": app("second")})
+	saved := make(chan string, 1)
+	go func() {
+		saved <- r.ask(t.Context(), runtimecontract.ReloadPath, carrying(second, runtimecontract.Reload{Base: base}))
+	}()
+	<-arrived
+	r.poll("second")
+	if source, _, _ := recordedFor(held, "session"); source != base {
+		t.Errorf("the pod recorded %s, which the registry does not hold", source)
+	}
+	select {
+	case early := <-saved:
+		t.Errorf("answered before the save was recorded: %s", early)
+	case <-time.After(200 * time.Millisecond):
+	}
+	taken <- struct{}{}
+	if reply := <-saved; !strings.HasPrefix(reply, "200 ") {
+		t.Errorf("the save: %s", reply)
+	}
+	recorded("one over a base", second, base)
+	if got, want := asked(), []string{"GET blobs/" + base, "POST blobs/uploads/", "PUT /upload", "PUT manifests/session"}; !slices.Equal(got, want) {
+		t.Errorf("one over a base: requests %q, want %q", got, want)
+	}
+
+	// None of these is a save, so the app goes on and the registry hears of none.
+	refused := func(overlay []byte) []byte { return carrying(overlay, runtimecontract.Reload{}) }
+	third := overlay(map[string]string{"server.py": app("third")})
+	for name, request := range map[string]struct {
+		body   []byte
+		status int
+	}{
+		"an overlay that is not the one named": {bytes.Replace(carrying(third, runtimecontract.Reload{Base: base}),
+			[]byte(digest.FromBytes(third)), []byte(digest.FromBytes(second)), 1), http.StatusBadRequest},
+		"an overlay over the limit":        {refused(make([]byte, runtimecontract.MaxReloadOverlay+1)), http.StatusBadRequest},
+		"an archive cut short":             {refused(whole[:len(whole)/2]), http.StatusBadRequest},
+		"no archive":                       {refused([]byte("text")), http.StatusBadRequest},
+		"a path outside the directory":     {refused(overlay(map[string]string{"../escaped": ""})), http.StatusBadRequest},
+		"a file where the toolchains live": {refused(overlay(map[string]string{".toolchain/mine": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""})), http.StatusBadRequest},
+		"a project with no recipe":         {refused(overlay(map[string]string{"server.py": ""})), http.StatusBadRequest},
+	} {
+		r.post(runtimecontract.ReloadPath, request.body, request.status, "")
+		if got, left := asked(), r.staged(); len(got) != 0 || len(left) != 1 {
+			t.Errorf("%s: requests %q, and the pod keeps %q", name, got, left)
+		}
+		r.serves("second")
+	}
+	missing := "sha256:" + strings.Repeat("0", 64)
+	r.post(runtimecontract.ReloadPath, carrying(third, runtimecontract.Reload{Base: missing}), http.StatusNotFound, "")
+	if got := asked(); !slices.Equal(got, []string{"GET blobs/" + missing}) {
+		t.Errorf("over a base that is gone: requests %q", got)
+	}
+
+	// A save that the registry does not take has failed, whether or not its app runs, and so has one whose app does not
+	// start, whether or not the registry took it. The pod returns to the one before.
+	refuses.Store(true)
+	if reply := r.post(runtimecontract.ReloadPath, carrying(third, runtimecontract.Reload{Base: base}), http.StatusBadGateway, ""); !strings.HasPrefix(reply.Error, "record the save: ") {
+		t.Errorf("a push that fails: %+v", reply)
+	}
+	r.poll("second")
+	recorded("after a push that fails", second, base)
+	refuses.Store(false)
+	broken := overlay(map[string]string{"server.py": "raise SystemExit(4)"})
+	r.post(runtimecontract.ReloadPath, carrying(broken, runtimecontract.Reload{Base: base}), http.StatusInternalServerError, "")
+	r.poll("second")
+	recorded("after an app that does not start", second, base)
+
+	// A pod that takes this one's place at once has the save that was answered last, and need not have its base.
+	taken <- struct{}{}
+	r.post(runtimecontract.ReloadPath, carrying(third, runtimecontract.Reload{Base: base}), http.StatusOK, "")
+	r.stop()
+	<-r.exited
+	r = run(t, record)
+	r.poll("third")
+	if data := r.holds("data"); data != "of the base" {
+		t.Errorf("the next pod has %q of the base", data)
+	}
+	recorded("the next pod", third, base)
 }
 
 // TestSavesOverDifferentBases is of saves that come at once, though the pod keeps one base.
@@ -615,7 +764,7 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := runtimecontract.OverlayRecord{Registry: "https://registry.example", Repository: "holon/app", Tag: "session", Token: "pull"}
-	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, recipe.Development)
+	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, nil, recipe.Development)
 	if !errors.Is(err, errUnusable) || status(err) != http.StatusInternalServerError {
 		t.Fatalf("status %d: %v", status(err), err)
 	}

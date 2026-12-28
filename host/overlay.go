@@ -87,13 +87,24 @@ type staged struct {
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
-// stage unpacks the overlay of repository that asked names into a directory of its own beside the source directory, and
-// reads its recipe there. One that lies over a base makes the directory that a whole overlay of the same files makes, and
-// nothing after this can tell them apart. Nothing the app runs from changes and no other request is held up, so an
-// overlay that is refused costs nothing. The caller removes the directory.
-func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, profile recipe.Profile) (_ *staged, err error) {
+// carried is an overlay that came with its request, which ask has found to be the one that the request names.
+type carried []byte
+
+func (c carried) FetchReference(context.Context, string) (ocispec.Descriptor, io.ReadCloser, error) {
+	return content.NewDescriptorFromBytes(runtimecontract.OverlayMediaType, c), io.NopCloser(bytes.NewReader(c)), nil
+}
+
+// stage unpacks the overlay that asked names, which is overlay or else in repository, into a directory of its own beside
+// the source directory, and reads its recipe there. One that lies over a base makes the directory that a whole overlay of
+// the same files makes, and nothing after this can tell them apart. Nothing the app runs from changes and no other request
+// is held up, so an overlay that is refused costs nothing. The caller removes the directory.
+func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, overlay carried, profile recipe.Profile) (_ *staged, err error) {
 	next := &staged{profile: profile}
-	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != ""); err != nil {
+	var source registry.ReferenceFetcher = repository.Blobs()
+	if len(overlay) != 0 {
+		source = overlay
+	}
+	if next.unpacked, err = s.fetch(ctx, source, "source", asked.Source, asked.Base != ""); err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -136,7 +147,7 @@ func (s *supervisor) complete(ctx context.Context, repository *remote.Repository
 		return next.fill(root, s.base)
 	}
 	s.basing.RUnlock()
-	base, err := s.fetch(ctx, repository, "base", named, false)
+	base, err := s.fetch(ctx, repository.Blobs(), "base", named, false)
 	if err != nil {
 		return err
 	}
@@ -150,9 +161,9 @@ func (s *supervisor) complete(ctx context.Context, repository *remote.Repository
 	return err
 }
 
-// fetch unpacks the overlay named of repository into a directory of its own beside the source directory. What it is to
+// fetch unpacks the overlay named of source into a directory of its own beside the source directory. What it is to
 // the request, a source or a base, tells the errors apart. Only one that lies over another can hold whiteouts.
-func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, what, named string, over bool) (_ unpacked, err error) {
+func (s *supervisor) fetch(ctx context.Context, source registry.ReferenceFetcher, what, named string, over bool) (_ unpacked, err error) {
 	dir, err := os.MkdirTemp(s.beside(), what+"-")
 	if err != nil {
 		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, err)
@@ -167,7 +178,7 @@ func (s *supervisor) fetch(ctx context.Context, repository *remote.Repository, w
 		return unpacked{}, fmt.Errorf("%w: %w", errUnusable, err)
 	}
 	defer func() { _ = root.Close() }()
-	described, blob, err := repository.Blobs().FetchReference(ctx, named)
+	described, blob, err := source.FetchReference(ctx, named)
 	if errors.Is(err, errdef.ErrNotFound) {
 		return unpacked{}, fault{fmt.Errorf("the app's repository holds no such %s", what), http.StatusNotFound}
 	}
