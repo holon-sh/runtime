@@ -136,7 +136,7 @@ var tools = map[string]string{
 	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
 	"uv": `#!/bin/sh
 echo "uv $*"
-cat pyproject.toml .python-version > /dev/null 2>&1
+cat pyproject.toml > /dev/null
 case "$*" in *--locked*) epoch=0;; *) epoch=unset;; esac
 test "${SOURCE_DATE_EPOCH-unset}" = "$epoch" || exit 4
 case $(head -n 1 uv.lock) in '#!'*) sh uv.lock || exit;; esac
@@ -155,7 +155,7 @@ cat package.json > /dev/null
 case $1 in
 install) mkdir -p node_modules; ! test -f package-lock.json || echo installed >> package-lock.json
 	! test -f page.py || { mkdir -p node_modules/.bin && { echo '#!/usr/bin/env python3'; cat page.py; } > node_modules/.bin/holon-ui-dev && chmod 755 node_modules/.bin/holon-ui-dev; };;
-run) cat vite.config.ts ui/* > /dev/null 2>&1; mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
+run) mkdir -p dist && echo page > dist/index.html; ! test -f page || sh page;;
 esac
 `,
 	"go": `#!/bin/sh
@@ -654,7 +654,7 @@ func TestReload(t *testing.T) {
 	}
 	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
 	}
-	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "")
+	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "npm run build\n")
 	if alive(replaced) || alive(exited) {
 		t.Fatal("an earlier app still runs")
 	}
@@ -1158,11 +1158,7 @@ func TestViewReads(t *testing.T) {
 	}
 	r.wait("the page server to see the read end", func() bool { return r.holds("left") != "nothing" })
 
-	// The page server left its own view in place of a built one, so the page is built again after each.
-	built := reload(save(held, overlay(files)), true)
-	r.post(runtimecontract.ReloadPath, built, http.StatusOK, "npm run build\ngo build\nview\n")
-	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "go build\nview\n")
-	r.post(runtimecontract.ReloadPath, built, http.StatusOK, "npm run build\ngo build\nview\n")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, "npm run build\ngo build\nview\n")
 	if got, err := call(t.Context(), "resources/read", read("ui://page?x=1")); err != nil || !strings.Contains(got, `"first"`) {
 		t.Fatalf("read with no page server: %s (%v)", got, err)
 	}

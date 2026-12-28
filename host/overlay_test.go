@@ -115,67 +115,35 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	}
 }
 
-// TestAnInstallFollowsTheLinksItReads is of links that a project may hold wherever they point: what one points to in the
-// project decides the install, and so does its target.
-func TestAnInstallFollowsTheLinksItReads(t *testing.T) {
+// TestAnInstallRunsAgainForWhatItOpened is of an install that opens files of the project's own at first, and then fails.
+// Those after it find what it made of them. It runs again if a save changes one of them, or links that point anywhere.
+func TestAnInstallRunsAgainForWhatItOpened(t *testing.T) {
+	const install = "uv sync\n"
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
-	files := source("#!/bin/sh\ncat docs/requirements.txt > /dev/null 2>&1 || true\n", app("linked"), false)
-	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> .", "-> ../pins.txt", "a"
-	files["docs/other"] = ""
-	for _, change := range []struct{ name, content, output string }{
-		{"notes", "first", "uv sync\n"},
-		{"notes", "second", ""},
-		{"pins.txt", "b", "uv sync\n"},
-		{".nvmrc", "-> ../../.nvmrc", "uv sync\n"},
+	files := source("#!/bin/sh\ntest -f .venv/made || { cat lib/read pins/link > /dev/null; mkdir -p .venv; ln lib/linked .venv/made; exit 1; }\n", app("one"), false)
+	maps.Copy(files, map[string]string{
+		"lib/read": "one", "lib/linked": "one", "lib/other": "one", "notes/other": "one", "pins/link": "-> ../pinned", "pins/other": "one", "pinned": "one",
+		".nvmrc": "-> ../.nvmrc", ".python-version": "-> notes",
+	})
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusInternalServerError, install)
+	for _, next := range []struct{ of, name, content, output string }{
+		{"what failed before", "lib/other", "one", install},
+		{"a file that no install opened", "lib/other", "two", ""},
+		{"a new file where none was opened", "notes/new", "one", ""},
+		{"a file that was opened", "lib/read", "two", install},
+		{"a file that was linked to", "lib/linked", "two", install},
+		{"a new file where one was opened", "lib/new", "one", install},
+		{"a directory in place of a file there", "lib/other/new", "one", install},
+		{"a new file at the top", ".npmrc", "", install},
+		{"what a link points to", "pinned", "two", install},
+		{"a link to elsewhere", ".nvmrc", "-> ../../.nvmrc", install},
+		{"a file in place of a link", "pins/link", "two", install},
 	} {
-		files[change.name] = change.content
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
-	}
-	delete(files, "docs/requirements.txt")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\n")
-}
-
-// TestAStepRunsAgainForWhatAFailedRunRead is of a build that goes on from what it made before it failed.
-func TestAStepRunsAgainForWhatAFailedRunRead(t *testing.T) {
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	files := source("", app("one"), true)
-	files["page"], files["lib/read"] = "test -f dist/made || { cat lib/read > dist/made; exit 1; }\n", "one"
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusInternalServerError, "uv sync\nnpm install\nnpm run build\n")
-	for _, output := range []string{"npm run build\n", ""} {
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, output)
-	}
-	files["lib/read"] = "two"
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, "npm run build\n")
-}
-
-// TestAStepRunsAgainForWhatItReads is of an install that reads files of the project's own, the first time or whenever
-// they are new, and of a page's build. Each runs again if a save changes what it read, and not for anything else.
-func TestAStepRunsAgainForWhatItReads(t *testing.T) {
-	const install, build = "uv sync\nnpm install\n", "npm run build\n"
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	files := source("#!/bin/sh\ntest -f .venv/installed || cat lib/read\nmkdir -p .venv && ln -f lib/linked .venv/linked\n", app("one"), true)
-	maps.Copy(files, map[string]string{"lib/read": "one\n", "lib/linked": "one", "lib/other": "one", "notes/other": "one", "ui/page.ts": "one", "ui/other/page.ts": "one"})
-	for _, step := range []struct{ change, name, content, output string }{
-		{"everything", "lib/other", "one", "uv sync\none\nnpm install\n" + build},
-		{"nothing", "lib/other", "one", ""},
-		{"a file that no step read", "lib/other", "two", ""},
-		{"the app", "server.py", app("two"), ""},
-		{"a file that the first install read", "lib/read", "two\n", install + build},
-		{"a file that an install linked to", "lib/linked", "two", install + build},
-		{"a file of the page", "ui/page.ts", "two", build},
-		{"a new file where an install read one", "lib/new", "one", install + build},
-		{"a new file where the build read one", "ui/new.ts", "one", build},
-		{"a new file elsewhere, which a build may look for", "notes/new", "one", build},
-		{"a directory in place of a file where an install read one", "lib/other/new", "one", install + build},
-		{"a new file that a tool may look for", ".npmrc", "", install + build},
-	} {
-		delete(files, filepath.Dir(step.name))
-		files[step.name] = step.content
-		t.Log(step.change)
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, step.output)
+		delete(files, filepath.Dir(next.name))
+		files[next.name] = next.content
+		t.Log(next.of)
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, next.output)
 	}
 }
 

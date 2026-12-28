@@ -39,8 +39,10 @@ type tree struct {
 	profile recipe.Profile
 	// entries are the paths the overlay brought, and what it brought there.
 	entries map[string]entry
-	// installed is what the last install there went by, and built what the last build of the page did.
-	installed, built basis
+	// installed says that the last install there ran to its end, and opened is what it or one before it opened of the
+	// project. An install may find that what one before it made is current without opening again what that is made from.
+	installed bool
+	opened    map[string]bool
 	// left is what a build's install left there, by path, and nil where that is not known.
 	left map[string]trace
 	// torn says that a step left the directory in no state to go on from.
@@ -548,9 +550,25 @@ func remove(name string) error {
 	return os.RemoveAll(name)
 }
 
+// current reports whether an install of now would only repeat the last one, which opened nothing that changes. What it
+// looked for in vain does not show. It looks at the top of the project, and in the directories where it opened something.
+func (t *tree) current(changes change, now map[string]entry) bool {
+	return t.installed && !slices.ContainsFunc(slices.Concat(changes.Changed, changes.Removed), func(name string) bool {
+		_, was := t.entries[name]
+		_, is := now[name]
+		if t.opened[name] || was && is || within(name, recipe.Generated) {
+			return t.opened[name]
+		}
+		for name = filepath.Dir(name); name != "." && !t.entries[name].mode.IsDir(); {
+			name = filepath.Dir(name)
+		}
+		return name == "." || t.opened[name]
+	})
+}
+
 // empty leaves the source directory holding the seed alone.
 func (s *supervisor) empty() error {
-	s.held = tree{}
+	s.held = tree{opened: map[string]bool{}}
 	return errors.Join(remove(s.root), os.MkdirAll(s.root, 0o700), os.CopyFS(s.root, os.DirFS(os.Getenv(seedEnv))))
 }
 
