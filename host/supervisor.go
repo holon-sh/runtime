@@ -24,12 +24,8 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 )
 
-// reloadDirEnv names the directory the development image unpacks the app's source into, and seedEnv the directory
-// whose contents it starts from: the toolchains.
-const (
-	reloadDirEnv = "HOLON_RELOAD_DIR"
-	seedEnv      = "HOLON_SOURCE_SEED"
-)
+// reloadDirEnv names the directory the development image unpacks the app's source into.
+const reloadDirEnv = "HOLON_RELOAD_DIR"
 
 type supervisor struct {
 	root string
@@ -55,9 +51,6 @@ type supervisor struct {
 	held    tree
 	// returning says that the pod is going back to its record by itself, and not doing what a request asks.
 	returning bool
-	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
-	// of. It does not change.
-	seeded []string
 }
 
 // job is a reload or a build that was asked for, with its overlay staged.
@@ -122,13 +115,6 @@ func Run(ctx context.Context) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
-	seeded, err := os.ReadDir(os.Getenv(seedEnv))
-	if err != nil {
-		return err
-	}
-	for _, entry := range seeded {
-		s.seeded = append(s.seeded, entry.Name())
-	}
 	// A writable volume outlives the container, and what an earlier boot left there is of no use.
 	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty()); err != nil {
 		return err
@@ -207,7 +193,7 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 // restore reloads the overlay this pod recorded, which is the last one it started and recorded. It is the least of what
 // the pod does. It gives way to any request, which goes on from what is there: at once where that costs nothing, or else
 // at the end of the tool that is running, if someone still waits then. A tool is not cut short for a request, whose
-// caller may be gone by the time the pod has started again from the toolchains. returnLimit bounds it all instead.
+// caller may be gone by the time the pod has started again from an empty directory. returnLimit bounds it all instead.
 func (s *supervisor) restore(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, returnLimit, fmt.Errorf("it did not start within %s", returnLimit))
 	defer cancel()
@@ -220,7 +206,7 @@ func (s *supervisor) restore(ctx context.Context) error {
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
-		repository := s.repository(place, place.Repository, place.Token)
+		repository := s.repository(place, place.Token)
 		if back, err = recorded(ctx, repository, place.Tag); err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
@@ -273,12 +259,12 @@ func (s *supervisor) unasked(ctx context.Context, step func(context.Context) err
 // different overlays. One that already runs was recorded then.
 func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) {
 	var a answer
-	repository := s.repository(asked.place, asked.place.Repository, asked.token)
+	repository := s.repository(asked.place, asked.token)
 	switch app := s.app.Load(); {
 	case asked.ctx.Err() != nil:
 		a.err = asked.ctx.Err()
 	case asked.build != nil:
-		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
+		a.err = s.build(asked.ctx, repository, asked.next, *asked.build, &a.reply)
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
@@ -405,7 +391,7 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
-	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, profile); err != nil {
+	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.token), asked.reload, profile); err != nil {
 		return answer{err: asked.why(err)}
 	}
 	defer func() { _ = remove(asked.next.dir) }()
@@ -446,7 +432,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 
 // build prepares the overlay next holds as a deployment runs it, and then, as asked, freezes the source directory into
 // an image and runs a command there. It leaves no app.
-func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
+func (s *supervisor) build(ctx context.Context, repository *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
 	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
 	if err == nil && asked.Freeze != nil {
@@ -457,7 +443,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 		return err
 	}
 	if asked.Freeze != nil {
-		image, err := s.freeze(ctx, repository, base, next, asked)
+		image, err := s.freeze(ctx, repository, next, asked)
 		if err != nil {
 			return fault{fmt.Errorf("freeze the app: %w", err), http.StatusBadGateway}
 		}
@@ -507,7 +493,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 			entries = project
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
-			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
+			fmt.Fprintln(os.Stderr, "starting again from an empty directory:", err)
 			s.stop()
 			fresh, due = true, true
 		}

@@ -117,12 +117,12 @@ func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	files := source("one", app("linked"), false)
-	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> docs", "-> ../pins.txt", "a"
+	files["uv.toml"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../uv.toml", "-> docs", "-> ../pins.txt", "a"
 	for _, change := range []struct{ name, content, output string }{
 		{"notes", "first", "uv sync\n"},
 		{"notes", "second", ""},
 		{"pins.txt", "b", "uv sync\n"},
-		{".nvmrc", "-> ../../.nvmrc", "uv sync\n"},
+		{"uv.toml", "-> ../../uv.toml", "uv sync\n"},
 	} {
 		files[change.name] = change.content
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
@@ -368,7 +368,7 @@ func TestSavesOverDifferentBases(t *testing.T) {
 
 func TestAnImageIsOfItsBuildAlone(t *testing.T) {
 	held := map[string][]byte{}
-	runtimeImage(t, held)
+	embeddedBases(t)
 	broken := filepath.Join(t.TempDir(), "broken")
 	t.Setenv("BROKEN", broken)
 	if err := os.WriteFile(broken, nil, 0o600); err != nil {
@@ -405,7 +405,7 @@ func TestAnImageIsOfItsBuildAlone(t *testing.T) {
 
 func TestAProjectThatStartsFromABinary(t *testing.T) {
 	held := map[string][]byte{}
-	runtimeImage(t, held)
+	embeddedBases(t)
 	r := run(t, repository(t, held)("session"))
 	files := map[string]string{"go.mod": "module app\n", "server.go": app("first")}
 	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "go build\n")
@@ -416,8 +416,8 @@ func TestAProjectThatStartsFromABinary(t *testing.T) {
 	r.serves("second")
 	reply := r.post(runtimecontract.BuildPath, build(second, runtimecontract.Build{Freeze: &runtimecontract.Freeze{}}), http.StatusOK, "")
 	_, image, layers, _ := frozen(t, r, held, reply.Image)
-	if !slices.Equal(image.Config.Entrypoint, []string{"tini", "-g", "--", ".holon/server"}) || !slices.Contains(layers[1], "/.holon/server") {
-		t.Fatalf("image %q, layer %q", image.Config.Entrypoint, layers[1])
+	if !slices.Equal(image.Config.Entrypoint, []string{"tini", "-g", "--", ".holon/server"}) || len(layers) != 1 || !slices.Contains(layers[0], "/.holon/server") {
+		t.Fatalf("image %q, layers %q", image.Config.Entrypoint, layers)
 	}
 }
 
@@ -481,7 +481,7 @@ func TestABuildGoesOnFromTheInstallBeforeIt(t *testing.T) {
 			installs := filepath.Join(t.TempDir(), "installs")
 			t.Setenv("INSTALLS", installs)
 			held := map[string][]byte{}
-			runtimeImage(t, held)
+			embeddedBases(t)
 			r := run(t, repository(t, held)("session"))
 			files := source("#!/bin/sh\necho x >> $INSTALLS\n", app("built"), false)
 			files["VERSION"], files[".holon/check.json"], files["holon/client.py"] = "1", "{}", "older"
@@ -615,7 +615,7 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := runtimecontract.OverlayRecord{Registry: "https://registry.example", Repository: "holon/app", Tag: "session", Token: "pull"}
-	_, err := s.stage(t.Context(), s.repository(record, record.Repository, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, recipe.Development)
+	_, err := s.stage(t.Context(), s.repository(record, ""), runtimecontract.Reload{Source: "sha256:" + strings.Repeat("0", 64)}, recipe.Development)
 	if !errors.Is(err, errUnusable) || status(err) != http.StatusInternalServerError {
 		t.Fatalf("status %d: %v", status(err), err)
 	}

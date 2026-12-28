@@ -25,25 +25,15 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Publish the runtime image
-        id: runtime
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: development/Dockerfile
-          target: runtime
-          platforms: linux/amd64,linux/arm64
-          outputs: type=image,name=ghcr.io/holon-sh/runtime:${{ github.ref_name }},push=true,rewrite-timestamp=true
       - name: Publish the development image
         id: development
         uses: docker/build-push-action@v7
         with:
           context: .
           file: development/Dockerfile
-          build-args: RUNTIME_IMAGE=ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}
           platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
           outputs: type=image,name=ghcr.io/holon-sh/development:${{ github.ref_name }},push=true,rewrite-timestamp=true
-      - name: Report the digests the holon chart pins
-        run: |
-          echo "ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "ghcr.io/holon-sh/development@${{ steps.development.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report the digest the holon chart pins
+        run: echo "ghcr.io/holon-sh/development@${{ steps.development.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"

@@ -3,6 +3,7 @@ package host
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sys/unix"
 	"oras.land/oras-go/v2"
@@ -109,11 +111,6 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, a
 	if asked.Base != "" {
 		if err = s.complete(ctx, repository, next, root, asked.Base); err != nil {
 			return nil, err
-		}
-	}
-	for _, name := range s.seeded {
-		if _, held := next.entries[name]; held {
-			return nil, fault{fmt.Errorf("the source holds %s, which is where the pod keeps its toolchains", name), http.StatusBadRequest}
 		}
 	}
 	if next.steps, err = recipe.Read(root.FS(), next.profile); err == nil {
@@ -566,16 +563,19 @@ func installKey(source fs.FS, steps recipe.Recipe) (digest.Digest, error) {
 	return key.Digest(), nil
 }
 
-// empty leaves the source directory holding the seed alone.
+// empty leaves the source directory empty.
 func (s *supervisor) empty() error {
 	s.held = tree{}
-	return errors.Join(remove(s.root), os.MkdirAll(s.root, 0o700), os.CopyFS(s.root, os.DirFS(os.Getenv(seedEnv))))
+	return errors.Join(remove(s.root), os.MkdirAll(s.root, 0o700))
 }
 
-const appUser = 10001
+const (
+	appUser     = 10001
+	basesDirEnv = "HOLON_BASES_DIR"
+)
 
-// opaque marks the app directory in the lower frozen layer as an [opaque whiteout], so nothing of the base image shows
-// through there.
+// opaque marks the app directory in the first frozen app layer as an [opaque whiteout], so nothing of the base layers
+// shows through there.
 //
 // [opaque whiteout]: https://github.com/opencontainers/image-spec/blob/main/layer.md#opaque-whiteout
 const opaque = ".wh..wh..opq"
@@ -587,44 +587,91 @@ const frozenBy = "holon deploy"
 // image's build sets it.
 var builder string
 
-// freeze pushes to repository the image of the source directory on the runtime image, which this pod's image is built
-// on: that image's layers, then what installs and builds added to the directory, then what next's overlay brought. The
-// image starts the app as a reload does. An overlay frozen before by the same builder, on the same image and with the same
-// labels, has the image it had then: tools do not all write the same bytes twice, and one source is one image.
-func (s *supervisor) freeze(ctx context.Context, repository, base *remote.Repository, next *staged, build runtimecontract.Build) (digest.Digest, error) {
-	_, pinned, _ := strings.Cut(os.Getenv(runtimecontract.BaseImageEnv), "@")
+type baseManifest struct {
+	Arch   string               `json:"arch"`
+	Layers map[string]baseLayer `json:"layers"`
+}
+
+type baseLayer struct {
+	Digest digest.Digest `json:"digest"`
+	DiffID digest.Digest `json:"diffID"`
+	Size   int64         `json:"size"`
+}
+
+// freeze pushes to repository the image of the source directory on the embedded production base layers that next's
+// recipe needs: the shared OS layer, any required runtime addon layers, then what installs added to Dependencies, then
+// the rest of the source directory. An overlay frozen before by the same builder, on the same base layers and with the
+// same labels, keeps the image digest it had then.
+func (s *supervisor) freeze(ctx context.Context, repository *remote.Repository, next *staged, build runtimecontract.Build) (digest.Digest, error) {
+	basesDir := cmp.Or(os.Getenv(basesDirEnv), "/usr/share/holon/bases")
+	var bases baseManifest
+	data, err := os.ReadFile(filepath.Join(basesDir, "manifest.json"))
+	if err == nil {
+		err = json.Unmarshal(data, &bases)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read embedded bases: %w", err)
+	}
+	if bases.Arch != runtime.GOARCH {
+		return "", fmt.Errorf("embedded bases arch %q does not match %q", bases.Arch, runtime.GOARCH)
+	}
+	baseNames := append([]string{"os"}, next.steps.Runtimes...)
+	baseDigests := make([]digest.Digest, len(baseNames))
+	for i, name := range baseNames {
+		bl, ok := bases.Layers[name]
+		if !ok || !protocol.ValidDigest(bl.Digest.String()) || !protocol.ValidDigest(bl.DiffID.String()) || bl.Size <= 0 {
+			return "", fmt.Errorf("embedded base layer %q missing or invalid", name)
+		}
+		baseDigests[i] = bl.Digest
+	}
 	labels := build.Freeze.Labels
-	asked, _ := json.Marshal([]any{next.overlay.Digest, build.Page, pinned, runtime.GOARCH, labels, builder})
+	asked, _ := json.Marshal([]any{next.overlay.Digest, build.Page, baseDigests, runtime.GOARCH, labels, builder})
 	memo := "holon-frozen-" + digest.FromBytes(asked).Encoded()
 	if before, err := repository.Resolve(ctx, memo); err == nil {
 		return before.Digest, nil
 	} else if !errors.Is(err, errdef.ErrNotFound) {
 		return "", err
 	}
-	var manifest ocispec.Manifest
-	var image ocispec.Image
-	var own oras.FetchBytesOptions
-	own.TargetPlatform = &ocispec.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}
-	described, document, err := oras.FetchBytes(ctx, base, pinned, own)
-	if err == nil {
-		err = json.Unmarshal(document, &manifest)
+	manifest := ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest}
+	image := ocispec.Image{
+		Platform: ocispec.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH},
+		Config: ocispec.ImageConfig{
+			User:       "10001:10001",
+			Env:        []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "NODE_ENV=production", "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1"},
+			Entrypoint: slices.Concat([]string{"tini", "-g", "--"}, next.steps.Start),
+			WorkingDir: s.root,
+			Labels:     maps.Clone(labels),
+		},
+		RootFS: ocispec.RootFS{Type: "layers"},
 	}
-	if err == nil {
-		document, err = content.FetchAll(ctx, base, manifest.Config)
-	}
-	if err == nil {
-		err = json.Unmarshal(document, &image)
-	}
-	if err != nil {
-		return "", fmt.Errorf("read the runtime image: %w", err)
-	}
-	for _, layer := range manifest.Layers {
-		if err := repository.Mount(ctx, layer, base.Reference.Repository, nil); err != nil {
+	for _, name := range baseNames {
+		bl := bases.Layers[name]
+		desc := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayerZstd, Digest: bl.Digest, Size: bl.Size}
+		held, err := repository.Exists(ctx, desc)
+		if err != nil {
 			return "", err
 		}
+		if !held {
+			file, err := os.Open(filepath.Join(basesDir, "blobs", "sha256", bl.Digest.Encoded()))
+			if err != nil {
+				return "", err
+			}
+			err = repository.Push(ctx, desc, file)
+			_ = file.Close()
+			if err != nil {
+				return "", err
+			}
+		}
+		manifest.Layers = append(manifest.Layers, desc)
+		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, bl.DiffID)
+		image.History = append(image.History, ocispec.History{CreatedBy: "holon runtime " + name})
 	}
-	kept := slices.Concat(s.seeded, next.steps.Dependencies)
-	for _, upper := range []bool{false, true} {
+	kept := next.steps.Dependencies
+	passes := []bool{true}
+	if len(kept) > 0 {
+		passes = []bool{false, true}
+	}
+	for _, upper := range passes {
 		var diffID digest.Digest
 		layer, err := s.push(ctx, repository, ocispec.MediaTypeImageLayerZstd, func(w io.Writer) (err error) {
 			diffID, err = s.layer(w, kept, upper)
@@ -634,23 +681,15 @@ func (s *supervisor) freeze(ctx context.Context, repository, base *remote.Reposi
 			return "", err
 		}
 		manifest.Layers, image.RootFS.DiffIDs = append(manifest.Layers, layer), append(image.RootFS.DiffIDs, diffID)
-		if len(image.History) != 0 {
-			image.History = append(image.History, ocispec.History{CreatedBy: frozenBy})
-		}
+		image.History = append(image.History, ocispec.History{CreatedBy: frozenBy})
 	}
-	if image.Config.Labels == nil {
-		image.Config.Labels = map[string]string{}
-	}
-	maps.Copy(image.Config.Labels, labels)
-	// The runtime image's entrypoint is its init, under which the app starts, and its environment is the app's.
-	image.Config.Entrypoint, image.Config.Cmd, image.Config.WorkingDir = slices.Concat(image.Config.Entrypoint, next.steps.Start), nil, s.root
-	if manifest.Config, err = s.push(ctx, repository, manifest.Config.MediaType, func(w io.Writer) error {
+	if manifest.Config, err = s.push(ctx, repository, ocispec.MediaTypeImageConfig, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(image)
 	}); err != nil {
 		return "", err
 	}
-	document, _ = json.Marshal(manifest)
-	pushed, err := oras.TagBytes(ctx, repository, described.MediaType, document, memo)
+	document, _ := json.Marshal(manifest)
+	pushed, err := oras.TagBytes(ctx, repository, manifest.MediaType, document, memo)
 	return pushed.Digest, err
 }
 
@@ -674,11 +713,11 @@ func (s *supervisor) push(ctx context.Context, repository *remote.Repository, me
 	return blob, repository.Push(ctx, blob, file)
 }
 
-func (s *supervisor) repository(record runtimecontract.OverlayRecord, name, token string) *remote.Repository {
+func (s *supervisor) repository(record runtimecontract.OverlayRecord, token string) *remote.Repository {
 	base := record.Location()
 	return &remote.Repository{
 		Client:    bearerClient{s.client, token},
-		Reference: registry.Reference{Registry: base.Host, Repository: name},
+		Reference: registry.Reference{Registry: base.Host, Repository: record.Repository},
 		PlainHTTP: base.Scheme == "http",
 	}
 }
@@ -702,54 +741,68 @@ func (s *supervisor) layer(w io.Writer, kept []string, upper bool) (digest.Diges
 	archive := tar.NewWriter(io.MultiWriter(encoder, uncompressed.Hash()))
 	prefix := strings.TrimPrefix(s.root, "/")
 	buffer := make([]byte, 32<<10)
-	err := filepath.WalkDir(s.root, func(file string, entry fs.DirEntry, err error) error {
-		if err != nil {
+	var err error
+	if !upper || len(kept) == 0 {
+		err = archive.WriteHeader(&tar.Header{Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser})
+	}
+	if err == nil {
+		err = filepath.WalkDir(s.root, func(file string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			name, _ := filepath.Rel(s.root, file)
+			top, _, _ := strings.Cut(name, string(filepath.Separator))
+			switch {
+			case name == "." && !upper:
+				return nil
+			case entry.Type() == fs.ModeSocket:
+				return nil
+			case name != "." && strings.HasPrefix(entry.Name(), runtimecontract.WhiteoutPrefix):
+				return fmt.Errorf("disallowed whiteout entry %q", name)
+			case upper == (name == "." || !slices.Contains(kept, top)):
+			case entry.IsDir():
+				return fs.SkipDir
+			default:
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			perm := info.Mode().Perm()
+			header := &tar.Header{Name: path.Join(prefix, name), Mode: int64(perm), Uid: appUser, Gid: appUser}
+			var opened *os.File
+			switch info.Mode().Type() {
+			case fs.ModeDir:
+				header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
+			case fs.ModeSymlink:
+				header.Typeflag = tar.TypeSymlink
+				header.Linkname, err = os.Readlink(file)
+			case fs.ModeNamedPipe:
+				header.Typeflag = tar.TypeFifo
+			case 0:
+				header.Typeflag, header.Size = tar.TypeReg, info.Size()
+				opened, err = os.Open(file)
+				if errors.Is(err, fs.ErrPermission) && os.Chmod(file, perm|0o400) == nil {
+					defer func() { _ = os.Chmod(file, perm) }()
+					opened, err = os.Open(file)
+				}
+			default:
+				err = fmt.Errorf("unsupported entry %q", name)
+			}
+			if opened != nil {
+				defer func() { _ = opened.Close() }()
+			}
+			if err == nil {
+				err = archive.WriteHeader(header)
+			}
+			if err != nil || opened == nil {
+				return err
+			}
+			_, err = io.CopyBuffer(archive, io.LimitReader(opened, header.Size), buffer)
 			return err
-		}
-		name, _ := filepath.Rel(s.root, file)
-		top, _, _ := strings.Cut(name, string(filepath.Separator))
-		switch {
-		case name == "." && !upper:
-			return archive.WriteHeader(&tar.Header{Name: path.Join(prefix, opaque), Typeflag: tar.TypeReg, Uid: appUser, Gid: appUser})
-		case entry.Type() == fs.ModeSocket:
-			return nil
-		case upper == (name == "." || !slices.Contains(kept, top)):
-		case entry.IsDir():
-			return fs.SkipDir
-		default:
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		header := &tar.Header{Name: path.Join(prefix, name), Mode: int64(info.Mode().Perm()), Uid: appUser, Gid: appUser}
-		switch info.Mode().Type() {
-		case fs.ModeDir:
-			header.Typeflag, header.Name = tar.TypeDir, header.Name+"/"
-		case fs.ModeSymlink:
-			header.Typeflag = tar.TypeSymlink
-			header.Linkname, err = os.Readlink(file)
-		case fs.ModeNamedPipe:
-			header.Typeflag = tar.TypeFifo
-		case 0:
-			header.Typeflag, header.Size = tar.TypeReg, info.Size()
-		default:
-			err = fmt.Errorf("unsupported entry %q", name)
-		}
-		if err == nil {
-			err = archive.WriteHeader(header)
-		}
-		if err != nil || header.Typeflag != tar.TypeReg {
-			return err
-		}
-		opened, err := os.Open(file)
-		if err != nil {
-			return err
-		}
-		_, err = io.CopyBuffer(archive, io.LimitReader(opened, header.Size), buffer)
-		return errors.Join(err, opened.Close())
-	})
+		})
+	}
 	err = errors.Join(err, archive.Close(), encoder.Close())
 	return uncompressed.Digest(), err
 }

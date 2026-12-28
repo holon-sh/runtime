@@ -76,6 +76,7 @@ func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
 			Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
 			ModifyResponse: func(response *http.Response) error {
 				if response.StatusCode == http.StatusNotFound {
+					_, _ = io.CopyN(io.Discard, response.Body, 64<<10)
 					return errNoSuchPage
 				}
 				return nil
@@ -144,12 +145,16 @@ func (s *supervisor) readView(w http.ResponseWriter, r *http.Request) bool {
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
 	var call struct {
-		ID     jsontext.Value `json:"id"`
-		Params struct {
+		JSONRPC string         `json:"jsonrpc"`
+		ID      jsontext.Value `json:"id"`
+		Params  struct {
 			URI string `json:"uri"`
 		} `json:"params"`
 	}
-	if err != nil || json.Unmarshal(body, &call) != nil || call.ID == nil {
+	if err != nil || json.Unmarshal(body, &call) != nil || call.JSONRPC != "2.0" || (call.ID.Kind() != '"' && call.ID.Kind() != '0') {
+		return false
+	}
+	if name := r.Header.Get("Mcp-Name"); name != "" && name != call.Params.URI {
 		return false
 	}
 	query, found := strings.CutPrefix(call.Params.URI, viewURI)

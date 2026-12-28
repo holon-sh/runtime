@@ -86,6 +86,9 @@ func remains(group int) string {
 		// and, as the eighteenth, the number of threads.
 		stat := string(data)
 		open, end := strings.IndexByte(stat, '('), strings.LastIndexByte(stat, ')')
+		if open < 0 || end < 0 {
+			continue
+		}
 		if fields := strings.Fields(stat[end+1:]); len(fields) > 17 && fields[2] == fmt.Sprint(group) && (fields[0] != "Z" || fields[17] != "1") {
 			return stat[open+1 : end]
 		}
