@@ -3,12 +3,11 @@ module github.com/holon-sh/runtime
 go 1.27.0
 
 require (
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228080913-326b94fc77b9
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228144602-a5061e807ea6
 	github.com/klauspost/compress v1.20.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
+	golang.org/x/sync v0.22.0
 	golang.org/x/sys v0.51.0
 	oras.land/oras-go/v2 v2.6.2
 )
-
-require golang.org/x/sync v0.22.0 // indirect

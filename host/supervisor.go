@@ -21,7 +21,7 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/opencontainers/go-digest"
+	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2/registry/remote"
 )
 
@@ -67,8 +67,8 @@ type job struct {
 	place  runtimecontract.OverlayRecord
 	token  string
 	reload runtimecontract.Reload
-	// overlay is the overlay that reload names, if it came with the request and not only its name.
-	overlay carried
+	// overlay is the one that reload names, if the request brought it.
+	overlay []byte
 	// build is what a build asks for, and nil for a reload.
 	build *runtimecontract.Build
 	next  *staged
@@ -81,44 +81,6 @@ func (asked *job) why(err error) error {
 		return errEnded
 	}
 	return err
-}
-
-// push has repository hold the overlay that came with asked, if one did. It returns once the registry has taken the
-// request's token and waits for the overlay, with what then tells how that ended.
-func (asked *job) push(ctx context.Context, repository *remote.Repository) (<-chan error, error) {
-	pushed := make(chan error, 1)
-	if len(asked.overlay) == 0 {
-		// The pod fetched the overlay with the token.
-		pushed <- nil
-		return pushed, nil
-	}
-	overlay := &awaited{Reader: bytes.NewReader(asked.overlay), read: make(chan struct{})}
-	go func() { pushed <- repository.Blobs().Push(ctx, asked.next.overlay, overlay) }()
-	select {
-	case <-overlay.read:
-		return pushed, nil
-	case err := <-pushed:
-		// It may have ended well before this looked.
-		pushed <- err
-		return pushed, err
-	case <-time.After(recordLimit):
-		return nil, fmt.Errorf("the registry opened no upload within %s", recordLimit)
-	case <-asked.ctx.Done():
-		return nil, asked.ctx.Err()
-	}
-}
-
-// awaited closes read when it is first read. A push reads what it sends once the registry has opened an upload for it.
-type awaited struct {
-	io.Reader
-
-	once sync.Once
-	read chan struct{}
-}
-
-func (a *awaited) Read(p []byte) (int, error) {
-	a.once.Do(func() { close(a.read) })
-	return a.Reader.Read(p)
 }
 
 type answer struct {
@@ -149,8 +111,6 @@ var (
 	returnLimit = 10 * time.Minute
 	// returnPause is how long the pod waits before it tries again to read what it recorded.
 	returnPause = 5 * time.Second
-	// recordLimit is how long the registry may take to open the upload of a save, and then to record it once its app runs.
-	recordLimit = 30 * time.Second
 )
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
@@ -325,36 +285,28 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
-		// The record names the overlay, so the registry has to hold it by then. It takes it while the app is replaced, and
-		// need not take it to the end for one that does not start. Nothing of the overlay runs before the registry has taken
-		// the token, and the app that runs goes on if it does not.
-		pushing, stop := context.WithCancel(ctx)
-		defer stop()
-		pushed, err := asked.push(pushing, repository)
-		if err != nil {
-			a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
-			break
+		recording, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var pushing errgroup.Group
+		if asked.overlay != nil {
+			pushing.Go(func() error {
+				return repository.Blobs().Push(recording, asked.next.overlay, bytes.NewReader(asked.overlay))
+			})
 		}
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
-		recording, cancel := context.WithTimeout(ctx, recordLimit)
-		select {
-		case err = <-pushed:
-		case <-recording.Done():
-			err = recording.Err()
-		}
+		time.AfterFunc(30*time.Second, cancel)
+		err := pushing.Wait()
 		if err == nil {
 			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
 		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			// Its page goes with it, which a return to the record would replace only if there is one.
 			s.stop()
 		}
-		cancel()
 	}
 	if errors.Is(a.err, errUnusable) {
 		err = a.err
@@ -456,12 +408,6 @@ func (s *supervisor) ask(r *http.Request) answer {
 	}
 	if err == nil && asked.reload.Base != "" && !protocol.ValidDigest(asked.reload.Base) {
 		err = errors.New("base must be the digest of an overlay")
-	}
-	if err == nil && len(asked.overlay) > runtimecontract.MaxReloadOverlay {
-		err = fmt.Errorf("a request can carry an overlay of at most %d KiB", runtimecontract.MaxReloadOverlay>>10)
-	}
-	if err == nil && len(asked.overlay) != 0 && digest.FromBytes(asked.overlay).String() != asked.reload.Source {
-		err = errors.New("the overlay in the request is not the one that source names")
 	}
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}

@@ -316,8 +316,8 @@ func over(source, base string) []byte {
 	return request
 }
 
-// carrying is asked with overlay, whose digest it names.
-func carrying(overlay []byte, asked runtimecontract.Reload) []byte {
+// bringing is asked with overlay, whose digest it names.
+func bringing(overlay []byte, asked runtimecontract.Reload) []byte {
 	asked.Source = digest.FromBytes(overlay).String()
 	request, _ := json.Marshal(runtimecontract.ReloadRequest{Reload: asked, Overlay: overlay})
 	return request
