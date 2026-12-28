@@ -136,6 +136,7 @@ var tools = map[string]string{
 	"fnm": "#!/bin/sh\nln -sfn default .toolchain/current\n",
 	"uv": `#!/bin/sh
 echo "uv $*"
+cat pyproject.toml > /dev/null
 case "$*" in *--locked*) epoch=0;; *) epoch=unset;; esac
 test "${SOURCE_DATE_EPOCH-unset}" = "$epoch" || exit 4
 case $(head -n 1 uv.lock) in '#!'*) sh uv.lock || exit;; esac
@@ -150,6 +151,7 @@ chmod 755 .venv/bin/python
 `,
 	"npm": `#!/bin/sh
 echo "npm $*"
+cat package.json > /dev/null
 case $1 in
 install) mkdir -p node_modules; ! test -f package-lock.json || echo installed >> package-lock.json
 	! test -f page.py || { mkdir -p node_modules/.bin && { echo '#!/usr/bin/env python3'; cat page.py; } > node_modules/.bin/holon-ui-dev && chmod 755 node_modules/.bin/holon-ui-dev; };;
@@ -969,7 +971,7 @@ func TestPageServer(t *testing.T) {
 		registry.ServeHTTP(w, r)
 	}))
 	files := paged(pageServer, app("first"))
-	files["ui/old.ts"], files["hooks/pre-deploy"] = "old", "#!/bin/sh\necho ran >> hooked\n"
+	files["ui/old.ts"], files["ui.go"], files["hooks/pre-deploy"] = "old", "", "#!/bin/sh\necho ran >> hooked\n"
 	var source string
 	post := func(output string) {
 		t.Helper()
@@ -1031,7 +1033,7 @@ func TestPageServer(t *testing.T) {
 	r.post(runtimecontract.ReloadPath, overBase, http.StatusOK, "")
 	recordFails.Store(false)
 	ran(true, true)
-	files["server.go"], files["ui.go"], files["ui/main.ts"] = app("second"), "", "main again"
+	files["server.go"], files["ui.go"], files["ui/main.ts"] = app("second"), "again", "main again"
 	post("go build\nview\n")
 	ran(false, true)
 	if told := r.holds("changes"); told != `/changed {"changed":["generated/holon-ui/index.mjs","ui/main.ts","vite.config.ts"],"removed":["ui/old.ts"]}
@@ -1089,6 +1091,7 @@ func TestViewReads(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	files := paged(pageServer, app("first"))
+	files["ui/main.ts"] = ""
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
 	call := func(ctx context.Context, method, body string) (string, error) {
 		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.address+"/mcp", strings.NewReader(body))
@@ -1188,6 +1191,7 @@ func TestAPageThatIsBuiltWhereItCannotBeServed(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	files := paged("", app("first"))
+	files["ui/main.ts"] = ""
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\nnpm run build\ngo build\n")
 	r.serves("first")
 	files["ui/main.ts"], files["server.go"] = "main", app("second")
@@ -1203,6 +1207,7 @@ if os.path.exists("ui/refused.ts"):
     print("no configuration", flush=True)
     raise SystemExit(3)
 `+pageServer, app("first"))
+	files["ui/main.ts"] = ""
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/"), http.StatusOK, "npm install\ngo build\nview\n")
 	served := r.process("page.pid")
 	// The one that runs refuses this change, and no other starts with it.

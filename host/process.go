@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"golang.org/x/sys/unix"
 )
 
 // stepGrace is how long the processes a step's first one left running have to finish.
@@ -44,6 +46,25 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 		}
 	}
 	return nil
+}
+
+// install runs commands in the project that is there, and notes what they open of it.
+func (s *supervisor) install(ctx context.Context, commands [][]string, output io.Writer) error {
+	watcher, _ := unix.InotifyInit1(unix.IN_CLOEXEC)
+	defer func() { _ = unix.Close(watcher) }()
+	watches := map[string]int{}
+	for name := range s.held.entries {
+		// Linking to a file instead of copying it does not open it, but changes its attributes.
+		watches[name], _ = unix.InotifyAddWatch(watcher, filepath.Join(s.root, name), unix.IN_OPEN|unix.IN_ATTRIB|unix.IN_ONESHOT|unix.IN_DONT_FOLLOW)
+	}
+	err := s.run(ctx, commands, output)
+	for name, watch := range watches {
+		// A watch that fired is gone, and one that could not be set never was there. Nothing shows who follows a link.
+		if _, err := unix.InotifyRmWatch(watcher, uint32(watch)); err != nil || s.held.entries[name].mode.Type() == fs.ModeSymlink {
+			s.held.opened[name] = true
+		}
+	}
+	return err
 }
 
 // finish runs a step, which is all the processes of its group, also those its first one did not wait for: what they

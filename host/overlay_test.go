@@ -115,21 +115,49 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	}
 }
 
-// TestAnInstallFollowsTheLinksAmongItsInputs is of links that a project may hold wherever they point: what one points
-// to in the project decides the install, and otherwise its target alone does.
-func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
+// TestAnInstallIsForTheServersLanguage is of a server in another language where no install opened anything.
+func TestAnInstallIsForTheServersLanguage(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
-	files := source("one", app("linked"), false)
-	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> docs", "-> ../pins.txt", "a"
-	for _, change := range []struct{ name, content, output string }{
-		{"notes", "first", "uv sync\n"},
-		{"notes", "second", ""},
-		{"pins.txt", "b", "uv sync\n"},
-		{".nvmrc", "-> ../../.nvmrc", "uv sync\n"},
+	files := source("", "", true)
+	delete(files, "server.py")
+	files["src/server.ts"] = "no server"
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusInternalServerError, "npm install\n")
+	delete(files, "src/server.ts")
+	files["src/server.py"] = app("one")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
+	r.serves("one")
+}
+
+// TestAnInstallRunsAgainForWhatItOpened is of an install that opens files of the project's own at first, and then fails.
+// Those after it find what it made of them. It runs again if a save changes one of them, or links that point anywhere.
+func TestAnInstallRunsAgainForWhatItOpened(t *testing.T) {
+	const install = "uv sync\n"
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("#!/bin/sh\ntest -f .venv/made || { cat lib/read pins/link > /dev/null; mkdir -p .venv; ln lib/linked .venv/made; exit 1; }\n", app("one"), false)
+	maps.Copy(files, map[string]string{
+		"lib/read": "one", "lib/linked": "one", "lib/other": "one", "notes/other": "one", "pins/link": "-> ../pinned", "pins/other": "one", "pinned": "one",
+		".nvmrc": "-> ../.nvmrc", ".python-version": "-> notes",
+	})
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusInternalServerError, install)
+	for _, next := range []struct{ of, name, content, output string }{
+		{"what failed before", "lib/other", "one", install},
+		{"a file that no install opened", "lib/other", "two", ""},
+		{"a new file where none was opened", "notes/new", "one", ""},
+		{"a file that was opened", "lib/read", "two", install},
+		{"a file that was linked to", "lib/linked", "two", install},
+		{"a new file where one was opened", "lib/new", "one", install},
+		{"a directory in place of a file there", "lib/other/new", "one", install},
+		{"a new file at the top", ".npmrc", "", install},
+		{"what a link points to", "pinned", "two", install},
+		{"a link to elsewhere", ".nvmrc", "-> ../../.nvmrc", install},
+		{"a file in place of a link", "pins/link", "two", install},
 	} {
-		files[change.name] = change.content
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
+		delete(files, filepath.Dir(next.name))
+		files[next.name] = next.content
+		t.Log(next.of)
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, next.output)
 	}
 }
 
@@ -619,7 +647,7 @@ func TestAnInstallSeesTheProjectAlone(t *testing.T) {
 			r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{}), http.StatusOK, "")
 			sees("the next, which goes on from it", "nothing")
 			for _, says := range []string{"two", "three"} {
-				files["server.py"] = app(says)
+				files["uv.lock"] = lock + "# " + says
 				r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
 				sees("a save", test.seen)
 				if client := r.holds("holon/client.py"); client != "server" {
