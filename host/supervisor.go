@@ -347,7 +347,8 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		}
 		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			s.app.Swap(nil).stop()
+			// Its page goes with it, which a return to the record would replace only if there is one.
+			s.stop()
 		}
 		cancel()
 	}

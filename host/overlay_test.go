@@ -304,6 +304,24 @@ func TestAPodKeepsOneBase(t *testing.T) {
 	}
 }
 
+// TestAPageOfASaveThatIsNotRecorded is of a session's first save, which the pod has nothing to replace with.
+func TestAPageOfASaveThatIsNotRecorded(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	first := carrying(overlay(paged(pageServer, app("first"))), runtimecontract.Reload{Page: true, Mount: "/"})
+	r.post(runtimecontract.ReloadPath, first, http.StatusBadGateway, "npm install\ngo build\nview\n")
+	if status, body := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable {
+		t.Errorf("the page of the refused save is still there: %d %s", status, body)
+	}
+}
+
 // TestReloadCarriesItsOverlay is of saves that come with their overlay. The pod runs it from the request, and the registry
 // holds it by the time that the save is recorded and answered.
 func TestReloadCarriesItsOverlay(t *testing.T) {
