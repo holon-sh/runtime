@@ -101,6 +101,8 @@ func (asked *job) push(ctx context.Context, repository *remote.Repository) (<-ch
 		// It may have ended well before this looked.
 		pushed <- err
 		return pushed, err
+	case <-time.After(recordLimit):
+		return nil, fmt.Errorf("the registry opened no upload within %s", recordLimit)
 	case <-asked.ctx.Done():
 		return nil, asked.ctx.Err()
 	}
@@ -147,6 +149,8 @@ var (
 	returnLimit = 10 * time.Minute
 	// returnPause is how long the pod waits before it tries again to read what it recorded.
 	returnPause = 5 * time.Second
+	// recordLimit is how long the registry may take to open the upload of a save, and then to record it once its app runs.
+	recordLimit = 30 * time.Second
 )
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
@@ -336,7 +340,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
-		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
+		recording, cancel := context.WithTimeout(ctx, recordLimit)
 		select {
 		case err = <-pushed:
 		case <-recording.Done():

@@ -304,6 +304,35 @@ func TestAPodKeepsOneBase(t *testing.T) {
 	}
 }
 
+// TestARegistryThatDoesNotAnswerAPush is of a registry that leaves the pod waiting, which other requests then wait for too.
+func TestARegistryThatDoesNotAnswerAPush(t *testing.T) {
+	limit := recordLimit
+	recordLimit = time.Second
+	t.Cleanup(func() { recordLimit = limit })
+	held := map[string][]byte{}
+	var hangs atomic.Bool
+	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+		if hangs.Load() && r.Method == http.MethodPost {
+			<-r.Context().Done()
+			return
+		}
+		registry.ServeHTTP(w, r)
+	}))
+	first, second := overlay(source("one", app("first"), false)), overlay(source("one", app("second"), false))
+	r.post(runtimecontract.ReloadPath, carrying(first, runtimecontract.Reload{}), http.StatusOK, "uv sync\n")
+	pid := r.pid()
+	hangs.Store(true)
+	r.within(10*time.Second, func() {
+		r.post(runtimecontract.ReloadPath, carrying(second, runtimecontract.Reload{}), http.StatusBadGateway, "")
+	})
+	if r.serves("first"); r.pid() != pid {
+		t.Error("a save that the registry did not open an upload for replaced the app")
+	}
+	hangs.Store(false)
+	r.post(runtimecontract.ReloadPath, carrying(second, runtimecontract.Reload{}), http.StatusOK, "")
+	r.serves("second")
+}
+
 // TestAPageOfASaveThatIsNotRecorded is of a session's first save, which the pod has nothing to replace with.
 func TestAPageOfASaveThatIsNotRecorded(t *testing.T) {
 	held := map[string][]byte{}
