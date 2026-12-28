@@ -39,9 +39,9 @@ type tree struct {
 	profile recipe.Profile
 	// entries are the paths the overlay brought, and what it brought there.
 	entries map[string]entry
-	// installed says that the last install there ran to its end, and opened is what it or one before it opened of the
-	// project. An install may find that what one before it made is current without opening again what that is made from.
-	installed bool
+	// installed are the commands of the last install there, if it ran to its end, and opened is what it or one before it
+	// opened of the project. An install may find what one before it made current without opening what that is made from.
+	installed string
 	opened    map[string]bool
 	// left is what a build's install left there, by path, and nil where that is not known.
 	left map[string]trace
@@ -550,10 +550,10 @@ func remove(name string) error {
 	return os.RemoveAll(name)
 }
 
-// current reports whether an install of now would only repeat the last one, which opened nothing that changes. What it
+// current reports whether install would only repeat the last one, which opened nothing that changes to now. What it
 // looked for in vain does not show. It looks at the top of the project, and in the directories where it opened something.
-func (t *tree) current(changes change, now map[string]entry) bool {
-	return t.installed && !slices.ContainsFunc(slices.Concat(changes.Changed, changes.Removed), func(name string) bool {
+func (t *tree) current(install [][]string, changes change, now map[string]entry) bool {
+	return t.installed == fmt.Sprint(install) && !slices.ContainsFunc(slices.Concat(changes.Changed, changes.Removed), func(name string) bool {
 		_, was := t.entries[name]
 		_, is := now[name]
 		if t.opened[name] || was && is || within(name, recipe.Generated) {

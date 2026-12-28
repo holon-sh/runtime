@@ -514,7 +514,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
 	changes, app := since(s.held.entries, next.entries), s.app.Load()
-	due := fresh || !resumed && !s.held.current(changes, next.entries)
+	due := fresh || !resumed && !s.held.current(next.steps.Install, changes, next.entries)
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
 		s.stop()
@@ -549,6 +549,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		if err := s.install(ctx, next.steps.Install, output); err != nil {
 			return err
 		}
+		s.held.installed = fmt.Sprint(next.steps.Install)
 		if next.profile == recipe.Deployment {
 			s.held.left = s.scan()
 		}

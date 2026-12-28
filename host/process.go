@@ -64,7 +64,6 @@ func (s *supervisor) install(ctx context.Context, commands [][]string, output io
 			s.held.opened[name] = true
 		}
 	}
-	s.held.installed = err == nil
 	return err
 }
 

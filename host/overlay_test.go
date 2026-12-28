@@ -115,6 +115,20 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	}
 }
 
+// TestAnInstallIsForTheServersLanguage is of a server in another language where no install opened anything.
+func TestAnInstallIsForTheServersLanguage(t *testing.T) {
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("", "", true)
+	delete(files, "server.py")
+	files["src/server.ts"] = "no server"
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusInternalServerError, "npm install\n")
+	delete(files, "src/server.ts")
+	files["src/server.py"] = app("one")
+	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
+	r.serves("one")
+}
+
 // TestAnInstallRunsAgainForWhatItOpened is of an install that opens files of the project's own at first, and then fails.
 // Those after it find what it made of them. It runs again if a save changes one of them, or links that point anywhere.
 func TestAnInstallRunsAgainForWhatItOpened(t *testing.T) {
