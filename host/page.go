@@ -47,6 +47,8 @@ func (s *supervisor) servePage(ctx context.Context, argv []string, asked runtime
 // startPage starts the page's development server at mount, and waits until it accepts connections from browsers and from
 // the supervisor. The end of what it printed goes to output if it does not come to that.
 func (s *supervisor) startPage(ctx context.Context, argv []string, mount string, output io.Writer) error {
+	// It leaves a view of its own where a build does.
+	s.held.built.entries = nil
 	var said tail
 	control := socket(s.root)
 	_ = os.Remove(control)

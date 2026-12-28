@@ -115,12 +115,12 @@ func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
 	}
 }
 
-// TestAnInstallFollowsTheLinksAmongItsInputs is of links that a project may hold wherever they point: what one points
-// to in the project decides the install, and otherwise its target alone does.
-func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
+// TestAnInstallFollowsTheLinksItReads is of links that a project may hold wherever they point: what one points to in the
+// project decides the install, and so does its target.
+func TestAnInstallFollowsTheLinksItReads(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
-	files := source("one", app("linked"), false)
+	files := source("#!/bin/sh\ncat docs/requirements.txt > /dev/null\n", app("linked"), false)
 	files[".nvmrc"], files[".python-version"], files["docs/requirements.txt"], files["pins.txt"] = "-> ../.nvmrc", "-> docs", "-> ../pins.txt", "a"
 	for _, change := range []struct{ name, content, output string }{
 		{"notes", "first", "uv sync\n"},
@@ -130,6 +130,33 @@ func TestAnInstallFollowsTheLinksAmongItsInputs(t *testing.T) {
 	} {
 		files[change.name] = change.content
 		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, change.output)
+	}
+}
+
+// TestAStepRunsAgainForWhatItReads is of an install that reads files of the project's own, the first time or whenever
+// they are new, and of a page's build. Each runs again if a save changes what it read, and not for anything else.
+func TestAStepRunsAgainForWhatItReads(t *testing.T) {
+	const install, build = "uv sync\nnpm install\n", "npm run build\n"
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
+	files := source("#!/bin/sh\ntest -f .venv/installed || cat lib/read\nmkdir -p .venv && ln -f lib/linked .venv/linked\n", app("one"), true)
+	maps.Copy(files, map[string]string{"lib/read": "one\n", "lib/linked": "one", "lib/other": "one", "notes/other": "one", "ui/page.ts": "one", "ui/other/page.ts": "one"})
+	for _, step := range []struct{ change, name, content, output string }{
+		{"everything", "lib/other", "one", "uv sync\none\nnpm install\n" + build},
+		{"nothing", "lib/other", "one", ""},
+		{"a file that no step read", "lib/other", "two", ""},
+		{"the app", "server.py", app("two"), ""},
+		{"a file that the first install read", "lib/read", "two\n", install + build},
+		{"a file that an install linked to", "lib/linked", "two", install + build},
+		{"a file of the page", "ui/page.ts", "two", build},
+		{"a new file where an install read one", "lib/new", "one", install + build},
+		{"a new file where the build read one", "ui/new.ts", "one", build},
+		{"a new file elsewhere", "notes/new", "one", ""},
+		{"a new file that a tool may look for", ".npmrc", "", install + build},
+	} {
+		files[step.name] = step.content
+		t.Log(step.change)
+		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), true), http.StatusOK, step.output)
 	}
 }
 
@@ -619,7 +646,7 @@ func TestAnInstallSeesTheProjectAlone(t *testing.T) {
 			r.post(runtimecontract.BuildPath, build(save(held, overlay(files)), runtimecontract.Build{}), http.StatusOK, "")
 			sees("the next, which goes on from it", "nothing")
 			for _, says := range []string{"two", "three"} {
-				files["server.py"] = app(says)
+				files["uv.lock"] = lock + "# " + says
 				r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
 				sees("a save", test.seen)
 				if client := r.holds("holon/client.py"); client != "server" {

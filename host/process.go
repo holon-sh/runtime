@@ -3,10 +3,13 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -14,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +26,7 @@ import (
 
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"golang.org/x/sys/unix"
 )
 
 // stepGrace is how long the processes a step's first one left running have to finish.
@@ -43,6 +48,69 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 			return fmt.Errorf("the install or build failed: %w", err)
 		}
 	}
+	return nil
+}
+
+// basis is what a step went by: the entries there were when it last ran to its end, nil if it did not, and the paths among
+// them that it opened, in that run or in one before. A step may find that what it made is current without opening again
+// what it made that from.
+type basis struct {
+	entries map[string]entry
+	opened  map[string]bool
+}
+
+// stands reports whether the step would only repeat its last run if now is what there is, because it never opened what
+// differs. A step also looks for files that are not there, and lists the ones that are. It does that at the top of the
+// project and in the directories where it opened something, so a path that came or went there differs for it too.
+func (b *basis) stands(now map[string]entry) bool {
+	differs := since(b.entries, now)
+	return b.entries != nil && !slices.ContainsFunc(slices.Concat(differs.Changed, differs.Removed), func(name string) bool {
+		_, was := b.entries[name]
+		if _, is := now[name]; !was || !is {
+			for was = false; !was && name != "."; _, was = b.entries[name] {
+				name = filepath.Dir(name)
+			}
+		}
+		return b.opened[name]
+	})
+}
+
+// step runs commands, which find entries in the source directory, and notes what they went by.
+func (s *supervisor) step(ctx context.Context, b *basis, entries map[string]entry, commands [][]string, output io.Writer) error {
+	if b.entries = nil; b.opened == nil {
+		b.opened = map[string]bool{".": true}
+	}
+	watcher, _ := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	defer func() { _ = unix.Close(watcher) }()
+	watched := map[uint32]string{}
+	for name, brought := range entries {
+		// A tool that links to a file instead of copying it does not open it, but that changes the file's attributes.
+		watch, err := unix.InotifyAddWatch(watcher, filepath.Join(s.root, name), unix.IN_OPEN|unix.IN_ATTRIB|unix.IN_ONESHOT|unix.IN_DONT_FOLLOW)
+		watched[uint32(watch)] = name
+		// Nothing shows who reads a link. What cannot be watched counts as opened.
+		b.opened[name] = b.opened[name] || err != nil || brought.mode.Type() == fs.ModeSymlink
+	}
+	if err := s.run(ctx, commands, output); err != nil {
+		return err
+	}
+	events := make([]byte, 64<<10)
+	for {
+		n, err := unix.Read(watcher, events)
+		if n <= 0 || err != nil {
+			break
+		}
+		// https://man7.org/linux/man-pages/man7/inotify.7.html
+		for event := events[:n]; len(event) > 0; event = event[unix.SizeofInotifyEvent+binary.NativeEndian.Uint32(event[12:]):] {
+			names := []string{watched[binary.NativeEndian.Uint32(event)]}
+			if binary.NativeEndian.Uint32(event[4:])&unix.IN_Q_OVERFLOW != 0 {
+				names = slices.Collect(maps.Keys(entries))
+			}
+			for _, name := range names {
+				b.opened[name], b.opened[filepath.Dir(name)] = true, true
+			}
+		}
+	}
+	b.entries = entries
 	return nil
 }
 

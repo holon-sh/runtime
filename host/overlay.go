@@ -39,8 +39,8 @@ type tree struct {
 	profile recipe.Profile
 	// entries are the paths the overlay brought, and what it brought there.
 	entries map[string]entry
-	// installed is the key of the install that last ran to its end there.
-	installed digest.Digest
+	// installed is what the last install there went by, and built what the last build of the page did.
+	installed, built basis
 	// left is what a build's install left there, by path, and nil where that is not known.
 	left map[string]trace
 	// torn says that a step left the directory in no state to go on from.
@@ -80,8 +80,6 @@ type staged struct {
 	base    ocispec.Descriptor
 	profile recipe.Profile
 	steps   recipe.Recipe
-	// install is the key of what the overlay's install produces.
-	install digest.Digest
 }
 
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
@@ -116,10 +114,7 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, a
 			return nil, fault{fmt.Errorf("the source holds %s, which is where the pod keeps its toolchains", name), http.StatusBadRequest}
 		}
 	}
-	if next.steps, err = recipe.Read(root.FS(), next.profile); err == nil {
-		next.install, err = installKey(root.FS(), next.steps)
-	}
-	if err != nil {
+	if next.steps, err = recipe.Read(root.FS(), next.profile); err != nil {
 		return nil, fault{err, http.StatusBadRequest}
 	}
 	return next, nil
@@ -551,23 +546,6 @@ func remove(name string) error {
 		return nil
 	})
 	return os.RemoveAll(name)
-}
-
-// installKey names what steps' install starts from: its commands, and the bytes of the files that decide their result.
-func installKey(source fs.FS, steps recipe.Recipe) (digest.Digest, error) {
-	key := digest.SHA256.Digester()
-	_ = json.NewEncoder(key.Hash()).Encode(steps.Install)
-	for _, name := range steps.Inputs {
-		// A link decides by what it points to in the project, and by its target alone where that is elsewhere.
-		target, linked := fs.ReadLink(source, name)
-		data, err := fs.ReadFile(source, name)
-		if err != nil && linked != nil {
-			return "", err
-		}
-		_, _ = fmt.Fprintf(key.Hash(), "%s\x00%s\x00%d\x00", name, target, len(data))
-		_, _ = key.Hash().Write(data)
-	}
-	return key.Digest(), nil
 }
 
 // empty leaves the source directory holding the seed alone.

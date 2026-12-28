@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -501,8 +502,8 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 }
 
 // prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
-// due: the install when what decides it changed, or cannot be known without installing, then the page's build where
-// asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
+// due: the install and, where asked, the page's build, each unless it would only repeat what it did, then the server's
+// build, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
 // comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
 // seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
 // that starting there would only repeat the install before.
@@ -513,7 +514,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	project, generated := split(next.entries)
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
-	due := fresh || !resumed && (next.steps.Open || next.install != s.held.installed)
+	due := fresh || !resumed && !s.held.installed.stands(project)
 	changes, app := since(s.held.entries, next.entries), s.app.Load()
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
@@ -539,17 +540,16 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 	}
 	if due {
-		s.held = tree{profile: next.profile, entries: project}
+		s.held = tree{profile: next.profile, entries: project, installed: s.held.installed, built: basis{opened: s.held.built.opened}}
 		// The files there are links to the staged ones, whose removal shows as a change of them.
 		for name, brought := range project {
 			if !brought.mode.IsDir() {
 				_ = os.Remove(filepath.Join(next.dir, name))
 			}
 		}
-		if err := s.run(ctx, next.steps.Install, output); err != nil {
+		if err := s.step(ctx, &s.held.installed, project, next.steps.Install, output); err != nil {
 			return err
 		}
-		s.held.installed = next.install
 		if next.profile == recipe.Deployment {
 			s.held.left = s.scan()
 		}
@@ -568,11 +568,12 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if s.app.Load() != nil {
 		return nil
 	}
-	var after [][]string
-	if asked.Page && !s.paged.Load() {
-		after = append(after, next.steps.Build...)
+	if asked.Page && !s.paged.Load() && (resumed || !s.held.built.stands(next.entries)) {
+		if err := s.step(ctx, &s.held.built, next.entries, next.steps.Build, output); err != nil {
+			return err
+		}
 	}
-	after = append(after, next.steps.Compile...)
+	after := slices.Clone(next.steps.Compile)
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
