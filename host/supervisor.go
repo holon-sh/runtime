@@ -432,13 +432,17 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
+	defer func() {
+		if asked.next != nil {
+			_ = remove(asked.next.dir)
+		}
+	}()
 	if asked.place, err = s.standby.claim(r, func(place runtimecontract.OverlayRecord) error {
 		asked.next, err = s.stage(asked.ctx, s.repository(place, place.Repository, asked.token), asked.reload, asked.overlay, profile)
-		return err
+		return cmp.Or(err, asked.ctx.Err())
 	}); err != nil {
 		return answer{err: asked.why(err)}
 	}
-	defer func() { _ = remove(asked.next.dir) }()
 	s.waiting.Add(1)
 	select {
 	case s.asked <- asked:

@@ -1,6 +1,8 @@
 package host
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -79,7 +81,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 		if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
 			return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
 		}
-		return incoming.Overlay, b.commit(cur, incoming, verify)
+		return incoming.Overlay, b.commit(r.Context(), incoming, verify)
 	}
 	<-b.claiming
 	if incoming == nil {
@@ -88,15 +90,22 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 	if !cur.SameBinding(*incoming) {
 		return place, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	}
-	return incoming.Overlay, b.commit(cur, incoming, verify)
+	return incoming.Overlay, b.commit(r.Context(), incoming, verify)
 }
 
-func (b *standby) commit(cur, claim *runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
-	if err := verify(claim.Overlay); err != nil {
+func (b *standby) commit(ctx context.Context, claim *runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
+	if err := cmp.Or(verify(claim.Overlay), ctx.Err()); err != nil {
 		return err
 	}
-	b.latched.CompareAndSwap(cur, claim)
-	return nil
+	for {
+		cur := b.latched.Load()
+		if cur.Overlay.Registry != "" && !cur.SameBinding(*claim) {
+			return fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
+		}
+		if b.latched.CompareAndSwap(cur, claim) {
+			return nil
+		}
+	}
 }
 
 func parseClaimHeader(header http.Header) (*runtimecontract.OverlayClaim, error) {
