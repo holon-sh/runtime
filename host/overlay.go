@@ -74,8 +74,7 @@ type unpacked struct {
 	implied map[string]bool
 	// removed are the paths that the overlay takes away, with all below them, from the one that it lies over.
 	removed map[string]bool
-	// refs keeps a kept base's directory until neither s.base nor any staged overlay refers to it.
-	refs atomic.Int32
+	refs    atomic.Int32
 }
 
 func (u *unpacked) release() {
@@ -87,13 +86,11 @@ func (u *unpacked) release() {
 // staged is the overlay of a save or a build, with the recipe of its project.
 type staged struct {
 	*unpacked
-	// base is the pinned base overlay this save lies over, if any. The entries are those of both.
 	base    *unpacked
 	profile recipe.Profile
 	steps   recipe.Recipe
 }
 
-// discard removes n's staging directory and releases its pin on the base directory.
 func (n *staged) discard() {
 	if n.dir == "" {
 		return
@@ -106,10 +103,6 @@ func (n *staged) discard() {
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
-// stage unpacks the overlay of repository that asked names into a directory of its own beside the source directory, and
-// reads its recipe there. One that lies over a base merges the base's entries in memory and pins the base directory
-// until discard is called, so unchanged base files are not copied. Nothing the app runs from changes and no other
-// request is held up, so an overlay that is refused costs nothing. The caller discards it.
 func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, brought []byte, profile recipe.Profile) (_ *staged, err error) {
 	own, err := s.fetch(ctx, repository, "source", asked.Source, asked.Base != "", brought)
 	if err != nil {
@@ -137,9 +130,6 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, a
 	return next, nil
 }
 
-// complete adds to next what its overlay leaves of the base named, and pins that base until next is discarded. The pod
-// keeps the last base that a save lay over for those to come. A request over another base fetches that one itself, so
-// that none waits for what another fetches.
 func (s *supervisor) complete(ctx context.Context, repository *remote.Repository, next *staged, named string) error {
 	s.basing.RLock()
 	base := s.base
@@ -297,8 +287,6 @@ func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Rea
 	return nil
 }
 
-// merge adds to u what base holds and u neither replaces nor removes. A directory that base does not name comes with
-// what is left in it, and not without.
 func (u *unpacked) merge(base *unpacked) {
 	grown := make(map[string]entry, len(base.entries)+len(u.entries))
 	maps.Copy(grown, u.entries)
@@ -319,8 +307,6 @@ func (u *unpacked) merge(base *unpacked) {
 	}
 }
 
-// overlayFS presents a staged overlay's merged entries as an fs.FS, opening regular files from the overlay and then its
-// base.
 type overlayFS struct {
 	*staged
 	children map[string][]fs.DirEntry
@@ -346,12 +332,10 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 		if !filepath.IsLocal(next) {
 			return "", entry{}, fs.ErrInvalid
 		}
-		if next == "." {
-			cur = "."
-			continue
-		}
 		e, ok := f.entries[next]
 		switch {
+		case next == ".":
+			cur = "."
 		case !ok:
 			return "", entry{}, fs.ErrNotExist
 		case e.mode.Type() == fs.ModeSymlink:
@@ -401,13 +385,15 @@ func (d *overlayDir) Stat() (fs.FileInfo, error) { return d.entryInfo, nil }
 func (d *overlayDir) Read([]byte) (int, error)   { return 0, syscall.EISDIR }
 func (d *overlayDir) Close() error               { return nil }
 func (d *overlayDir) ReadDir(n int) ([]fs.DirEntry, error) {
-	if n > 0 && len(d.entries) == 0 {
+	if n <= 0 {
+		take := d.entries
+		d.entries = nil
+		return take, nil
+	}
+	if len(d.entries) == 0 {
 		return nil, io.EOF
 	}
-	take := d.entries
-	if n > 0 && n < len(take) {
-		take = take[:n]
-	}
+	take := d.entries[:min(n, len(d.entries))]
 	d.entries = d.entries[len(take):]
 	return take, nil
 }
@@ -454,7 +440,6 @@ func (u *unpacked) hides(name string, below entry) bool {
 	return false
 }
 
-// apply makes the source directory hold entries, whose files are staged in next, beside what the app's tools made there.
 func (s *supervisor) apply(next *staged, entries map[string]entry, install bool) error {
 	if err := s.bring(next, entries, install); err != nil {
 		return err
@@ -490,11 +475,6 @@ func (s *supervisor) apply(next *staged, entries map[string]entry, install bool)
 	return nil
 }
 
-// bring puts entries, whose files are staged in next, into the source directory. It looks at what is on disk, because a
-// tool can have changed any of it: what a tool removed, or put something else in the place of, is brought again, and
-// nothing is changed through a link. A file that is there and that the save does not change stays as it is, with what a
-// tool may have written into it, unless exactly asks for the overlay's bytes. An install does: what an earlier one
-// wrote into a lockfile is not the save's.
 func (s *supervisor) bring(next *staged, entries map[string]entry, exactly bool) error {
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		brought, path := entries[name], filepath.Join(s.root, name)
@@ -521,8 +501,7 @@ func (s *supervisor) bring(next *staged, entries map[string]entry, exactly bool)
 		case fs.ModeSymlink:
 			err = os.Symlink(brought.held, path)
 		default:
-			// The staged file stays, for an apply that starts again. Files inherited from the kept base are copied so
-			// the app's tools cannot write through a link into the kept base.
+			// The staged file stays, for an apply that starts again.
 			err = os.Link(filepath.Join(next.dir, name), path)
 			if errors.Is(err, fs.ErrNotExist) && next.base != nil {
 				err = copyFile(filepath.Join(next.base.dir, name), path, brought.mode.Perm())

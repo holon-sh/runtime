@@ -402,8 +402,6 @@ func TestSavesOverDifferentBases(t *testing.T) {
 	cancel()
 	r.wait("one base to be all that is there", func() bool { return len(r.staged()) == 1 })
 
-	// A save over the kept base does not open unchanged base files that the source directory already holds. A pipe in
-	// place of one would block if staging copied the base.
 	pipe := filepath.Join(r.staged()[0], "docs", "0.md")
 	if err := errors.Join(os.Remove(pipe), syscall.Mkfifo(pipe, 0o600)); err != nil {
 		t.Fatal(err)
@@ -414,8 +412,6 @@ func TestSavesOverDifferentBases(t *testing.T) {
 		t.Fatalf("save over kept base blocked on unchanged file: %q", reply)
 	}
 
-	// One that still copies from the kept base when another takes its place gets all of it. Removing the file from the
-	// source directory forces bring to copy it from the kept base, where the pipe makes it wait.
 	if err := os.Remove(filepath.Join(r.root, "docs", "0.md")); err != nil {
 		t.Fatal(err)
 	}
