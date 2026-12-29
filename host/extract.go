@@ -127,7 +127,10 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 				return treeMeta{}, errors.New("plan entry must be a regular file")
 			}
 			data, err := io.ReadAll(io.LimitReader(tr, maxPlanBytes+1))
-			if err != nil || len(data) > maxPlanBytes {
+			if err != nil {
+				return treeMeta{}, fmt.Errorf("read plan entry: %w", err)
+			}
+			if len(data) > maxPlanBytes {
 				return treeMeta{}, errors.New("invalid plan entry")
 			}
 			var plan runtimecontract.SourcePlan
