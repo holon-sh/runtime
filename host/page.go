@@ -28,7 +28,7 @@ func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimec
 	}
 	s.paged.Store(serves)
 	if !serves {
-		s.stop()
+		stop(s.app.Swap(nil), s.page.Swap(nil))
 		return
 	}
 	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {
@@ -79,7 +79,7 @@ func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
 // socket is the path at which the page server of the app in root listens for the supervisor alone.
 func socket(root string) string { return root + ".page.sock" }
 
-// controlClient sends every request to the page server that listens at socket. A server's successor listens at the same
+// controlClient sends every request to the server that listens at socket. A server's successor listens at the same
 // path, so no connection outlives its request.
 func controlClient(socket string) *http.Client {
 	return &http.Client{Transport: &http.Transport{

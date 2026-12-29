@@ -33,10 +33,12 @@ const (
 
 type supervisor struct {
 	root string
-	// client reaches the registry and the children, and control the page server's socket.
-	client, control *http.Client
+	// client reaches the registry and the children, control the page server's socket, and zygoteControl the zygote's.
+	client, control, zygoteControl *http.Client
 	// app is the running app, and page the running development server of its page. Requests are proxied to them.
 	app, page atomic.Pointer[child]
+	zygote    *zygote
+	noZygote  bool
 	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
 	paged atomic.Bool
 	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
@@ -123,7 +125,7 @@ func Run(ctx context.Context) error {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
+	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), zygoteControl: controlClient(zygoteSocket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
 	seeded, err := os.ReadDir(os.Getenv(seedEnv))
 	if err != nil {
 		return err
@@ -157,9 +159,11 @@ func Run(ctx context.Context) error {
 	return err
 }
 
-// stop leaves no child running.
-func (s *supervisor) stop() {
-	stop(s.app.Swap(nil), s.page.Swap(nil))
+// stop leaves no child or zygote running.
+func (s *supervisor) stop(extra ...*child) {
+	s.noZygote = false
+	stop(append(extra, s.app.Swap(nil), s.page.Swap(nil))...)
+	s.stopZygote()
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -530,7 +534,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			stop(s.app.Swap(nil), s.page.Swap(nil), old)
+			s.stop(old)
 			fresh, due = true, true
 		}
 	}

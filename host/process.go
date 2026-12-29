@@ -199,7 +199,7 @@ type child struct {
 	// running is the reload that the app runs, without the hook, and the Mount of what a page server serves. The loop
 	// alone uses it.
 	running runtimecontract.Reload
-	command *exec.Cmd
+	exited  string
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
@@ -231,7 +231,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		}
 		if startApp {
 			start(func(ctx context.Context, w io.Writer) (*child, error) {
-				return s.spawn(ctx, "application", steps.Start, w)
+				return s.spawnApp(ctx, steps.Start, w)
 			}, &app)
 		}
 		if startPage {
@@ -269,28 +269,38 @@ func (s *supervisor) appHandler(target *url.URL) http.Handler {
 	}
 }
 
+func (s *supervisor) startChild(name string, argv []string, stdout, stderr io.Writer, env ...string) (*child, error) {
+	alive, cancel := context.WithCancel(context.Background())
+	command := s.command(alive, argv, env...)
+	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
+	command.WaitDelay = 5 * time.Second
+	passed, err := start(command, stdout, stderr)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("start %s: %w", name, err)
+	}
+	c := &child{name: name, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		_ = command.Wait()
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		passed()
+		c.exited = fmt.Sprint(command.ProcessState)
+		close(c.done)
+	}()
+	return c, nil
+}
+
 func (s *supervisor) spawn(ctx context.Context, name string, argv []string, output io.Writer, env ...string) (*child, error) {
 	address, err := loopbackAddress()
 	if err != nil {
 		return nil, err
 	}
 	host, port, _ := net.SplitHostPort(address)
-	alive, cancel := context.WithCancel(context.Background())
-	command := s.command(alive, argv, append(env, "HOST="+host, "PORT="+port)...)
-	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
-	command.WaitDelay = 5 * time.Second
-	passed, err := start(command, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr))
+	c, err := s.startChild(name, argv, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr), append(env, "HOST="+host, "PORT="+port)...)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("start %s: %w", name, err)
+		return nil, err
 	}
-	c := &child{name: name, address: address, command: command, cancel: cancel, done: make(chan struct{})}
-	go func() {
-		_ = command.Wait()
-		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		passed()
-		close(c.done)
-	}()
+	c.address = address
 	if err := c.accepts(ctx, "tcp", address); err != nil {
 		return nil, err
 	}
@@ -307,7 +317,7 @@ func (c *child) accepts(ctx context.Context, network, address string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return fmt.Errorf("%s exited before ready: %v", c.name, c.command.ProcessState)
+	return fmt.Errorf("%s exited before ready: %s", c.name, c.exited)
 }
 
 // serve has the child answer the requests for slot with handler, until it exits or the loop takes it out of there.
@@ -317,7 +327,7 @@ func (c *child) serve(slot *atomic.Pointer[child], running runtimecontract.Reloa
 	go func() {
 		<-c.done
 		if slot.CompareAndSwap(c, nil) {
-			fmt.Fprintln(os.Stderr, c.name, "exited:", c.command.ProcessState)
+			fmt.Fprintln(os.Stderr, c.name, "exited:", c.exited)
 		}
 	}()
 }
