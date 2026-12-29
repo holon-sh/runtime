@@ -40,13 +40,10 @@ func (s *supervisor) spawnPage(ctx context.Context, argv []string, mount string,
 	control := socket(s.root)
 	_ = os.Remove(control)
 	page, err := s.spawn(ctx, "page server", argv, output, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
-	if err == nil {
-		err = page.accepts(ctx, "unix", control)
-	}
 	if err != nil {
 		return nil, err
 	}
-	return page, nil
+	return page, page.accepts(ctx, "unix", control)
 }
 
 var errNoSuchPage = errors.New("the page server found nothing")
@@ -55,7 +52,7 @@ var errNoSuchPage = errors.New("the page server found nothing")
 // app answers those for which target finds nothing.
 func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		proxy := httputil.ReverseProxy{
+		(&httputil.ReverseProxy{
 			Rewrite:   func(p *httputil.ProxyRequest) { p.SetURL(target) },
 			Transport: s.client.Transport, FlushInterval: -1, ErrorLog: discardLog,
 			ModifyResponse: func(response *http.Response) error {
@@ -71,8 +68,7 @@ func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
 				}
 				http.Error(w, "Page server unavailable", http.StatusBadGateway)
 			},
-		}
-		proxy.ServeHTTP(w, r)
+		}).ServeHTTP(w, r)
 	}
 }
 
@@ -141,31 +137,26 @@ func (s *supervisor) readView(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	reply := viewReply{JSONRPC: "2.0", ID: call.ID}
-	if text, err := s.view(r.Context(), query); err != nil {
+	request, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view", nil)
+	request.URL.RawQuery = query
+	response, err := s.control.Do(request)
+	var text []byte
+	if err == nil {
+		text, err = io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err == nil && response.StatusCode/100 != 2 {
+			err = fmt.Errorf("the page server answered %s: %s", response.Status, text)
+		}
+	}
+	if err != nil {
 		reply.Error = &viewError{Code: internalError, Message: err.Error()}
 	} else {
-		contents := []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: text}}
+		contents := []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: string(text)}}
 		reply.Result = &viewResult{ResultType: "complete", CacheScope: "private", Contents: contents}
 	}
 	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 	_ = json.MarshalWrite(w, reply)
 	return true
-}
-
-// view returns what the page server answers the view's query, which may take as long as nothing changes.
-func (s *supervisor) view(ctx context.Context, query string) (string, error) {
-	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://page/view", nil)
-	request.URL.RawQuery = query
-	response, err := s.control.Do(request)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = response.Body.Close() }()
-	text, err := io.ReadAll(response.Body)
-	if err == nil && response.StatusCode/100 != 2 {
-		err = fmt.Errorf("the page server answered %s: %s", response.Status, text)
-	}
-	return string(text), err
 }
 
 type viewReply struct {

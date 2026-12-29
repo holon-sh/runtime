@@ -19,8 +19,7 @@ func left(t *testing.T) func() int {
 	file := filepath.Join(t.TempDir(), "left")
 	t.Setenv("LEFT", file)
 	return func() int {
-		data, _ := os.ReadFile(file)
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		pid, _ := strconv.Atoi(strings.TrimSpace(at(file)))
 		return pid
 	}
 }
@@ -111,40 +110,28 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 }
 
 func waitOnTerm(mark, wait string) string {
-	return fmt.Sprintf("import os, signal, time\n"+
-		"def _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\n"+
-		"signal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
+	return fmt.Sprintf("import os, signal, time\ndef _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\nsignal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
 }
 
 func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
 	dir, held := t.TempDir(), map[string][]byte{}
 	firstMark, release, appMark, pageMark := filepath.Join(dir, "1"), filepath.Join(dir, "r"), filepath.Join(dir, "a"), filepath.Join(dir, "p")
 	r := run(t, repository(t, held)("session"))
-	goApp := func(main string) []byte {
-		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
+	send := func(main string) []byte {
+		return mounted(save(held, overlay(paged(waitOnTerm(pageMark, appMark)+pageServer, main))), "/chat/")
 	}
-	r.post(runtimecontract.ReloadPath, goApp(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
-	first := r.pid()
-
-	reloaded := make(chan string, 1)
-	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goApp(app("second"))) }()
+	r.post(runtimecontract.ReloadPath, send(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "npm install\ngo build\nview\n")
+	first, reloaded := r.pid(), make(chan string, 1)
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, send(waitOnTerm(appMark, pageMark)+app("second"))) }()
 	r.wait("previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
-	r.serves("second")
-	if !alive(first) {
-		t.Fatal("next app waited for previous app to exit")
-	}
-	select {
-	case early := <-reloaded:
-		t.Fatalf("reload answered early: %s", early)
-	default:
+	r.gets(http.MethodPost, "/", `["second", "app.example", "session.example", "POST", "/"]`)
+	if !alive(first) || len(reloaded) != 0 {
+		t.Fatalf("alive=%v early=%d", alive(first), len(reloaded))
 	}
 	_ = os.WriteFile(release, nil, 0o600)
 	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || alive(first) || at(firstMark) != "c" {
 		t.Fatalf("reload=%q alive=%v mark=%q", reply, alive(first), at(firstMark))
 	}
-
-	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
-	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
 	r.stop()
 	_ = r.exits(4 * time.Second)
 	if at(appMark) != "c" || at(pageMark) != "c" {
@@ -153,69 +140,46 @@ func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
 }
 
 func TestAppAndPageServerStartInParallel(t *testing.T) {
-	pyPaged := func(lock, server, main string) map[string]string {
+	dir, held := t.TempDir(), map[string][]byte{}
+	appUp, pageUp := filepath.Join(dir, "a"), filepath.Join(dir, "p")
+	r := run(t, repository(t, held)("session"))
+	send := func(lock, server, main string) []byte {
 		files := source(lock, main, true)
 		files["vite.config.ts"], files["page.py"] = `import { holon } from "holon-ui/vite";`, server
-		return files
+		return mounted(save(held, overlay(files)), "/chat/")
 	}
-	rendezvous := func(mark, other string) string {
-		return fmt.Sprintf("import os, time\nopen(%q,'w').close()\nwhile not os.path.exists(%q): time.sleep(0.01)\n", mark, other)
+	meet := func(mark, wait string) string {
+		return fmt.Sprintf("import os, time\nopen(%q,'w').close()\nfor _ in range(500):\n if os.path.exists(%q): break\n time.sleep(0.01)\nelse: raise SystemExit(2)\n", mark, wait)
 	}
-	sibling := func(pids, ready string) string {
-		return fmt.Sprintf("import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep','60'])\nprint('sibling',flush=True)\n%s"+
-			"open(%q+'.t','w').write(f'{os.getpid()} {_c.pid}')\nos.replace(%q+'.t',%q)\ntime.sleep(60)\n", ready, pids, pids, pids)
-	}
-	fail := func(pids, msg string) string {
-		return fmt.Sprintf("import os, time\nwhile not os.path.exists(%q): time.sleep(0.01)\nprint(%q,flush=True)\nraise SystemExit(1)\n", pids, msg)
-	}
-	tcpReady := "socket.create_server((os.environ['HOST'],int(os.environ['PORT']))).accept()[0].close()\n"
-	unixReady := "u=socket.socket(socket.AF_UNIX); u.bind(os.environ['HOLON_PAGE_SOCKET']); u.listen(1); u.accept()[0].close()\n"
-
-	dir, held := t.TempDir(), map[string][]byte{}
-	appUp, pageUp := filepath.Join(dir, "app.up"), filepath.Join(dir, "page.up")
-	r := run(t, repository(t, held)("session"))
-
-	first := save(held, overlay(pyPaged("one", rendezvous(pageUp, appUp)+pageServer, rendezvous(appUp, pageUp)+app("first"))))
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if reply := r.ask(ctx, runtimecontract.ReloadPath, mounted(first, "/chat/")); !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("parallel start reload: %s", reply)
-	}
+	r.post(runtimecontract.ReloadPath, send("one", meet(pageUp, appUp)+pageServer, meet(appUp, pageUp)+app("first")), http.StatusOK, "uv sync\nnpm install\n")
 	r.gets(http.MethodGet, "/", "page /chat/ at its own host")
 	r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)
 
+	tcp := "socket.create_server((os.environ['HOST'],int(os.environ['PORT']))).accept()[0].close()\n"
+	unix := "u=socket.socket(socket.AF_UNIX); u.bind(os.environ['HOLON_PAGE_SOCKET']); u.listen(1); u.accept()[0].close()\n"
 	for _, tc := range []struct {
-		name, lock string
-		pageFails  bool
-		ready      string
-		msg, err   string
+		name, lock, ready, err string
+		pageFails              bool
 	}{
-		{"page fails after app starts", "two", true, tcpReady, "page boom", "page server exited before ready"},
-		{"app fails after page starts", "three", false, tcpReady + unixReady, "app boom", "application exited before ready"},
-		{"app fails while page starts", "four", false, "", "app early", "application exited before ready"},
+		{"page fails after app starts", "two", tcp, "page server exited before ready", true},
+		{"app fails after page starts", "three", tcp + unix, "application exited before ready", false},
+		{"app fails while page starts", "four", "", "application exited before ready", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pids := filepath.Join(t.TempDir(), "pids")
-			pageScript, appScript := sibling(pids, tc.ready), fail(pids, tc.msg)
+			pageScript := fmt.Sprintf("import os, socket, subprocess, time\n_c=subprocess.Popen(['sleep','60'])\nprint('sibling',flush=True)\n%sopen(%q+'.t','w').write(f'{os.getpid()} {_c.pid}')\nos.replace(%q+'.t',%q)\ntime.sleep(60)\n", tc.ready, pids, pids, pids)
+			appScript := fmt.Sprintf("import os, time\nwhile not os.path.exists(%q): time.sleep(0.01)\nprint('boom',flush=True)\nraise SystemExit(1)\n", pids)
 			if tc.pageFails {
 				pageScript, appScript = appScript, pageScript
 			}
-			var reply runtimecontract.BuildReply
 			r.within(15*time.Second, func() {
-				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, pageScript, appScript))), "/chat/"), http.StatusInternalServerError, "uv sync\nnpm install\n"+tc.msg+"\n")
-			})
-			if !strings.Contains(reply.Error, tc.err) {
-				t.Fatalf("reply %+v", reply)
-			}
-			data, _ := os.ReadFile(pids)
-			fields := strings.Fields(string(data))
-			if len(fields) != 2 {
-				t.Fatalf("missing sibling pids: %q", data)
-			}
-			for _, field := range fields {
-				if pid, _ := strconv.Atoi(field); pid == 0 || alive(pid) {
-					t.Fatalf("sibling process %d leaked", pid)
+				if reply := r.post(runtimecontract.ReloadPath, send(tc.lock, pageScript, appScript), http.StatusInternalServerError, "uv sync\nnpm install\nboom\n"); !strings.Contains(reply.Error, tc.err) {
+					t.Fatalf("reply %+v", reply)
 				}
+			})
+			var p0, p1 int
+			if n, _ := fmt.Sscanf(at(pids), "%d %d", &p0, &p1); n != 2 || p0 == 0 || p1 == 0 || alive(p0) || alive(p1) {
+				t.Fatalf("sibling pids=%q alive=(%v,%v)", at(pids), alive(p0), alive(p1))
 			}
 			r.gets(http.MethodGet, "/", "page /chat/ at its own host")
 			r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)

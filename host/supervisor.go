@@ -283,20 +283,27 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
-		pushed := make(chan error, 1)
-		go func() { pushed <- asked.push(ctx, repository) }()
+		var pushErr error
+		var pushing sync.WaitGroup
+		if asked.overlay != nil {
+			pushing.Go(func() {
+				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				pushErr = repository.Blobs().Push(ctx, asked.next.overlay, bytes.NewReader(asked.overlay))
+			})
+		}
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
+		pushing.Wait()
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := <-pushed
-		if err == nil {
-			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
+		if pushErr == nil {
+			pushErr = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
-		if err != nil {
-			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
+		if pushErr != nil {
+			a.err, runs = fault{fmt.Errorf("record the save: %w", pushErr), http.StatusBadGateway}, false
 			stop(s.app.Swap(nil))
 		}
 		cancel()
@@ -309,36 +316,29 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	return runs, err
 }
 
-// push gives the registry the overlay that the request brought, if any.
-func (j *job) push(ctx context.Context, repository *remote.Repository) error {
-	if j.overlay == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return repository.Blobs().Push(ctx, j.next.overlay, bytes.NewReader(j.overlay))
-}
-
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
+	mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
+	switch {
+	case r.Method != http.MethodPost:
 		find := s.app.Load
-		mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
 		if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			find = s.front
 		}
-		if !mcp || r.Method != http.MethodPost || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
-			s.forward(w, r, find)
+		s.forward(w, r, find)
+	case r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath:
+		if !mcp || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
+			s.forward(w, r, s.app.Load)
 		}
-		return
+	default:
+		a := s.ask(r)
+		if a.err != nil {
+			a.reply.Error = a.err.Error()
+		}
+		data, _ := json.Marshal(a.reply)
+		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+		w.WriteHeader(status(a.err))
+		_, _ = w.Write(data)
 	}
-	a := s.ask(r)
-	if a.err != nil {
-		a.reply.Error = a.err.Error()
-	}
-	data, _ := json.Marshal(a.reply)
-	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.WriteHeader(status(a.err))
-	_, _ = w.Write(data)
 }
 
 // front returns the running child that serves the page.
@@ -448,11 +448,11 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 	defer stop(old)
 	asked.Hook = false
 	if err == nil {
-		if app := s.app.Load(); app != nil {
+		app := s.app.Load()
+		if app != nil {
 			app.running = asked
-		} else {
-			err = s.launch(ctx, asked, next.steps, true, &output)
 		}
+		err = s.launch(ctx, asked, next.steps, app == nil, &output)
 	}
 	if err != nil {
 		stop(s.app.Swap(nil))
@@ -467,14 +467,15 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	var output tail
 	old, err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
 	stop(old)
-	if err == nil && asked.Freeze != nil {
-		err = s.run(ctx, next.steps.Prune, &output)
-	}
 	if err != nil {
 		reply.Output = output.String()
 		return err
 	}
 	if asked.Freeze != nil {
+		if err := s.run(ctx, next.steps.Prune, &output); err != nil {
+			reply.Output = output.String()
+			return err
+		}
 		image, err := s.freeze(ctx, repository, base, next, asked)
 		if err != nil {
 			return fault{fmt.Errorf("freeze the app: %w", err), http.StatusBadGateway}
@@ -485,14 +486,13 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 		var stdout bytes.Buffer
 		var stderr tail
 		err := s.finish(ctx, asked.Run, &stdout, &stderr)
-		failed, exited := errors.AsType[*exec.ExitError](err)
-		if err != nil && !exited {
+		if failed, exited := errors.AsType[*exec.ExitError](err); exited {
+			reply.Ran = &runtimecontract.Ran{ExitCode: failed.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
+		} else if err != nil {
 			s.held.torn = true
 			return fmt.Errorf("the run command: %w", err)
-		}
-		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
-		if exited {
-			reply.Ran.ExitCode = failed.ExitCode()
+		} else {
+			reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
 		}
 	}
 	return nil
@@ -518,10 +518,10 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		s.stop()
 	} else if asked.Hook {
 		stop(s.app.Swap(nil))
-	} else if !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		if old = s.app.Swap(nil); old != nil {
-			old.cancel()
-		}
+	} else if app != nil && (!s.paged.Load() || app.running.Mount != asked.Mount || !changes.within(next.steps.Page)) {
+		old = app
+		s.app.Store(nil)
+		old.cancel()
 	}
 	if !fresh && !resumed {
 		entries := next.entries
@@ -565,6 +565,9 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	s.held.entries = next.entries
 	_ = remove(next.dir)
 	s.syncPage(ctx, next.steps.Serve, asked, changes)
+	if s.app.Load() != nil {
+		return old, nil
+	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
 		after = append(after, next.steps.Build...)
@@ -573,13 +576,10 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	if s.app.Load() != nil || len(after) != 0 {
+	if len(after) != 0 {
 		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
 			return old, err
 		}
-	}
-	if s.app.Load() != nil {
-		return old, nil
 	}
 	return old, s.run(ctx, after, output)
 }
