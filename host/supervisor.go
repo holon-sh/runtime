@@ -358,7 +358,11 @@ func (s *Supervisor) setBusy(busy, restarting bool) {
 // settle ends the actor's turn and returns what closes when the app exits. If it already has, requests go on waiting.
 func (s *Supervisor) settle() <-chan struct{} {
 	app := s.actor.app
-	s.setBusy(app != nil && !app.Alive(), false)
+	s.updateSnapshot(func(next *RouterSnapshot) bool {
+		changed := next.Restarting
+		s.actorBusy, next.Restarting = app != nil && !app.Alive(), false
+		return changed
+	})
 	if app == nil {
 		return nil
 	}
