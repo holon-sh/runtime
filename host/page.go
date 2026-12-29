@@ -7,65 +7,46 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/holon-sh/runtime/pkg/reaper"
 )
 
-const pageTellTimeout = 2 * time.Second
+const (
+	pageBaseEnv      = "HOLON_PAGE_BASE"
+	pageSocketEnv    = "HOLON_PAGE_SOCKET"
+	pageTellTimeout  = 2 * time.Second
+	maxViewBodyBytes = 4 << 20
+)
 
-func pagePreserveSet(members []string) map[string]bool {
-	out := map[string]bool{
-		"node_modules": true,
-		"dist":         true,
-	}
-	for _, m := range members {
-		m = strings.Trim(strings.TrimSpace(m), "/")
-		if m != "" && m != "." {
-			out[m+"/node_modules"] = true
-		}
-	}
-	return out
+var pagePreserve = map[string]bool{
+	"node_modules": true,
+	"dist":         true,
+	".gen":         true,
+	envReadyMarker: true,
+	envLocalMarker: true,
 }
 
-// PageController talks to the running page development server over its Unix control socket.
-type PageController struct {
-	baseCtx    context.Context
-	socketPath string
-	client     *http.Client
-}
-
-func newPageController(baseCtx context.Context, socketPath string) *PageController {
-	return &PageController{
-		baseCtx:    baseCtx,
-		socketPath: socketPath,
-		client: &http.Client{
-			Transport: &http.Transport{
-				DisableKeepAlives: true,
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return new(net.Dialer).DialContext(ctx, "unix", socketPath)
-				},
+func newUnixClient(socketPath string) *http.Client {
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socketPath)
 			},
 		},
 	}
 }
 
-type pageChangePayload struct {
-	Changed []string `json:"changed"`
-	Removed []string `json:"removed"`
-}
-
-// Tell notifies the page development server of modified and removed files using
-// a supervisor-owned 2-second timeout context so caller cancellation cannot
-// disturb or kill the page server.
-func (c *PageController) Tell(changed, removed []string) error {
+func tellPage(baseCtx context.Context, client *http.Client, changed, removed []string) error {
 	if len(changed) == 0 && len(removed) == 0 {
 		return nil
 	}
@@ -75,21 +56,18 @@ func (c *PageController) Tell(changed, removed []string) error {
 	if removed == nil {
 		removed = []string{}
 	}
-	body, err := json.Marshal(pageChangePayload{Changed: changed, Removed: removed})
-	if err != nil {
-		return err
-	}
-
-	ctx, cancel := context.WithTimeout(c.baseCtx, pageTellTimeout)
+	body, _ := json.Marshal(struct {
+		Changed []string `json:"changed"`
+		Removed []string `json:"removed"`
+	}{Changed: changed, Removed: removed})
+	ctx, cancel := context.WithTimeout(baseCtx, pageTellTimeout)
 	defer cancel()
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://page/changed", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-
-	resp, err := c.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -101,122 +79,122 @@ func (c *PageController) Tell(changed, removed []string) error {
 	return nil
 }
 
-func (s *Supervisor) startPage(
-	ctx context.Context,
-	argv []string,
-	mount string,
-	baseEnv []string,
-	output *outputTail,
-) (*Service, error) {
-	if err := os.Remove(s.pageSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("remove stale page socket: %w", err)
+// readView intercepts MCP resources/read calls for ui://page?<query> and relays
+// them over holon-ui-dev's private Unix control socket.
+func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
+	if page == nil || !page.Alive() || page.PageClient == nil || r.Method != http.MethodPost || r.ContentLength > maxViewBodyBytes {
+		return false
+	}
+	if r.URL.Path != protocol.MCPPath && !strings.HasPrefix(r.URL.Path, protocol.MCPPathPrefix) {
+		return false
+	}
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get(protocol.HeaderContentType)); mt != protocol.MIMEApplicationJSON {
+		return false
+	}
+	if vals := r.Header.Values("Mcp-Method"); len(vals) > 1 || (len(vals) == 1 && vals[0] != "resources/read") {
+		return false
 	}
 
-	addr, err := loopbackAddress()
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxViewBodyBytes+1))
+	if err != nil || len(body) > maxViewBodyBytes {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
+		return false
+	}
+	var call struct {
+		ID     json.RawMessage      `json:"id"`
+		Method string               `json:"method"`
+		Params struct{ URI string } `json:"params"`
+	}
+	id := bytes.TrimSpace(call.ID)
+	if json.Unmarshal(body, &call) == nil {
+		id = bytes.TrimSpace(call.ID)
+	}
+	rawQuery, ok := strings.CutPrefix(call.Params.URI, "ui://page?")
+	if call.Method != "resources/read" || !ok || len(id) == 0 || bytes.Equal(id, []byte("null")) {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		return false
+	}
+
+	qvals, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return nil, fmt.Errorf("allocate page port: %w", err)
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32602, "message": "invalid view query"}})
+		return true
 	}
-	host, port, _ := net.SplitHostPort(addr)
-
-	pageEnv := setEnvMap(baseEnv, map[string]string{
-		"HOST":                        host,
-		"PORT":                        port,
-		"PWD":                         s.pageDir,
-		"TMPDIR":                      s.tmpDir,
-		"HOME":                        s.homeDir,
-		runtimecontract.PageBaseEnv:   mount,
-		runtimecontract.PageSocketEnv: s.pageSocket,
-	}, nil)
-	pageEnv = prependPath(pageEnv, filepath.Join(s.pageDir, "node_modules", ".bin"))
-
-	var startBuf outputTail
-	outCap := &startupCapture{capture: &startBuf, passthrough: os.Stdout}
-	errCap := &startupCapture{capture: &startBuf, passthrough: os.Stderr}
-
-	proc, err := reaper.StartProcess(s.ctx, s.cfg.ReaperExe, s.pageDir, resolveArgv(s.pageDir, argv), pageEnv, outCap, errCap, s.cfg.StopGrace)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view?"+qvals.Encode(), nil)
+	var resp *http.Response
+	if err == nil {
+		resp, err = page.PageClient.Do(req)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("start page server: %w", err)
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32603, "message": "page view unavailable"}})
+		return true
 	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32603, "message": "page view unavailable"}})
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"result": map[string]any{
+			"resultType": "complete",
+			"ttlMs":      0,
+			"cacheScope": "private",
+			"contents":   []map[string]string{{"uri": call.Params.URI, "mimeType": protocol.MIMEApplicationJSON, "text": string(data)}},
+		},
+	})
+	return true
+}
 
-	readyErr := waitReady(ctx, "tcp", addr, proc.Done())
-	if readyErr == nil {
-		readyErr = waitReady(ctx, "unix", s.pageSocket, proc.Done())
+func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, argv []string, mount string, baseEnv []string, output *outputTail) (*Service, error) {
+	_ = os.Remove(socketPath)
+	pageEnv := prependPath(setEnvMap(baseEnv, map[string]string{
+		pageBaseEnv: mount, pageSocketEnv: socketPath,
+	}, nil), filepath.Join(workDir, "node_modules", ".bin"))
+	proc, addr, err := s.spawnService(ctx, workDir, "", argv, pageEnv, socketPath, output)
+	if err != nil {
+		_ = os.Remove(socketPath)
+		return nil, fmt.Errorf("page server: %w", err)
 	}
-	if readyErr != nil {
-		_ = proc.Stop()
-		outCap.detach()
-		errCap.detach()
-		_, _ = io.WriteString(output, startBuf.String())
-		return nil, fmt.Errorf("page server exited before ready: %w", readyErr)
-	}
-	outCap.detach()
-	errCap.detach()
-
-	svc := &Service{
-		Name:  "page",
-		Addr:  addr,
-		Mount: mount,
-		Proc:  proc,
-	}
+	svc := &Service{Name: "page", Addr: addr, Mount: mount, WorkDir: workDir, Socket: socketPath, PageClient: newUnixClient(socketPath), Proc: proc}
 	svc.alive.Store(true)
 	return svc, nil
 }
 
-func pageBinaryExists(pageDir, cmd string) bool {
-	if strings.ContainsRune(cmd, '/') && !filepath.IsAbs(cmd) {
-		_, err := os.Stat(filepath.Join(pageDir, filepath.FromSlash(cmd)))
-		return err == nil
-	}
-	return true
-}
-
-func partitionTouched(touched []string, tree runtimecontract.TreeManifest) (changed, removed []string) {
-	for _, p := range touched {
-		_, inFiles := tree.Files[p]
-		_, inGen := tree.Generated[p]
-		if inFiles || inGen {
-			changed = append(changed, p)
-		} else {
-			removed = append(removed, p)
-		}
-	}
-	return changed, removed
-}
-
-// syncDistMCP materializes real regular files from <pageDir>/dist/mcp into
-// <genDir>/dist/mcp (without escaping symlinks) so both Go //go:embed and
-// sdk-go os.OpenRoot("dist") can read mcp/index.html inside genDir.
+// syncDistMCP copies regular files from <pageDir>/dist/mcp into <genDir>/dist/mcp
+// (never escaping symlinks) so Go //go:embed and sdk-go os.OpenRoot("dist") both work.
 func syncDistMCP(pageDir, genDir string) error {
 	if pageDir == "" || genDir == "" {
 		return nil
 	}
-	srcDir := filepath.Join(pageDir, "dist", "mcp")
-	dstDir := filepath.Join(genDir, "dist", "mcp")
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+	entries, err := os.ReadDir(filepath.Join(pageDir, "dist", "mcp"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	dstDir := filepath.Join(genDir, "dist", "mcp")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
 	for _, ent := range entries {
 		if !ent.Type().IsRegular() {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(srcDir, ent.Name()))
+		data, err := os.ReadFile(filepath.Join(pageDir, "dist", "mcp", ent.Name()))
 		if err != nil {
 			return err
 		}
-		dstFile := filepath.Join(dstDir, ent.Name())
-		tmpFile := dstFile + ".tmp"
-		if err := os.WriteFile(tmpFile, data, 0o644); err != nil {
+		dst := filepath.Join(dstDir, ent.Name())
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
 			return err
 		}
-		if err := os.Rename(tmpFile, dstFile); err != nil {
-			_ = os.Remove(tmpFile)
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 	}

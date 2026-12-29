@@ -62,7 +62,7 @@ USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini-static", "-s", "-g", "--"]
 
 FROM os-base AS dev-node-base
-RUN install -d -o 10001 -g 10001 -m 0755 /app/home /app/tmp /app/cache
+RUN install -d -o 10001 -g 10001 -m 0755 /app/home /app/tmp /app/cache /app/.cache
 COPY --from=node24 /usr/local/bin/node /usr/local/bin/node
 COPY --from=node24 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
@@ -79,6 +79,11 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/python \
     uv python install --compile-bytecode 3.13 3.14 3.15 \
  && ln -sf /usr/local/bin/python3.14 /usr/local/bin/python3 \
  && ln -sf /usr/local/bin/python3.14 /usr/local/bin/python \
+ && for v in 3.13 3.14 3.15; do \
+      mkdir -p "/opt/holon/py/${v}" \
+      && ln -sf "/usr/local/bin/python${v}" "/opt/holon/py/${v}/python3" \
+      && ln -sf "/usr/local/bin/python${v}" "/opt/holon/py/${v}/python${v}"; \
+    done \
  && PYC_INVALIDATION_MODE=CHECKED_HASH uv venv /opt/holon/tools/mypy --python /usr/local/bin/python3.14 \
  && PYC_INVALIDATION_MODE=CHECKED_HASH uv pip install --python /opt/holon/tools/mypy/bin/python --compile-bytecode mypy==2.5.0 \
  && ln -s /opt/holon/tools/mypy/bin/mypy /usr/local/bin/mypy \
@@ -88,8 +93,9 @@ COPY --from=build-go /out/holon-mcp-runtime /holon-mcp-runtime
 ENV HOLON_ROOT=/app \
     HOME=/app/home \
     TMPDIR=/app/tmp \
+    NODE_COMPILE_CACHE=/app/.cache/node-compile-cache \
     UV_CACHE_DIR=/app/cache/uv \
-    UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-system \
     UV_PYTHON_DOWNLOADS=never \
     UV_COMPILE_BYTECODE=1 \
     PYC_INVALIDATION_MODE=CHECKED_HASH \
@@ -99,10 +105,11 @@ ENV HOLON_ROOT=/app \
     npm_config_audit=false \
     npm_config_fund=false \
     npm_config_update_notifier=false \
-    PATH=/usr/local/bin:/usr/bin:/bin
-RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/tmp \
+    PATH=/opt/holon/py/3.14:/opt/holon/py/3.13:/opt/holon/py/3.15:/usr/local/bin:/usr/bin:/bin
+RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp \
     ln -s /holon-mcp-runtime /holon-runtime \
  && node --version \
+ && case "$(node -p 'require("node:module").getCompileCacheDir()')" in /app/.cache/node-compile-cache/*) ;; *) exit 1 ;; esac \
  && npm --version \
  && pnpm --version \
  && uv --version \
@@ -111,6 +118,7 @@ RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/tmp \
  && python3.15 --version \
  && test "$(python3 --version)" = "$(python3.14 --version)" \
  && test "$(python --version)" = "$(python3.14 --version)" \
+ && test "$(uv python find --show-version | cut -d. -f1-2)" = "3.14" \
  && mypy --version \
  && test -d /app/home \
  && test -d /app/tmp \
@@ -131,6 +139,7 @@ COPY --from=build-go /out/holon-mcp-runtime /holon-mcp-runtime
 ENV HOLON_ROOT=/app \
     HOME=/app/home \
     TMPDIR=/app/tmp \
+    NODE_COMPILE_CACHE=/app/.cache/node-compile-cache \
     GOPATH=/app/cache/go \
     GOMODCACHE=/app/cache/go/pkg/mod \
     GOCACHE=/app/cache/go-build \
@@ -143,11 +152,12 @@ ENV HOLON_ROOT=/app \
     npm_config_fund=false \
     npm_config_update_notifier=false \
     PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
-RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/tmp \
+RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp \
     ln -s /holon-mcp-runtime /holon-runtime \
  && test "$(GOARCH=amd64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
  && test "$(GOARCH=arm64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
  && node --version \
+ && case "$(node -p 'require("node:module").getCompileCacheDir()')" in /app/.cache/node-compile-cache/*) ;; *) exit 1 ;; esac \
  && npm --version \
  && pnpm --version \
  && test -d /app/home \

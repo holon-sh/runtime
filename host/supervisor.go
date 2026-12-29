@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -26,52 +28,36 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/holon-sh/runtime/pkg/cas"
-	"github.com/holon-sh/runtime/pkg/env"
-	"github.com/holon-sh/runtime/pkg/reaper"
 )
 
 const (
-	legacyReloadDirEnv = "HOLON_RELOAD_DIR"
-	defaultRootDir     = "/app"
-	defaultStepGrace   = 5 * time.Second
-	defaultStopGrace   = 5 * time.Second
-	outputTailBytes    = 16 << 10
-	restoreTimeout     = 10 * time.Minute
+	defaultRootDir   = "/app"
+	defaultStepGrace = 5 * time.Second
+	defaultStopGrace = 5 * time.Second
+	pageDrainWait    = 50 * time.Millisecond
+	outputTailBytes  = 16 << 10
+	restoreTimeout   = 10 * time.Minute
 )
 
-// Config configures a Supervisor instance.
 type Config struct {
-	RootDir        string
-	ListenAddr     string
-	CheckpointFile string
-	ReaperExe      string
-	HTTPTransport  http.RoundTripper
-	StepGrace      time.Duration
-	StopGrace      time.Duration
+	RootDir, ListenAddr, CheckpointFile string
+	HTTPTransport                       http.RoundTripper
+	StepGrace, StopGrace                time.Duration
 }
 
-// Service represents a running child process (App or Page) that serves HTTP traffic.
 type Service struct {
-	Name    string
-	Addr    string
-	Mount   string
-	GenDir  string
-	Proc    *reaper.ManagedProcess
-	Handler http.Handler
+	Name, Addr, Mount, WorkDir, Socket string
+	PageClient                         *http.Client
+	Proc                               *child
+	Handler                            http.Handler
 
-	alive atomic.Bool
-
-	mu       sync.Mutex
-	inflight int
-	retired  bool
-	drained  chan struct{}
+	alive   atomic.Bool
+	mu      sync.Mutex
+	retired bool
+	wg      sync.WaitGroup
 }
 
-// Alive reports whether the child process has not yet exited.
-func (svc *Service) Alive() bool {
-	return svc != nil && svc.alive.Load()
-}
+func (svc *Service) Alive() bool { return svc != nil && svc.alive.Load() }
 
 func (svc *Service) acquire() bool {
 	if svc == nil {
@@ -82,392 +68,198 @@ func (svc *Service) acquire() bool {
 	if svc.retired || !svc.alive.Load() {
 		return false
 	}
-	svc.inflight++
+	svc.wg.Add(1)
 	return true
 }
 
-func (svc *Service) release() {
-	svc.mu.Lock()
-	svc.inflight--
-	if svc.retired && svc.inflight == 0 && svc.drained != nil {
-		close(svc.drained)
-		svc.drained = nil
-	}
-	svc.mu.Unlock()
-}
+func (svc *Service) release() { svc.wg.Done() }
 
-func (svc *Service) drainAndStop(stopCh <-chan struct{}, maxWait time.Duration) {
+func (svc *Service) drainAndStop(ctxDone <-chan struct{}, maxWait time.Duration) {
 	if svc == nil {
 		return
 	}
 	svc.mu.Lock()
 	svc.retired = true
-	var ch chan struct{}
-	if svc.inflight > 0 {
-		ch = make(chan struct{})
-		svc.drained = ch
-	}
 	svc.mu.Unlock()
-
-	if ch != nil && maxWait > 0 {
+	if maxWait > 0 {
+		done := make(chan struct{})
+		go func() { svc.wg.Wait(); close(done) }()
 		timer := time.NewTimer(maxWait)
 		select {
-		case <-ch:
+		case <-done:
 			timer.Stop()
-		case <-stopCh:
+		case <-ctxDone:
 			timer.Stop()
 		case <-timer.C:
 		}
 	}
-	_ = svc.Proc.Stop()
+	svc.Proc.Stop()
+	if svc.Socket != "" {
+		_ = os.Remove(svc.Socket)
+	}
 }
 
-// RouterSnapshot is the immutable routing state atomically published to ServeHTTP readers.
 type RouterSnapshot struct {
-	Seq        uint64
-	TreeDigest string
-	PageFlag   bool
-	Mount      string
-	GenDir     string
-	App        *Service
-	Page       *Service
-	Busy       bool
-	Changed    chan struct{}
+	App, Page *Service
+	Busy      bool
+	Changed   chan struct{}
 }
 
-type actorState struct {
-	seq           uint64
-	genCounter    uint64
-	tree          runtimecontract.TreeManifest
-	treeDigest    string
-	pageFlag      bool
-	servesPage    bool
-	mount         string
-	nodeDepKey    string
-	nodeMembers   []string
-	pageDirSynced bool
-	app           *Service
-	page          *Service
-	genDir        string
+type syncFlags struct {
+	page, hook bool
+	mount      string
 }
 
 type syncRequest struct {
-	ctx    context.Context
-	header runtimecontract.SyncHeader
-	plan   recipe.Plan
-	record runtimecontract.CheckpointRecord
-	token  string
-	done   chan syncOutcome
+	ctx       context.Context
+	stagedDir string
+	meta      treeMeta
+	flags     syncFlags
+	done      chan syncOutcome
 }
 
 type syncOutcome struct {
-	status         int
-	reply          runtimecontract.SyncReply
-	checkpointWait func(context.Context) error
+	status int
+	reply  runtimecontract.SyncReply
 }
 
-// Supervisor owns the pod workspace, dependency environments, App and Page
-// lifecycles, HTTP routing, and asynchronous OCI checkpointing.
+type actorState struct {
+	genCounter                       uint64
+	meta                             treeMeta
+	nonPageDigest, mount             string
+	pyEnvDir, nodeEnvDir, nodeDepKey string
+	pageFlag, servesPage, pageSynced bool
+	app, page                        *Service
+	genDir                           string
+}
+
 type Supervisor struct {
 	cfg           Config
 	root          string
-	genRoot       string
-	pageDir       string
-	cacheDir      string
-	runDir        string
-	tmpDir        string
-	homeDir       string
-	pageSocket    string
 	httpTransport http.RoundTripper
 	httpClient    *http.Client
 
-	cas          *cas.Store
-	envMgr       *env.Manager
-	pageCtrl     *PageController
-	checkpointer *Checkpointer
-	tokenCache   *tokenAuthCache
-
-	ctx    context.Context
-	cancel context.CancelFunc
-	stopCh chan struct{}
-
-	snapMu       sync.Mutex
-	snapshot     atomic.Pointer[RouterSnapshot]
-	pendingSyncs int
-	actorBusy    bool
-
-	restoreMu     sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	snapMu        sync.Mutex
+	snapshot      atomic.Pointer[RouterSnapshot]
+	pendingSyncs  int
+	actorBusy     bool
 	restoreCancel context.CancelFunc
+	stageSeq      atomic.Uint64
 
-	requests chan *syncRequest
-	actor    actorState
-
-	lifecycleMu    sync.Mutex
-	started        bool
-	closed         bool
-	actorDone      chan struct{}
-	checkpointDone chan struct{}
-	bgWG           sync.WaitGroup
+	requests  chan *syncRequest
+	actor     actorState
+	closeOnce sync.Once
+	actorDone chan struct{}
+	bgWG      sync.WaitGroup
 }
 
-// Run starts a Supervisor configured from environment variables and serves HTTP
-// on PORT (default 3000) until ctx is canceled.
+func (s *Supervisor) dir(parts ...string) string {
+	return filepath.Join(append([]string{s.root}, parts...)...)
+}
+
 func Run(ctx context.Context) error {
-	root := resolveRootDir()
-	if !filepath.IsAbs(root) {
-		return fmt.Errorf("%s must be an absolute path (got %q)", runtimecontract.RootDirEnv, root)
-	}
-	cfg := Config{
-		RootDir:        root,
+	sup, err := NewSupervisor(ctx, Config{
+		RootDir:        cmp.Or(strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)), defaultRootDir),
 		ListenAddr:     ":" + cmp.Or(os.Getenv("PORT"), "3000"),
 		CheckpointFile: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
-	}
-	sup, err := NewSupervisor(cfg)
+	})
 	if err != nil {
 		return err
 	}
-	if err := sup.Start(ctx); err != nil {
-		_ = sup.Close()
-		return err
-	}
-	defer func() { _ = sup.Close() }()
+	defer sup.Close()
 
-	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", sup.cfg.ListenAddr)
+	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", sup.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
-	server := &http.Server{
-		Handler:           sup,
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-	}
+	srv := &http.Server{Handler: sup, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	served := make(chan error, 1)
 	go func() {
-		err := server.Serve(listener)
+		err := srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
 		served <- err
 	}()
-
 	select {
 	case err := <-served:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		_ = srv.Shutdown(shutCtx)
 		<-served
 		return ctx.Err()
 	}
 }
 
-func resolveRootDir() string {
-	return cmp.Or(
-		strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)),
-		strings.TrimSpace(os.Getenv(legacyReloadDirEnv)),
-		defaultRootDir,
-	)
-}
-
-// NewSupervisor initializes the workspace directories, sweeps stale generations
-// and staging trees, and returns a ready-to-start Supervisor.
-func NewSupervisor(cfg Config) (*Supervisor, error) {
-	root := strings.TrimSpace(cfg.RootDir)
-	if root == "" {
-		root = resolveRootDir()
-	}
+func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
+	root := filepath.Clean(cmp.Or(strings.TrimSpace(cfg.RootDir), strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)), defaultRootDir))
 	if !filepath.IsAbs(root) {
 		return nil, fmt.Errorf("host: root dir must be absolute (got %q)", root)
 	}
-	root = filepath.Clean(root)
-	cfg.RootDir = root
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = ":" + cmp.Or(os.Getenv("PORT"), "3000")
-	}
-	if cfg.StepGrace <= 0 {
-		cfg.StepGrace = defaultStepGrace
-	}
-	if cfg.StopGrace <= 0 {
-		cfg.StopGrace = defaultStopGrace
-	}
-
+	cfg.RootDir, cfg.ListenAddr = root, cmp.Or(cfg.ListenAddr, ":"+cmp.Or(os.Getenv("PORT"), "3000"))
+	cfg.StepGrace, cfg.StopGrace = cmp.Or(cfg.StepGrace, defaultStepGrace), cmp.Or(cfg.StopGrace, defaultStopGrace)
 	transport := cfg.HTTPTransport
 	if transport == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
 		t.Proxy = nil
 		transport = t
 	}
-
-	subdirs := []string{"cas", "envs", "gen", "page", "cache", "run", "tmp", "home"}
-	for _, sub := range subdirs {
+	for _, sub := range []string{"envs", "gen", "cache", ".cache", "run", "tmp", "home"} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("host: mkdir %s: %w", sub, err)
 		}
 	}
+	sweepStartup(filepath.Join(root, "gen"), filepath.Join(root, "envs"), filepath.Join(root, "run"))
 
-	genRoot := filepath.Join(root, "gen")
-	envsDir := filepath.Join(root, "envs")
-	runDir := filepath.Join(root, "run")
-	pageSocket := filepath.Join(runDir, "page.sock")
-
-	if err := sweepStartupState(genRoot, envsDir, pageSocket); err != nil {
-		return nil, err
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
-
-	casStore, err := cas.NewStore(filepath.Join(root, "cas"))
-	if err != nil {
-		return nil, err
-	}
-	envMgr := env.NewManager(envsDir, cfg.ReaperExe, casStore)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	stopCh := make(chan struct{})
-	httpClient := &http.Client{Transport: transport}
-
+	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
-		cfg:           cfg,
-		root:          root,
-		genRoot:       genRoot,
-		pageDir:       filepath.Join(root, "page"),
-		cacheDir:      filepath.Join(root, "cache"),
-		runDir:        runDir,
-		tmpDir:        filepath.Join(root, "tmp"),
-		homeDir:       filepath.Join(root, "home"),
-		pageSocket:    pageSocket,
-		httpTransport: transport,
-		httpClient:    httpClient,
-		cas:           casStore,
-		envMgr:        envMgr,
-		pageCtrl:      newPageController(ctx, pageSocket),
-		tokenCache:    newTokenAuthCache(),
-		ctx:           ctx,
-		cancel:        cancel,
-		stopCh:        stopCh,
-		requests:      make(chan *syncRequest),
+		cfg: cfg, root: root, httpTransport: transport, httpClient: &http.Client{Transport: transport},
+		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), actorDone: make(chan struct{}),
+		actorBusy: cfg.CheckpointFile != "",
 	}
-	s.checkpointer = newCheckpointer(ctx, stopCh, casStore, s.tmpDir, httpClient)
-
-	initialBusy := cfg.CheckpointFile != ""
-	s.actorBusy = initialBusy
-	s.snapshot.Store(&RouterSnapshot{
-		Busy:    initialBusy,
-		Changed: make(chan struct{}),
-	})
+	s.snapshot.Store(&RouterSnapshot{Busy: s.actorBusy, Changed: make(chan struct{})})
+	go func() { defer close(s.actorDone); s.runActor() }()
 	return s, nil
 }
 
-func sweepStartupState(genRoot, envsDir, pageSocket string) error {
-	if entries, err := os.ReadDir(genRoot); err == nil {
-		for _, e := range entries {
-			if err := removeTree(filepath.Join(genRoot, e.Name())); err != nil {
-				return fmt.Errorf("host: sweep gen/%s: %w", e.Name(), err)
-			}
+func sweepStartup(genRoot, envsDir, runDir string) {
+	for _, dir := range []string{genRoot, runDir} {
+		for _, e := range readDir(dir) {
+			_ = removeTree(filepath.Join(dir, e.Name()))
 		}
 	}
-	if entries, err := os.ReadDir(envsDir); err == nil {
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".stage-") {
-				if err := removeTree(filepath.Join(envsDir, e.Name())); err != nil {
-					return fmt.Errorf("host: sweep envs/%s: %w", e.Name(), err)
-				}
-			}
+	for _, e := range readDir(envsDir) {
+		p := filepath.Join(envsDir, e.Name())
+		if strings.HasPrefix(e.Name(), ".stage-") || !fileExists(filepath.Join(p, envReadyMarker)) {
+			_ = removeTree(p)
+		} else {
+			_ = removeTree(filepath.Join(p, ".gen"))
 		}
 	}
-	if err := os.Remove(pageSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("host: remove stale page socket: %w", err)
-	}
-	return nil
 }
 
-// Start launches the single actor loop and asynchronous checkpointer worker.
-func (s *Supervisor) Start(ctx context.Context) error {
-	s.lifecycleMu.Lock()
-	if s.closed {
-		s.lifecycleMu.Unlock()
-		return errors.New("host: supervisor is closed")
-	}
-	if s.started {
-		s.lifecycleMu.Unlock()
-		return nil
-	}
-	s.started = true
-	s.actorDone = make(chan struct{})
-	s.checkpointDone = make(chan struct{})
-	s.lifecycleMu.Unlock()
-
-	if ctx != nil && ctx.Done() != nil {
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
-			select {
-			case <-ctx.Done():
-				s.cancel()
-			case <-s.stopCh:
+func (s *Supervisor) Close() {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		s.updateSnapshot(func(next *RouterSnapshot) bool {
+			if s.restoreCancel != nil {
+				s.restoreCancel()
 			}
-		}()
-	}
-
-	go func() {
-		defer close(s.checkpointDone)
-		s.checkpointer.run()
-	}()
-	go func() {
-		defer close(s.actorDone)
-		s.runActor()
-	}()
-	return nil
-}
-
-// Close shuts down the actor, checkpointer, and all child process trees cleanly.
-func (s *Supervisor) Close() error {
-	s.lifecycleMu.Lock()
-	if s.closed {
-		actorDone := s.actorDone
-		checkpointDone := s.checkpointDone
-		s.lifecycleMu.Unlock()
-		if actorDone != nil {
-			<-actorDone
-		}
-		if checkpointDone != nil {
-			<-checkpointDone
-		}
+			next.App, next.Page, s.actorBusy = nil, nil, false
+			return true
+		})
+		<-s.actorDone
+		s.actor.app.drainAndStop(s.ctx.Done(), 0)
+		s.actor.page.drainAndStop(s.ctx.Done(), 0)
 		s.bgWG.Wait()
-		return nil
-	}
-	s.closed = true
-	started := s.started
-	actorDone := s.actorDone
-	checkpointDone := s.checkpointDone
-	close(s.stopCh)
-	s.cancel()
-	s.lifecycleMu.Unlock()
-
-	s.preemptRestore()
-	s.updateSnapshot(func(next *RouterSnapshot) bool {
-		next.App = nil
-		next.Page = nil
-		s.actorBusy = false
-		return true
 	})
-
-	if started {
-		<-actorDone
-		<-checkpointDone
-	}
-
-	if s.actor.app != nil {
-		s.actor.app.drainAndStop(s.stopCh, 0)
-		s.actor.app = nil
-	}
-	if s.actor.page != nil {
-		s.actor.page.drainAndStop(s.stopCh, 0)
-		s.actor.page = nil
-	}
-
-	s.bgWG.Wait()
-	_ = os.Remove(s.pageSocket)
-	return nil
 }
 
 func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
@@ -475,10 +267,8 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 	cur := s.snapshot.Load()
 	next := *cur
 	changed := mutate(&next)
-	wantBusy := s.pendingSyncs > 0 || s.actorBusy
-	if next.Busy != wantBusy {
-		next.Busy = wantBusy
-		changed = true
+	if wantBusy := s.pendingSyncs > 0 || s.actorBusy; next.Busy != wantBusy {
+		next.Busy, changed = wantBusy, true
 	}
 	if changed {
 		next.Changed = make(chan struct{})
@@ -488,91 +278,17 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 	s.snapMu.Unlock()
 }
 
-func (s *Supervisor) beginPendingSync() {
-	s.preemptRestore()
-	s.updateSnapshot(func(*RouterSnapshot) bool {
-		s.pendingSyncs++
-		return false
-	})
-}
-
-func (s *Supervisor) endPendingSync() {
-	s.updateSnapshot(func(*RouterSnapshot) bool {
-		s.pendingSyncs--
-		return false
-	})
-}
-
-func (s *Supervisor) setActorBusy(busy bool) {
-	s.updateSnapshot(func(*RouterSnapshot) bool {
-		s.actorBusy = busy
-		return false
-	})
-}
-
-const pageDrainWait = 50 * time.Millisecond
-
-func (s *Supervisor) stopActivePage() {
-	oldP := s.actor.page
-	if oldP == nil {
-		return
-	}
-	s.actor.page = nil
-	s.updateSnapshot(func(next *RouterSnapshot) bool {
-		if next.Page == oldP {
-			next.Page = nil
-			return true
-		}
-		return false
-	})
-	oldP.drainAndStop(s.stopCh, pageDrainWait)
-}
-
-func (s *Supervisor) enqueueCheckpoint(header runtimecontract.SyncHeader, record runtimecontract.CheckpointRecord, token string, isRestore, allowReuse bool) func(context.Context) error {
-	if isRestore || record.Location() == nil || token == "" {
-		return nil
-	}
-	task := checkpointTask{
-		Tree:       header.Tree,
-		TreeDigest: header.TreeDigest,
-		Page:       header.Page,
-		Mount:      header.Mount,
-		Record:     record,
-		Token:      token,
-	}
-	if allowReuse {
-		return s.checkpointer.EnqueueOrWait(task)
-	}
-	return s.checkpointer.Enqueue(task)
-}
-
-func (s *Supervisor) setRestoreCancel(cancel context.CancelFunc) {
-	s.restoreMu.Lock()
-	s.restoreCancel = cancel
-	s.restoreMu.Unlock()
-}
-
-func (s *Supervisor) preemptRestore() {
-	s.restoreMu.Lock()
-	cancel := s.restoreCancel
-	s.restoreMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (s *Supervisor) runActor() {
 	if s.cfg.CheckpointFile != "" {
 		s.runBootRestore()
 	}
-	s.setActorBusy(false)
-
+	s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = false; return false })
 	for {
 		select {
 		case req := <-s.requests:
-			s.setActorBusy(true)
-			out := s.applySync(req.ctx, req.header, req.plan, req.record, req.token, false)
-			s.setActorBusy(false)
+			s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = true; return false })
+			out := s.applySync(req.ctx, req.stagedDir, req.meta, req.flags)
+			s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = false; return false })
 			req.done <- out
 		case <-s.ctx.Done():
 			return
@@ -581,281 +297,183 @@ func (s *Supervisor) runActor() {
 }
 
 func (s *Supervisor) runBootRestore() {
-	s.snapMu.Lock()
-	alreadyPending := s.pendingSyncs > 0
-	s.snapMu.Unlock()
-	if alreadyPending {
-		return
-	}
-
 	restoreCtx, cancel := context.WithTimeout(s.ctx, restoreTimeout)
-	s.setRestoreCancel(cancel)
-	defer func() {
-		s.setRestoreCancel(nil)
-		cancel()
-	}()
-
-	// Re-check after registering restoreCancel so a racing sync always preempts.
 	s.snapMu.Lock()
-	alreadyPending = s.pendingSyncs > 0
+	skip := s.pendingSyncs > 0
+	if !skip {
+		s.restoreCancel = cancel
+	}
 	s.snapMu.Unlock()
-	if alreadyPending {
+	defer func() { s.snapMu.Lock(); s.restoreCancel = nil; s.snapMu.Unlock(); cancel() }()
+	if skip {
 		return
 	}
-
-	if err := s.restoreFromCheckpoint(restoreCtx); err != nil {
-		if restoreCtx.Err() == nil && s.ctx.Err() == nil {
+	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore: %v\n", err)
+		return
+	}
+	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
+	meta, page, mount, found, err := fetchCheckpoint(restoreCtx, s.httpClient, rec, stagedDir)
+	if err != nil || !found {
+		_ = removeTree(stagedDir)
+		if err != nil && restoreCtx.Err() == nil && s.ctx.Err() == nil {
 			_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
 		}
+		return
+	}
+	// Never re-run pre-deploy hooks on pod restart.
+	if out := s.applySync(restoreCtx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK && restoreCtx.Err() == nil && s.ctx.Err() == nil {
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore apply failed (%d): %s\n", out.status, out.reply.Error)
 	}
 }
 
-// HandleSync implements POST /.holon/sync.
 func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	var record runtimecontract.CheckpointRecord
-	var token string
-	if s.cfg.CheckpointFile != "" {
-		var err error
-		record, err = readCheckpointRecord(s.cfg.CheckpointFile)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, runtimecontract.SyncReply{Error: err.Error()})
+	if ct := r.Header.Get(protocol.HeaderContentType); ct != "" {
+		if mt, _, _ := mime.ParseMediaType(ct); mt != runtimecontract.SourceMediaType {
+			writeJSON(w, http.StatusUnsupportedMediaType, runtimecontract.SyncReply{Error: "expected " + runtimecontract.SourceMediaType})
 			return
 		}
-		if record.Location() != nil {
-			token = strings.TrimSpace(r.Header.Get(runtimecontract.CheckpointTokenHeader))
-			if statusCode, err := s.verifySyncToken(r.Context(), record, token); err != nil {
-				writeJSON(w, statusCode, runtimecontract.SyncReply{Error: err.Error()})
-				return
-			}
-		}
 	}
+	s.updateSnapshot(func(*RouterSnapshot) bool {
+		if s.restoreCancel != nil {
+			s.restoreCancel()
+		}
+		s.pendingSyncs++
+		return false
+	})
+	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
 
-	// Mark sync pending BEFORE streaming/unpacking so concurrent GET/POST traffic
-	// waits cleanly instead of receiving premature 503 responses.
-	s.beginPendingSync()
-	defer s.endPendingSync()
-
-	header, err := runtimecontract.ReadSyncHeader(r.Body)
+	stagedDir := s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
+	meta, err := extractTarZstd(r.Body, stagedDir)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{Error: err.Error()})
+		_ = removeTree(stagedDir)
+		code := http.StatusBadRequest
+		if errors.Is(err, syscall.ENOSPC) {
+			code = http.StatusInsufficientStorage
+		}
+		writeJSON(w, code, runtimecontract.SyncReply{Error: err.Error()})
 		return
 	}
 
-	wantedSizes, err := collectWantedBlobSizes(header.Tree)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      err.Error(),
-		})
-		return
-	}
-
-	maxFrames := len(wantedSizes) + 16
-	framesSeen := 0
-	for {
-		frame, err := runtimecontract.NextSyncBlobFrame(r.Body)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-				TreeDigest: header.TreeDigest,
-				Error:      err.Error(),
-			})
-			return
-		}
-		framesSeen++
-		if framesSeen > maxFrames {
-			writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-				TreeDigest: header.TreeDigest,
-				Error:      "sync stream exceeds maximum blob frame count",
-			})
-			return
-		}
-		wantSize, referenced := wantedSizes[frame.Digest]
-		if !referenced {
-			writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-				TreeDigest: header.TreeDigest,
-				Error:      fmt.Sprintf("unreferenced blob frame %s", frame.Digest),
-			})
-			return
-		}
-		if err := s.cas.PutFrameSized(frame, wantSize); err != nil {
-			statusCode := http.StatusBadRequest
-			if isStorageErr(err) {
-				statusCode = http.StatusInsufficientStorage
-			}
-			writeJSON(w, statusCode, runtimecontract.SyncReply{
-				TreeDigest: header.TreeDigest,
-				Error:      err.Error(),
-			})
-			return
-		}
-	}
-
-	missing, err := s.cas.Missing(header.Tree)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      err.Error(),
-		})
-		return
-	}
-	if len(missing) > 0 {
-		writeJSON(w, http.StatusConflict, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Missing:    missing,
-		})
-		return
-	}
-	if err := s.cas.VerifyTreeSizes(header.Tree); err != nil {
-		writeJSON(w, http.StatusBadRequest, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      err.Error(),
-		})
-		return
-	}
-
-	plan, err := recipe.PlanTree(header.Tree, s.cas.Open, recipe.Development)
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      err.Error(),
-		})
-		return
-	}
-
+	q := r.URL.Query()
 	req := &syncRequest{
-		ctx:    r.Context(),
-		header: header,
-		plan:   plan,
-		record: record,
-		token:  token,
-		done:   make(chan syncOutcome, 1),
+		ctx: r.Context(), stagedDir: stagedDir, meta: meta, done: make(chan syncOutcome, 1),
+		flags: syncFlags{page: q.Get("page") == "1" || q.Get("page") == "true", mount: q.Get("mount"), hook: q.Get("hook") == "1" || q.Get("hook") == "true"},
 	}
-
 	select {
 	case s.requests <- req:
 	case <-r.Context().Done():
-		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      r.Context().Err().Error(),
-		})
+		_ = removeTree(stagedDir)
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: r.Context().Err().Error()})
 		return
-	case <-s.stopCh:
-		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      "supervisor is stopping",
-		})
+	case <-s.ctx.Done():
+		_ = removeTree(stagedDir)
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: "supervisor is stopping"})
 		return
 	}
-
 	select {
 	case out := <-req.done:
-		if out.status == http.StatusOK && header.WaitCheckpoint && out.checkpointWait != nil {
-			if err := out.checkpointWait(r.Context()); err != nil {
-				writeJSON(w, http.StatusBadGateway, runtimecontract.SyncReply{
-					TreeDigest: header.TreeDigest,
-					Error:      fmt.Sprintf("checkpoint failed: %v", err),
-					Output:     out.reply.Output,
-				})
-				return
-			}
-		}
 		writeJSON(w, out.status, out.reply)
 	case <-r.Context().Done():
-		return
-	case <-s.stopCh:
-		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Error:      "supervisor is stopping",
-		})
+	case <-s.ctx.Done():
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: "supervisor is stopping"})
 	}
 }
 
-func (s *Supervisor) applySync(
-	callerCtx context.Context,
-	header runtimecontract.SyncHeader,
-	plan recipe.Plan,
-	record runtimecontract.CheckpointRecord,
-	token string,
-	isRestore bool,
-) syncOutcome {
-	wantsPage := header.Page && header.Mount != "" && len(plan.Serve) > 0
+func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta treeMeta, flags syncFlags) syncOutcome {
+	keepStaged := false
+	defer func() {
+		if !keepStaged {
+			_ = removeTree(stagedDir)
+		}
+	}()
 
-	// 1. Idempotent no-op when the live App (and Page if needed) already serves this exact state.
-	if s.actor.app != nil && s.actor.app.Alive() &&
-		s.actor.treeDigest == header.TreeDigest &&
-		s.actor.pageFlag == header.Page &&
-		s.actor.mount == header.Mount &&
-		!header.Hook &&
-		(!s.actor.servesPage || (s.actor.page != nil && s.actor.page.Alive())) {
-		var waitFn func(context.Context) error
-		if header.WaitCheckpoint {
-			waitFn = s.enqueueCheckpoint(header, record, token, isRestore, true)
-		}
-		return syncOutcome{
-			status:         http.StatusOK,
-			reply:          runtimecontract.SyncReply{TreeDigest: header.TreeDigest},
-			checkpointWait: waitFn,
-		}
+	if s.actor.app.Alive() && s.actor.meta.Digest == meta.Digest &&
+		s.actor.pageFlag == flags.page && s.actor.mount == flags.mount && !flags.hook &&
+		(!s.actor.servesPage || s.actor.page.Alive()) {
+		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest}}
 	}
 
-	stepCtx, stepCancel := deriveStepContext(s.ctx, callerCtx)
+	rec, err := recipe.Read(userFS{FS: os.DirFS(stagedDir), generated: meta.Generated}, recipe.Development)
+	if err != nil {
+		return stepFailure(meta.Digest, err, "")
+	}
+	var pyInstall, nodeInstall []string
+	for _, cmd := range rec.Install {
+		if len(cmd) > 0 && cmd[0] == "uv" {
+			pyInstall = cmd
+		} else if len(cmd) > 0 {
+			nodeInstall = cmd
+		}
+	}
+	var pyKey, nodeKey string
+	if len(pyInstall) > 0 {
+		pyKey = pythonDepKey(meta)
+	}
+	if len(nodeInstall) > 0 {
+		nodeKey = nodeDepKey(meta, rec.NodeManager)
+	}
+
+	wantsPage, npDigest := flags.page && flags.mount != "" && len(rec.Serve) > 0, nonPageDigest(meta, rec.Page)
+	stepCtx, stepCancel := context.WithCancel(s.ctx)
+	if callerCtx != nil && callerCtx.Done() != nil {
+		stop := context.AfterFunc(callerCtx, stepCancel)
+		defer stop()
+	}
 	defer stepCancel()
-
 	baseEnv := s.baseEnv()
-
-	// 2. Fast-path page-only Vite HMR (~5 ms, zero App restart).
-	if wantsPage &&
-		s.actor.app != nil && s.actor.app.Alive() &&
-		s.actor.page != nil && s.actor.page.Alive() &&
-		s.actor.mount == header.Mount &&
-		!header.Hook &&
-		s.actor.pageDirSynced &&
-		s.actor.nodeDepKey == plan.NodeDepKey &&
-		recipe.IsPageOnlyChange(plan, s.actor.tree, header.Tree) {
-		return s.applyPageOnlyHMR(stepCtx, header, plan, record, token, baseEnv, isRestore)
-	}
-
 	var output outputTail
 
-	// 3. Ensure immutable Python and Node dependency environments from user Files ONLY.
-	userTree := runtimecontract.TreeManifest{Files: header.Tree.Files}
-	var pyEnvDir, nodeEnvDir string
-	if len(plan.PythonInstall) > 0 {
-		var err error
-		pyEnvDir, err = s.envMgr.EnsurePython(stepCtx, plan.PythonDepKey, plan.PythonVersion, userTree, plan.PythonInstall, baseEnv, &output)
+	// Fast-path page-only Vite HMR (~15-30ms, zero App restart).
+	if wantsPage && s.actor.app.Alive() && s.actor.page.Alive() &&
+		s.actor.mount == flags.mount && !flags.hook &&
+		s.actor.pageSynced && s.actor.nodeDepKey == nodeKey && s.actor.nonPageDigest == npDigest {
+		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec.Serve, flags.mount, baseEnv, &output)
 		if err != nil {
-			return stepFailure(header.TreeDigest, fmt.Errorf("python install: %w", err), output.String())
+			return stepFailure(meta.Digest, err, output.String())
+		}
+		_ = syncDistMCP(s.actor.nodeEnvDir, s.actor.genDir)
+		oldPage := s.actor.page
+		s.actor.meta, s.actor.page = meta, nextPage
+		s.updateSnapshot(func(next *RouterSnapshot) bool { next.Page = nextPage; return true })
+		if spawned != nil {
+			s.startServiceWatcher(spawned)
+			s.retireAsync(nil, oldPage, "", "", "")
+		}
+		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
+	}
+
+	var pyEnvDir string
+	var nEnv nodeEnv
+	if len(pyInstall) > 0 {
+		if pyEnvDir, err = ensurePython(stepCtx, s.dir("envs"), pyKey, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("python install: %w", err), output.String())
 		}
 	}
-	if len(plan.NodeInstall) > 0 {
-		var err error
-		nodeEnvDir, err = s.envMgr.EnsureNode(stepCtx, plan.NodeDepKey, userTree, plan.NodeInstall, plan.NodeMembers, baseEnv, &output)
-		if err != nil {
-			return stepFailure(header.TreeDigest, fmt.Errorf("node install: %w", err), output.String())
+	if len(nodeInstall) > 0 {
+		if nEnv, err = ensureNode(stepCtx, s.dir("envs"), nodeKey, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("node install: %w", err), output.String())
 		}
 	}
 
-	// 4. Determine whether a dev Page server can run before mutating /app/page.
-	servesPage := wantsPage
-	if servesPage {
-		if nodeEnvDir != "" {
-			servesPage = pageBinaryExists(filepath.Join(nodeEnvDir, "root"), plan.Serve[0])
-		} else {
-			servesPage = pageBinaryExists(s.pageDir, plan.Serve[0])
-		}
-	}
-
-	// 5. Materialize full tree (Files + Generated) into an isolated generation directory.
 	s.actor.genCounter++
-	genDir := filepath.Join(s.genRoot, strconv.FormatUint(s.actor.genCounter, 10))
+	seq := strconv.FormatUint(s.actor.genCounter, 10)
+	genDir := s.dir("gen", seq)
+	if nEnv.dir != "" {
+		genDir = filepath.Join(nEnv.dir, ".gen", seq)
+	}
+	if err := os.MkdirAll(filepath.Dir(genDir), 0o755); err != nil {
+		return stepFailure(meta.Digest, err, output.String())
+	}
+	if err := os.Rename(stagedDir, genDir); err != nil {
+		return stepFailure(meta.Digest, err, output.String())
+	}
+	keepStaged = true
 	keepGenDir := false
 	defer func() {
 		if !keepGenDir {
@@ -863,388 +481,163 @@ func (s *Supervisor) applySync(
 		}
 	}()
 
-	if err := s.cas.Materialize(genDir, header.Tree); err != nil {
-		return stepFailure(header.TreeDigest, fmt.Errorf("materialize gen: %w", err), output.String())
-	}
-
 	genEnv := setEnvMap(baseEnv, map[string]string{"PWD": genDir}, nil)
 	if pyEnvDir != "" {
-		pyOverrides, err := s.envMgr.AttachPython(genDir, pyEnvDir, plan.PythonPaths)
-		if err != nil {
-			return stepFailure(header.TreeDigest, fmt.Errorf("attach python: %w", err), output.String())
+		if genEnv, err = attachPython(genDir, pyEnvDir, meta, genEnv); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("attach python: %w", err), output.String())
 		}
-		genEnv = mergeEnvOverrides(genEnv, pyOverrides)
 	}
-	if nodeEnvDir != "" {
-		if err := s.envMgr.AttachNodeShallow(genDir, nodeEnvDir, plan.NodeMembers); err != nil {
-			return stepFailure(header.TreeDigest, fmt.Errorf("attach node: %w", err), output.String())
-		}
-		genEnv = prependPath(genEnv, filepath.Join(genDir, "node_modules", ".bin"))
-	}
-
-	// 6. Reconcile /app/page and Page dev server before Compile/startApp so
-	// holon-ui-dev's dist/mcp/index.html is materialized as a real file in genDir
-	// for //go:embed and sdk-go os.OpenRoot("dist"). If a later step fails, any
-	// stopped previous Page is restored before returning.
-	var nextPage *Service
-	var spawnedPage *Service
-	pageWasStopped := false
-	rollbackPage := func() {
-		if spawnedPage != nil {
-			spawnedPage.drainAndStop(s.stopCh, 0)
-			spawnedPage = nil
-		}
-		if pageWasStopped {
-			s.actor.pageDirSynced = false
-			s.restorePreviousPageBestEffort(baseEnv)
+	if nEnv.dir != "" {
+		if nEnv.needsLocalInstall {
+			if err := installNodeOffline(stepCtx, genDir, rec.NodeManager, rec.NodeLocked, baseEnv, &output, s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("offline node workspace install: %w", err), output.String())
+			}
+			genEnv = prependPath(genEnv, filepath.Join(genDir, "node_modules", ".bin"))
+		} else {
+			genEnv = prependPath(genEnv, filepath.Join(nEnv.dir, "node_modules", ".bin"))
 		}
 	}
 
+	servesPage := wantsPage && nEnv.dir != "" && fileExists(filepath.Join(nEnv.dir, filepath.FromSlash(rec.Serve[0])))
+	var nextPage, spawnedPage *Service
+	defer func() {
+		if spawnedPage != nil && !keepGenDir {
+			spawnedPage.drainAndStop(s.ctx.Done(), 0)
+		}
+	}()
 	if servesPage {
-		var prevTree *runtimecontract.TreeManifest
-		if s.actor.pageDirSynced {
-			t := s.actor.tree
-			prevTree = &t
+		if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nEnv.dir, meta, rec.Serve, flags.mount, baseEnv, &output); err != nil {
+			return stepFailure(meta.Digest, err, output.String())
 		}
-		preserve := pagePreserveSet(slices.Concat(s.actor.nodeMembers, plan.NodeMembers))
-		touched, err := s.cas.SyncDir(s.pageDir, prevTree, header.Tree, preserve)
-		if err != nil {
-			s.actor.pageDirSynced = false
-			return stepFailure(header.TreeDigest, fmt.Errorf("sync page dir: %w", err), output.String())
-		}
-		s.actor.pageDirSynced = true
-		if nodeEnvDir != "" {
-			if err := s.envMgr.CloneNodeHardlinks(s.pageDir, nodeEnvDir, plan.NodeMembers); err != nil {
-				s.actor.pageDirSynced = false
-				return stepFailure(header.TreeDigest, fmt.Errorf("clone page node_modules: %w", err), output.String())
-			}
-		}
-
-		canReusePage := s.actor.page != nil && s.actor.page.Alive() &&
-			s.actor.page.Mount == header.Mount &&
-			s.actor.nodeDepKey == plan.NodeDepKey
-		if canReusePage {
-			changed, removed := partitionTouched(touched, header.Tree)
-			if err := s.pageCtrl.Tell(changed, removed); err == nil {
-				nextPage = s.actor.page
-			}
-		}
-		if nextPage == nil {
-			if s.actor.page != nil {
-				pageWasStopped = true
-			}
-			s.stopActivePage()
-			p, err := s.startPage(stepCtx, plan.Serve, header.Mount, baseEnv, &output)
-			if err != nil {
-				rollbackPage()
-				return stepFailure(header.TreeDigest, fmt.Errorf("start page server: %w", err), output.String())
-			}
-			nextPage = p
-			spawnedPage = p
-		}
-		if err := syncDistMCP(s.pageDir, genDir); err != nil {
-			rollbackPage()
-			return stepFailure(header.TreeDigest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
+		if err := syncDistMCP(nEnv.dir, genDir); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
 		}
 	}
 
-	// 7. Build static page if requested and not served by dev page server.
-	if !servesPage && header.Page && len(plan.Build) > 0 {
-		for _, cmd := range plan.Build {
-			if err := reaper.RunStep(stepCtx, s.cfg.ReaperExe, genDir, resolveArgv(genDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
-				rollbackPage()
-				return stepFailure(header.TreeDigest, fmt.Errorf("page build: %w", err), output.String())
+	if !servesPage && flags.page {
+		for _, cmd := range rec.Build {
+			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("page build: %w", err), output.String())
 			}
 		}
 	}
-
-	// 8. Compile step (e.g. go build, including //go:embed dist/mcp/index.html).
-	for _, cmd := range plan.Compile {
-		if err := reaper.RunStep(stepCtx, s.cfg.ReaperExe, genDir, resolveArgv(genDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
-			rollbackPage()
-			return stepFailure(header.TreeDigest, fmt.Errorf("compile: %w", err), output.String())
+	for _, cmd := range rec.Compile {
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("compile: %w", err), output.String())
+		}
+	}
+	if flags.hook && len(rec.Hook) > 0 {
+		oldApp, oldGen := s.actor.app, s.actor.genDir
+		s.actor.app, s.actor.genDir = nil, ""
+		s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
+		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
+		_ = removeTree(oldGen)
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
 		}
 	}
 
-	// 9. Pre-deploy hook: stop old App first since hooks mutate external state.
-	if header.Hook && len(plan.PreDeployHook) > 0 {
-		oldApp := s.actor.app
-		oldGen := s.actor.genDir
-		s.actor.app = nil
-		s.actor.genDir = ""
-		s.updateSnapshot(func(next *RouterSnapshot) bool {
-			if next.App != nil {
-				next.App = nil
-				return true
-			}
-			return false
-		})
-		if oldApp != nil {
-			oldApp.drainAndStop(s.stopCh, s.cfg.StopGrace)
-		}
-		if oldGen != "" {
-			_ = removeTree(oldGen)
-		}
-		if err := reaper.RunStep(stepCtx, s.cfg.ReaperExe, genDir, resolveArgv(genDir, plan.PreDeployHook), genEnv, &output, s.cfg.StepGrace); err != nil {
-			rollbackPage()
-			return stepFailure(header.TreeDigest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
-		}
-	}
-
-	// 10. Start new App in genDir while old App continues serving traffic.
-	newApp, err := s.startApp(stepCtx, genDir, plan.Start, genEnv, servesPage, header.Mount, &output)
+	newApp, err := s.startApp(stepCtx, genDir, nEnv.dir, rec.Start, genEnv, &output)
 	if err != nil {
-		rollbackPage()
-		return stepFailure(header.TreeDigest, err, output.String())
+		return stepFailure(meta.Digest, err, output.String())
 	}
 
-	// 11. Atomic blue-green cutover.
 	keepGenDir = true
-	oldApp := s.actor.app
-	oldPage := s.actor.page
-	oldGenDir := s.actor.genDir
+	oldApp, oldPage, oldGenDir := s.actor.app, s.actor.page, s.actor.genDir
+	cleanOldPageFiles := s.actor.pageSynced && !servesPage && s.actor.nodeEnvDir == nEnv.dir && nEnv.dir != ""
 
-	s.actor.seq++
-	s.actor.tree = header.Tree
-	s.actor.treeDigest = header.TreeDigest
-	s.actor.pageFlag = header.Page
-	s.actor.servesPage = servesPage
-	s.actor.mount = header.Mount
-	s.actor.app = newApp
-	s.actor.page = nextPage
-	s.actor.genDir = genDir
-	if servesPage {
-		s.actor.nodeDepKey = plan.NodeDepKey
-		s.actor.nodeMembers = slices.Clone(plan.NodeMembers)
-	} else {
-		s.actor.pageDirSynced = false
-		s.actor.nodeDepKey = ""
-		s.actor.nodeMembers = nil
-	}
+	s.actor.meta, s.actor.nonPageDigest = meta, npDigest
+	s.actor.pageFlag, s.actor.servesPage, s.actor.mount = flags.page, servesPage, flags.mount
+	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeDepKey = pyEnvDir, nEnv.dir, nodeKey
+	s.actor.pageSynced, s.actor.app, s.actor.page, s.actor.genDir = servesPage, newApp, nextPage, genDir
 
-	s.updateSnapshot(func(next *RouterSnapshot) bool {
-		next.Seq = s.actor.seq
-		next.TreeDigest = header.TreeDigest
-		next.PageFlag = header.Page
-		next.Mount = header.Mount
-		next.GenDir = genDir
-		next.App = newApp
-		next.Page = nextPage
-		return true
-	})
-
+	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App, next.Page = newApp, nextPage; return true })
 	s.startServiceWatcher(newApp)
 	if spawnedPage != nil {
 		s.startServiceWatcher(spawnedPage)
 	}
-
-	if oldApp != nil || (oldPage != nil && oldPage != nextPage) || (oldGenDir != "" && oldGenDir != genDir) {
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
-			if oldApp != nil {
-				oldApp.drainAndStop(s.stopCh, s.cfg.StopGrace)
-			}
-			if oldPage != nil && oldPage != nextPage {
-				oldPage.drainAndStop(s.stopCh, pageDrainWait)
-			}
-			if oldGenDir != "" && oldGenDir != genDir {
-				_ = removeTree(oldGenDir)
-			}
-		}()
+	if oldPage == nextPage {
+		oldPage = nil
 	}
-
-	return syncOutcome{
-		status: http.StatusOK,
-		reply: runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Output:     output.String(),
-		},
-		checkpointWait: s.enqueueCheckpoint(header, record, token, isRestore, false),
+	if cleanOldPageFiles {
+		cleanNonPreserved(nEnv.dir, pagePreserve)
 	}
+	s.retireAsync(oldApp, oldPage, oldGenDir, pyEnvDir, nEnv.dir)
+	return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
 }
 
-func (s *Supervisor) restorePreviousPageBestEffort(baseEnv []string) {
-	if !s.actor.servesPage || s.actor.treeDigest == "" || s.actor.app == nil || !s.actor.app.Alive() {
-		return
+func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, nodeEnvDir string, meta treeMeta, serve []string, mount string, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
+	var prevPtr *treeMeta
+	if s.actor.pageSynced && s.actor.nodeEnvDir == nodeEnvDir {
+		prev := s.actor.meta
+		prevPtr = &prev
 	}
-	prevPlan, err := recipe.PlanTree(s.actor.tree, s.cas.Open, recipe.Development)
-	if err != nil || len(prevPlan.Serve) == 0 {
-		return
+	changed, removed, err := syncPageDir(srcDir, nodeEnvDir, prevPtr, meta, pagePreserve)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sync page dir: %w", err)
 	}
-	preserve := pagePreserveSet(prevPlan.NodeMembers)
-	if _, err := s.cas.SyncDir(s.pageDir, nil, s.actor.tree, preserve); err != nil {
-		return
-	}
-	if prevPlan.NodeDepKey != "" {
-		userTree := runtimecontract.TreeManifest{Files: s.actor.tree.Files}
-		var discard outputTail
-		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-		nodeEnvDir, envErr := s.envMgr.EnsureNode(ctx, prevPlan.NodeDepKey, userTree, prevPlan.NodeInstall, prevPlan.NodeMembers, baseEnv, &discard)
-		cancel()
-		if envErr != nil || s.envMgr.CloneNodeHardlinks(s.pageDir, nodeEnvDir, prevPlan.NodeMembers) != nil {
-			return
+	if s.actor.page.Alive() && s.actor.nodeEnvDir == nodeEnvDir && s.actor.mount == mount {
+		if tellPage(s.ctx, s.actor.page.PageClient, changed, removed) == nil {
+			return s.actor.page, nil, nil
 		}
 	}
-	var discard outputTail
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	p, err := s.startPage(ctx, prevPlan.Serve, s.actor.mount, baseEnv, &discard)
-	cancel()
-	if err != nil {
+	sock := s.dir("run", fmt.Sprintf("page-%d.sock", s.stageSeq.Add(1)))
+	p, err := s.startPage(ctx, nodeEnvDir, sock, serve, mount, baseEnv, output)
+	return p, p, err
+}
+
+func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, keepPy, keepNode string) {
+	if oldApp == nil && oldPage == nil && oldGenDir == "" {
 		return
 	}
-	s.actor.page = p
-	s.actor.pageDirSynced = true
-	s.updateSnapshot(func(next *RouterSnapshot) bool {
-		next.Page = p
-		return true
-	})
-	s.startServiceWatcher(p)
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
+		oldPage.drainAndStop(s.ctx.Done(), pageDrainWait)
+		_ = removeTree(oldGenDir)
+		pruneUnusedEnvs(s.dir("envs"), keepPy, keepNode)
+	}()
 }
 
-func collectWantedBlobSizes(tree runtimecontract.TreeManifest) (map[string]int64, error) {
-	wanted := make(map[string]int64)
-	addMap := func(entries map[string]runtimecontract.FileEntry) error {
-		for rel, e := range entries {
-			if e.Kind != runtimecontract.KindFile {
-				continue
-			}
-			if prev, exists := wanted[e.Digest]; exists && prev != e.Size {
-				return fmt.Errorf("conflicting sizes (%d vs %d) for digest %s at %s", prev, e.Size, e.Digest, rel)
-			}
-			wanted[e.Digest] = e.Size
-		}
-		return nil
-	}
-	if err := addMap(tree.Files); err != nil {
-		return nil, err
-	}
-	if err := addMap(tree.Generated); err != nil {
-		return nil, err
-	}
-	return wanted, nil
-}
-
-func (s *Supervisor) applyPageOnlyHMR(
-	stepCtx context.Context,
-	header runtimecontract.SyncHeader,
-	plan recipe.Plan,
-	record runtimecontract.CheckpointRecord,
-	token string,
-	baseEnv []string,
-	isRestore bool,
-) syncOutcome {
-	prevTree := s.actor.tree
-	preserve := pagePreserveSet(slices.Concat(s.actor.nodeMembers, plan.NodeMembers))
-	touched, err := s.cas.SyncDir(s.pageDir, &prevTree, header.Tree, preserve)
+func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		s.actor.pageDirSynced = false
-		return stepFailure(header.TreeDigest, fmt.Errorf("sync page dir: %w", err), "")
+		return nil, "", err
 	}
-	changed, removed := partitionTouched(touched, header.Tree)
-
-	var output outputTail
-	activePage := s.actor.page
-	var restartedPage *Service
-	if err := s.pageCtrl.Tell(changed, removed); err != nil {
-		// Tell failed: restart Page gracefully without touching running App.
-		s.stopActivePage()
-		p, startErr := s.startPage(stepCtx, plan.Serve, header.Mount, baseEnv, &output)
-		if startErr != nil {
-			s.actor.pageDirSynced = false
-			return stepFailure(header.TreeDigest, fmt.Errorf("restart page server: %w", startErr), output.String())
-		}
-		activePage = p
-		restartedPage = p
-	}
-	_ = syncDistMCP(s.pageDir, s.actor.genDir)
-
-	s.actor.seq++
-	s.actor.tree = header.Tree
-	s.actor.treeDigest = header.TreeDigest
-	s.actor.pageFlag = header.Page
-	s.actor.mount = header.Mount
-	s.actor.page = activePage
-	s.actor.pageDirSynced = true
-
-	s.updateSnapshot(func(next *RouterSnapshot) bool {
-		next.Seq = s.actor.seq
-		next.TreeDigest = header.TreeDigest
-		next.PageFlag = header.Page
-		next.Mount = header.Mount
-		next.Page = activePage
-		return true
-	})
-
-	if restartedPage != nil {
-		s.startServiceWatcher(restartedPage)
-	}
-
-	return syncOutcome{
-		status: http.StatusOK,
-		reply: runtimecontract.SyncReply{
-			TreeDigest: header.TreeDigest,
-			Output:     output.String(),
-		},
-		checkpointWait: s.enqueueCheckpoint(header, record, token, isRestore, false),
-	}
-}
-
-func (s *Supervisor) startApp(
-	ctx context.Context,
-	genDir string,
-	argv []string,
-	genEnv []string,
-	servesPage bool,
-	mount string,
-	output *outputTail,
-) (*Service, error) {
-	addr, err := loopbackAddress()
-	if err != nil {
-		return nil, fmt.Errorf("allocate app port: %w", err)
-	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
 	host, port, _ := net.SplitHostPort(addr)
-
-	overrides := map[string]string{
-		"HOST":   host,
-		"PORT":   port,
-		"PWD":    genDir,
-		"TMPDIR": s.tmpDir,
-		"HOME":   s.homeDir,
-	}
-	var unset []string
-	if servesPage {
-		overrides[runtimecontract.PageDevURLEnv] = "http://unix"
-		overrides[runtimecontract.PageSocketEnv] = s.pageSocket
-		overrides[runtimecontract.PageBaseEnv] = mount
-	} else {
-		unset = []string{
-			runtimecontract.PageDevURLEnv,
-			runtimecontract.PageSocketEnv,
-			runtimecontract.PageBaseEnv,
-		}
-	}
-	appEnv := setEnvMap(genEnv, overrides, unset)
+	fullEnv := setEnvMap(env, map[string]string{"HOST": host, "PORT": port, "PWD": workDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, nil)
 
 	var startBuf outputTail
-	outCap := &startupCapture{capture: &startBuf, passthrough: os.Stdout}
-	errCap := &startupCapture{capture: &startBuf, passthrough: os.Stderr}
-
-	proc, err := reaper.StartProcess(s.ctx, s.cfg.ReaperExe, genDir, resolveArgv(genDir, argv), appEnv, outCap, errCap, s.cfg.StopGrace)
+	outCap := newDetachWriter(&startBuf, os.Stdout)
+	errCap := newDetachWriter(&startBuf, os.Stderr)
+	proc, err := startChild(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace)
 	if err != nil {
-		return nil, fmt.Errorf("start application: %w", err)
+		return nil, "", err
 	}
-
-	if err := waitReady(ctx, "tcp", addr, proc.Done()); err != nil {
-		_ = proc.Stop()
-		outCap.detach()
-		errCap.detach()
+	readyErr := waitReady(ctx, "tcp", addr, proc.Done())
+	if readyErr == nil && extraUnixSock != "" {
+		readyErr = waitReady(ctx, "unix", extraUnixSock, proc.Done())
+	}
+	outCap.cap.Store(nil)
+	errCap.cap.Store(nil)
+	if readyErr != nil {
+		proc.Stop()
 		_, _ = io.WriteString(output, startBuf.String())
-		return nil, fmt.Errorf("application exited before ready: %w", err)
+		return nil, "", fmt.Errorf("exited before ready: %w", readyErr)
 	}
-	outCap.detach()
-	errCap.detach()
+	return proc, addr, nil
+}
 
+func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, argv, genEnv []string, output *outputTail) (*Service, error) {
+	// Never expose HOLON_PAGE_SOCKET or HOLON_PAGE_DEV_URL to untrusted user App processes.
+	appEnv := setEnvMap(genEnv, nil, []string{pageSocketEnv, pageBaseEnv, "HOLON_PAGE_DEV_URL"})
+	proc, addr, err := s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+	if err != nil {
+		return nil, fmt.Errorf("application: %w", err)
+	}
 	target := &url.URL{Scheme: "http", Host: addr}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
@@ -1260,14 +653,7 @@ func (s *Supervisor) startApp(
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
 	}
-
-	svc := &Service{
-		Name:    "application",
-		Addr:    addr,
-		GenDir:  genDir,
-		Proc:    proc,
-		Handler: proxy,
-	}
+	svc := &Service{Name: "application", Addr: addr, WorkDir: genDir, Proc: proc, Handler: proxy}
 	svc.alive.Store(true)
 	return svc, nil
 }
@@ -1281,12 +667,10 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 		s.updateSnapshot(func(next *RouterSnapshot) bool {
 			changed := false
 			if next.App == svc {
-				next.App = nil
-				changed = true
+				next.App, changed = nil, true
 			}
 			if next.Page == svc {
-				next.Page = nil
-				changed = true
+				next.Page, changed = nil, true
 			}
 			if changed && err != nil && s.ctx.Err() == nil {
 				_, _ = fmt.Fprintf(os.Stderr, "%s exited: %v\n", svc.Name, err)
@@ -1297,68 +681,39 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 }
 
 func (s *Supervisor) baseEnv() []string {
-	npmCache := filepath.Join(s.cacheDir, "npm")
-	pnpmStore := filepath.Join(s.cacheDir, "pnpm")
+	npmCache, pnpmStore := s.dir("cache", "npm"), s.dir("cache", "pnpm")
 	overrides := map[string]string{
-		"TMPDIR":               s.tmpDir,
-		"HOME":                 s.homeDir,
-		"UV_CACHE_DIR":         filepath.Join(s.cacheDir, "uv"),
-		"NPM_CONFIG_CACHE":     npmCache,
-		"npm_config_cache":     npmCache,
-		"PNPM_STORE_DIR":       pnpmStore,
-		"npm_config_store_dir": pnpmStore,
-		"GOCACHE":              filepath.Join(s.cacheDir, "go-build"),
+		"TMPDIR": s.dir("tmp"), "HOME": s.dir("home"),
+		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOCACHE": s.dir("cache", "go-build"),
+		"NPM_CONFIG_CACHE": npmCache, "npm_config_cache": npmCache,
+		"PNPM_STORE_DIR": pnpmStore, "npm_config_store_dir": pnpmStore,
 	}
 	if os.Getenv("GOMODCACHE") == "" {
-		overrides["GOMODCACHE"] = filepath.Join(s.cacheDir, "go")
+		overrides["GOMODCACHE"] = s.dir("cache", "go")
 	}
 	return setEnvMap(os.Environ(), overrides, nil)
 }
 
-func stepFailure(treeDigest string, err error, output string) syncOutcome {
-	statusCode := http.StatusUnprocessableEntity
-	if isStorageErr(err) {
-		statusCode = http.StatusInsufficientStorage
+func stepFailure(digest string, err error, output string) syncOutcome {
+	code := http.StatusUnprocessableEntity
+	if errors.Is(err, syscall.ENOSPC) {
+		code = http.StatusInsufficientStorage
 	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		statusCode = http.StatusServiceUnavailable
+		code = http.StatusServiceUnavailable
 	}
-	return syncOutcome{
-		status: statusCode,
-		reply: runtimecontract.SyncReply{
-			TreeDigest: treeDigest,
-			Error:      err.Error(),
-			Output:     output,
-		},
-	}
+	return syncOutcome{status: code, reply: runtimecontract.SyncReply{Digest: digest, Error: err.Error(), Output: output}}
 }
 
-func isStorageErr(err error) bool {
-	return errors.Is(err, cas.ErrInsufficientStorage) || errors.Is(err, syscall.ENOSPC)
-}
-
-func deriveStepContext(parent, caller context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(parent)
-	if caller != nil && caller.Done() != nil {
-		stop := context.AfterFunc(caller, cancel)
-		return ctx, func() {
-			stop()
-			cancel()
-		}
-	}
-	return ctx, cancel
-}
-
-func waitReady(ctx context.Context, network, address string, done <-chan error) error {
+func waitReady(ctx context.Context, network, addr string, done <-chan error) error {
 	for {
-		conn, err := new(net.Dialer).DialContext(ctx, network, address)
-		if err == nil {
+		if conn, err := new(net.Dialer).DialContext(ctx, network, addr); err == nil {
 			_ = conn.Close()
 			return nil
 		}
 		select {
-		case exitErr, ok := <-done:
-			if ok && exitErr != nil {
-				return exitErr
+		case err, ok := <-done:
+			if ok && err != nil {
+				return err
 			}
 			return errors.New("exited before ready")
 		case <-ctx.Done():
@@ -1368,29 +723,22 @@ func waitReady(ctx context.Context, network, address string, done <-chan error) 
 	}
 }
 
-func loopbackAddress() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	addr := ln.Addr().String()
-	return addr, ln.Close()
-}
-
-func resolveArgv(dir string, argv []string) []string {
-	if len(argv) == 0 {
+func resolveArgv(genDir, nodeEnvDir string, argv []string) []string {
+	if len(argv) == 0 || !strings.ContainsRune(argv[0], '/') || filepath.IsAbs(argv[0]) {
 		return argv
 	}
-	cmd := argv[0]
-	if strings.ContainsRune(cmd, '/') && !filepath.IsAbs(cmd) {
-		out := slices.Clone(argv)
-		out[0] = filepath.Join(dir, filepath.FromSlash(cmd))
-		return out
+	out := slices.Clone(argv)
+	out[0] = filepath.Join(genDir, filepath.FromSlash(argv[0]))
+	if !fileExists(out[0]) && nodeEnvDir != "" && strings.HasPrefix(argv[0], "node_modules/") {
+		out[0] = filepath.Join(nodeEnvDir, filepath.FromSlash(argv[0]))
 	}
-	return argv
+	return out
 }
 
 func removeTree(path string) error {
+	if path == "" {
+		return nil
+	}
 	if err := os.RemoveAll(path); err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1404,70 +752,39 @@ func removeTree(path string) error {
 }
 
 func setEnvMap(base []string, overrides map[string]string, unset []string) []string {
-	unsetSet := make(map[string]struct{}, len(unset))
-	for _, k := range unset {
-		unsetSet[k] = struct{}{}
-	}
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			out = append(out, kv)
-			continue
-		}
-		if _, drop := unsetSet[k]; drop {
-			continue
-		}
-		if _, rep := overrides[k]; rep {
+		_, rep := overrides[k]
+		if ok && (slices.Contains(unset, k) || rep) {
 			continue
 		}
 		out = append(out, kv)
 	}
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(overrides)) {
 		out = append(out, k+"="+overrides[k])
 	}
 	return out
-}
-
-func mergeEnvOverrides(base, overrides []string) []string {
-	m := make(map[string]string, len(overrides))
-	for _, kv := range overrides {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			m[k] = v
-		}
-	}
-	return setEnvMap(base, m, nil)
 }
 
 func prependPath(envVars []string, dir string) []string {
 	for i, kv := range envVars {
 		if val, ok := strings.CutPrefix(kv, "PATH="); ok {
 			out := slices.Clone(envVars)
-			if val == "" {
-				out[i] = "PATH=" + dir
-			} else {
-				out[i] = "PATH=" + dir + string(os.PathListSeparator) + val
-			}
+			out[i] = "PATH=" + strings.TrimSuffix(dir+string(os.PathListSeparator)+val, string(os.PathListSeparator))
 			return out
 		}
 	}
 	return append(slices.Clone(envVars), "PATH="+dir)
 }
 
-func writeJSON(w http.ResponseWriter, statusCode int, v any) {
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	data, _ := json.Marshal(v)
 	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.WriteHeader(statusCode)
+	w.WriteHeader(code)
 	_, _ = w.Write(data)
 }
 
-// outputTail keeps up to outputTailBytes of the most recent output, aligned to
-// a newline boundary when truncated.
 type outputTail struct {
 	mu  sync.Mutex
 	buf []byte
@@ -1486,33 +803,22 @@ func (t *outputTail) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (t *outputTail) String() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return string(t.buf)
+func (t *outputTail) String() string { t.mu.Lock(); defer t.mu.Unlock(); return string(t.buf) }
+
+type detachWriter struct {
+	cap  atomic.Pointer[outputTail]
+	pass io.Writer
 }
 
-type startupCapture struct {
-	mu          sync.Mutex
-	capture     io.Writer
-	passthrough io.Writer
+func newDetachWriter(cap *outputTail, pass io.Writer) *detachWriter {
+	w := &detachWriter{pass: pass}
+	w.cap.Store(cap)
+	return w
 }
 
-func (c *startupCapture) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	capW := c.capture
-	c.mu.Unlock()
-	if capW != nil {
-		_, _ = capW.Write(p)
+func (w *detachWriter) Write(p []byte) (int, error) {
+	if c := w.cap.Load(); c != nil {
+		_, _ = c.Write(p)
 	}
-	if c.passthrough != nil {
-		return c.passthrough.Write(p)
-	}
-	return len(p), nil
-}
-
-func (c *startupCapture) detach() {
-	c.mu.Lock()
-	c.capture = nil
-	c.mu.Unlock()
+	return w.pass.Write(p)
 }
