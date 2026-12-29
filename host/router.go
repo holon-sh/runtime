@@ -27,10 +27,10 @@ func (s *Supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	s.proxyRequest(w, r)
+	s.proxyRequest(w, r, routeDirectToApp(r))
 }
 
-func (s *Supervisor) proxyRequest(w http.ResponseWriter, r *http.Request) {
+func (s *Supervisor) proxyRequest(w http.ResponseWriter, r *http.Request, direct bool) {
 	for {
 		snap := s.awaitSnapshot(r.Context())
 		if snap == nil {
@@ -40,12 +40,16 @@ func (s *Supervisor) proxyRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if snap.App == nil {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
+			message := "Not running until the next save"
+			if snap.Restarting {
+				w.Header().Set("Retry-After", "1")
+				message = "Application restarting"
+			}
+			http.Error(w, message, http.StatusServiceUnavailable)
 			return
 		}
-		if !routeDirectToApp(r) && snap.Page != nil && snap.Page.acquire() {
-			s.proxyPageWithFallback(w, r, snap.Page, snap.App)
+		if !direct && snap.Page != nil && snap.Page.acquire() {
+			s.proxyPageWithFallback(w, r, snap.Page)
 			return
 		}
 		if snap.App.acquire() {
@@ -78,7 +82,7 @@ func routeDirectToApp(r *http.Request) bool {
 		r.ContentLength != 0 || len(r.TransferEncoding) > 0
 }
 
-func (s *Supervisor) proxyPageWithFallback(w http.ResponseWriter, r *http.Request, page, fallbackApp *Service) {
+func (s *Supervisor) proxyPageWithFallback(w http.ResponseWriter, r *http.Request, page *Service) {
 	var once sync.Once
 	release := func() { once.Do(page.release) }
 	defer release()
@@ -110,13 +114,7 @@ func (s *Supervisor) proxyPageWithFallback(w http.ResponseWriter, r *http.Reques
 				http.Error(w, "Bad Gateway", http.StatusBadGateway)
 				return
 			}
-			if fallbackApp != nil && fallbackApp.acquire() {
-				defer fallbackApp.release()
-				fallbackApp.Handler.ServeHTTP(w, r)
-				return
-			}
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
+			s.proxyRequest(w, r, true)
 		},
 	}).ServeHTTP(w, r)
 }

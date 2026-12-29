@@ -37,12 +37,20 @@ const (
 	pageDrainWait    = 50 * time.Millisecond
 	outputTailBytes  = 16 << 10
 	restoreTimeout   = 10 * time.Minute
+
+	defaultRestartDelay = time.Second
+	defaultRestartReset = 30 * time.Second
+	restartTimeout      = time.Minute
+	restartLimit        = 5
 )
 
 type Config struct {
 	RootDir, ListenAddr, CheckpointFile string
 	HTTPTransport                       http.RoundTripper
 	StepGrace, StopGrace                time.Duration
+	// RestartDelay is the wait before the second restart in a row. Each further one doubles it.
+	// RestartReset is how long a restarted app must run before the next exit counts as the first.
+	RestartDelay, RestartReset time.Duration
 }
 
 type Service struct {
@@ -51,7 +59,9 @@ type Service struct {
 	Proc                               *child
 	Handler                            http.Handler
 
+	restart func(context.Context) (*Service, error)
 	alive   atomic.Bool
+	exited  chan struct{} // Closed once the router snapshot shows the exit.
 	mu      sync.Mutex
 	retired bool
 	wg      sync.WaitGroup
@@ -103,9 +113,10 @@ func (svc *Service) drainAndStop(ctxDone <-chan struct{}, maxWait time.Duration)
 }
 
 type RouterSnapshot struct {
-	App, Page *Service
-	Busy      bool
-	Changed   chan struct{}
+	App, Page  *Service
+	Busy       bool
+	Restarting bool // A restart is scheduled, and requests do not wait for it.
+	Changed    chan struct{}
 }
 
 type syncFlags struct {
@@ -210,6 +221,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	}
 	cfg.RootDir, cfg.ListenAddr = root, cmp.Or(cfg.ListenAddr, ":"+cmp.Or(os.Getenv("PORT"), "3000"))
 	cfg.StepGrace, cfg.StopGrace = cmp.Or(cfg.StepGrace, defaultStepGrace), cmp.Or(cfg.StopGrace, defaultStopGrace)
+	cfg.RestartDelay, cfg.RestartReset = cmp.Or(cfg.RestartDelay, defaultRestartDelay), cmp.Or(cfg.RestartReset, defaultRestartReset)
 	transport := cfg.HTTPTransport
 	if transport == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
@@ -260,7 +272,7 @@ func (s *Supervisor) Close() {
 			if s.restoreCancel != nil {
 				s.restoreCancel()
 			}
-			next.App, next.Page, s.actorBusy = nil, nil, false
+			next.App, next.Page, next.Restarting, s.actorBusy = nil, nil, false, false
 			return true
 		})
 		<-s.actorDone
@@ -286,34 +298,108 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 	s.snapMu.Unlock()
 }
 
+// runActor applies syncs one at a time. Between them it restarts an app that exits, at once and then after doubling
+// delays. After restartLimit restarts in a row it waits for the next sync.
 func (s *Supervisor) runActor() {
 	if s.cfg.CheckpointFile != "" {
 		s.runBootRestore()
 	}
-	s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = false; return false })
-	for {
+	var restarts int
+	var started time.Time
+	var restart <-chan time.Time
+	exited := s.settle()
+	for s.ctx.Err() == nil {
 		select {
 		case req := <-s.requests:
-			s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = true; return false })
+			s.setBusy(true, false)
 			out := s.applySync(req.ctx, req.stagedDir, req.meta, req.flags)
-			s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = false; return false })
+			restarts, restart, exited = 0, nil, s.settle()
 			req.done <- out
+		case <-exited:
+			exited = nil
+			if time.Since(started) >= s.cfg.RestartReset {
+				restarts = 0
+			}
+			if restarts < restartLimit {
+				restart = time.After(s.cfg.RestartDelay * time.Duration(1<<restarts>>1))
+			}
+			s.setBusy(restarts == 0, restart != nil && restarts > 0)
+		case <-restart:
+			restart = nil
+			s.setBusy(true, false)
+			err := s.restartApp()
+			if errors.Is(err, context.Canceled) {
+				// The sync it gave way to may yet be refused.
+				restart = time.After(20 * time.Millisecond)
+				continue
+			}
+			if err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "restart: %v\n", err)
+			}
+			started = time.Now()
+			restarts++
+			exited = s.settle()
 		case <-s.ctx.Done():
-			return
 		}
 	}
 }
 
-func (s *Supervisor) runBootRestore() {
-	restoreCtx, cancel := context.WithTimeout(s.ctx, restoreTimeout)
+func (s *Supervisor) setBusy(busy, restarting bool) {
+	s.updateSnapshot(func(next *RouterSnapshot) bool {
+		changed := next.Restarting != restarting
+		s.actorBusy, next.Restarting = busy, restarting
+		return changed
+	})
+}
+
+// settle ends the actor's turn and returns what closes when the app exits. If it already has, requests go on waiting.
+func (s *Supervisor) settle() <-chan struct{} {
+	app := s.actor.app
+	s.updateSnapshot(func(next *RouterSnapshot) bool {
+		changed := next.Restarting
+		s.actorBusy, next.Restarting = app != nil && !app.Alive(), false
+		return changed
+	})
+	if app == nil {
+		return nil
+	}
+	return app.exited
+}
+
+// restartApp starts the exited app again in its generation. It returns context.Canceled when it gives way to a sync.
+func (s *Supervisor) restartApp() error {
+	ctx, done := s.untilSync(restartTimeout)
+	defer done()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	app, err := s.actor.app.restart(ctx)
+	if err != nil {
+		return err
+	}
+	s.actor.app = app
+	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App = app; return true })
+	s.startServiceWatcher(app)
+	return nil
+}
+
+// untilSync returns a context that ends after timeout, or as soon as a sync is pending.
+func (s *Supervisor) untilSync(timeout time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	s.snapMu.Lock()
-	skip := s.pendingSyncs > 0
-	if !skip {
+	defer s.snapMu.Unlock()
+	if s.pendingSyncs > 0 {
+		cancel()
+	} else {
 		s.restoreCancel = cancel
 	}
-	s.snapMu.Unlock()
-	defer func() { s.snapMu.Lock(); s.restoreCancel = nil; s.snapMu.Unlock(); cancel() }()
-	if skip {
+	return ctx, func() { s.snapMu.Lock(); s.restoreCancel = nil; s.snapMu.Unlock(); cancel() }
+}
+
+func (s *Supervisor) runBootRestore() {
+	restoreCtx, done := s.untilSync(restoreTimeout)
+	defer done()
+	if restoreCtx.Err() != nil {
 		return
 	}
 	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
@@ -547,7 +633,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			s.actor.pageMeta, s.actor.pageEnvDir = origPageMeta, origPageEnvDir
 			return
 		}
-		if s.actor.app.Alive() && s.actor.servesPage && s.actor.genDir != "" {
+		if s.actor.app != nil && s.actor.servesPage && s.actor.genDir != "" {
 			prev := s.actor.pageMeta
 			if s.actor.pageEnvDir != nEnv.dir {
 				prev = nil
@@ -771,26 +857,31 @@ func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, ar
 		},
 	}
 	svc := &Service{Name: "application", Addr: addr, WorkDir: genDir, Proc: proc, Handler: proxy}
+	svc.restart = func(ctx context.Context) (*Service, error) {
+		return s.startApp(ctx, genDir, nodeEnvDir, argv, genEnv, output)
+	}
 	svc.alive.Store(true)
 	return svc, nil
 }
 
 func (s *Supervisor) startServiceWatcher(svc *Service) {
+	svc.exited = make(chan struct{})
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		defer close(svc.exited)
 		err := <-svc.Proc.Done()
 		svc.alive.Store(false)
 		s.updateSnapshot(func(next *RouterSnapshot) bool {
 			changed := false
 			if next.App == svc {
-				next.App, changed = nil, true
+				next.App, s.actorBusy, changed = nil, true, true
 			}
 			if next.Page == svc {
 				next.Page, changed = nil, true
 			}
-			if changed && err != nil && s.ctx.Err() == nil {
-				_, _ = fmt.Fprintf(os.Stderr, "%s exited: %v\n", svc.Name, err)
+			if changed && s.ctx.Err() == nil {
+				_, _ = fmt.Fprintf(os.Stderr, "%s exited: %v\n", svc.Name, cmp.Or(err, errors.New("exit status 0")))
 			}
 			return changed
 		})
