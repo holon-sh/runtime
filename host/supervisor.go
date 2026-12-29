@@ -498,7 +498,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 
-	servesPage := wantsPage && nEnv.dir != "" && fileExists(filepath.Join(nEnv.dir, filepath.FromSlash(rec.Serve[0])))
+	servesPage := wantsPage && nEnv.dir != "" && fileExistsIn(nEnv.dir, rec.Serve[0])
 	var nextPage, spawnedPage *Service
 	defer func() {
 		if spawnedPage != nil && !keepGenDir {
@@ -728,8 +728,9 @@ func resolveArgv(genDir, nodeEnvDir string, argv []string) []string {
 		return argv
 	}
 	out := slices.Clone(argv)
-	out[0] = filepath.Join(genDir, filepath.FromSlash(argv[0]))
-	if !fileExists(out[0]) && nodeEnvDir != "" && strings.HasPrefix(argv[0], "node_modules/") {
+	if fileExistsIn(genDir, argv[0]) || nodeEnvDir == "" || !strings.HasPrefix(argv[0], "node_modules/") {
+		out[0] = filepath.Join(genDir, filepath.FromSlash(argv[0]))
+	} else {
 		out[0] = filepath.Join(nodeEnvDir, filepath.FromSlash(argv[0]))
 	}
 	return out

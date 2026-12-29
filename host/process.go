@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,11 +42,6 @@ func startChild(ctx context.Context, dir string, argv, env []string, stdout, std
 		return nil, ctx.Err()
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	if resolved, ok, err := lookPathInEnv(dir, argv[0], env); err != nil {
-		return nil, err
-	} else if ok {
-		cmd = &exec.Cmd{Path: resolved, Args: slices.Clone(argv)}
-	}
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -131,35 +125,4 @@ func pgidAlive(pgid int) bool {
 		}
 	}
 	return false
-}
-
-func lookPathInEnv(dir, file string, env []string) (string, bool, error) {
-	if file == "" || file == "." || file == ".." || strings.ContainsAny(file, `/\`) {
-		return file, false, nil
-	}
-	for i := len(env) - 1; i >= 0; i-- {
-		pathVal, ok := strings.CutPrefix(env[i], "PATH=")
-		if !ok {
-			continue
-		}
-		for _, entry := range filepath.SplitList(pathVal) {
-			if !filepath.IsAbs(entry) && dir != "" {
-				entry = filepath.Join(dir, entry)
-			}
-			for _, e := range readDir(entry) {
-				if e.Name() != file {
-					continue
-				}
-				cand := filepath.Join(entry, e.Name())
-				if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-					if abs, err := filepath.Abs(cand); err == nil {
-						return abs, true, nil
-					}
-					return cand, true, nil
-				}
-			}
-		}
-		return "", true, &exec.Error{Name: file, Err: exec.ErrNotFound}
-	}
-	return file, false, nil
 }

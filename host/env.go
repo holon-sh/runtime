@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -36,7 +35,14 @@ func depKey(meta treeMeta, tag string, want func(rel, base string) bool) string 
 			_, _ = fmt.Fprintf(h, "%s\x00%d\x00%o\x00%s\x00%s\n", rel, e.kind, e.mode, e.digest, e.target)
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	const hexDigits = "0123456789abcdef"
+	sum := h.Sum(nil)
+	var out [16]byte
+	for i := range 8 {
+		out[2*i] = hexDigits[sum[i]>>4]
+		out[2*i+1] = hexDigits[sum[i]&0x0f]
+	}
+	return string(out[:])
 }
 
 func pythonDepKey(meta treeMeta) string {
@@ -225,3 +231,13 @@ func pruneUnusedEnvs(envsDir, keepPy, keepNode string) {
 func readDir(dir string) []os.DirEntry { entries, _ := os.ReadDir(dir); return entries }
 func fileExists(p string) bool         { info, err := os.Stat(p); return err == nil && info.Mode().IsRegular() }
 func isDir(p string) bool              { info, err := os.Stat(p); return err == nil && info.IsDir() }
+
+func fileExistsIn(rootDir, rel string) bool {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	info, err := root.Stat(rel)
+	return err == nil && info.Mode().IsRegular()
+}
