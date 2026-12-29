@@ -90,15 +90,19 @@ func controlClient(socket string) *http.Client {
 	}}
 }
 
+func postJSON(ctx context.Context, client *http.Client, target string, payload any) (*http.Response, error) {
+	body, _ := json.Marshal(payload)
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	return client.Do(request)
+}
+
 // tell has the page server take changes, which it learns of from nothing else.
 func (s *supervisor) tell(ctx context.Context, changes change) error {
 	if len(changes.Changed)+len(changes.Removed) == 0 {
 		return nil
 	}
-	body, _ := json.Marshal(changes)
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://page/changed", bytes.NewReader(body))
-	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	response, err := s.control.Do(request)
+	response, err := postJSON(ctx, s.control, "http://page/changed", changes)
 	if err != nil {
 		return err
 	}

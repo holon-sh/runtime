@@ -2,7 +2,7 @@ package host
 
 import (
 	"context"
-	"maps"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -111,85 +111,71 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	_ = r.exits(4 * time.Second)
 }
 
-func waitOnTerm(mark, waitFor string) string {
-	return "import os, signal, time\n" +
-		"def _term(*_):\n" +
-		"    open(" + strconv.Quote(mark) + ", 'w').write('stopping')\n" +
-		"    while not os.path.exists(" + strconv.Quote(waitFor) + "):\n" +
-		"        time.sleep(0.01)\n" +
-		"    open(" + strconv.Quote(mark) + ", 'w').write('clean')\n" +
-		"    os._exit(0)\n" +
-		"signal.signal(signal.SIGTERM, _term)\n"
+func waitOnTerm(mark, wait string) string {
+	return fmt.Sprintf("import os, signal, time\n"+
+		"def _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\n"+
+		"signal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
 }
 
 func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
-	dir := t.TempDir()
-	firstMark, release := filepath.Join(dir, "first"), filepath.Join(dir, "release")
-	appMark, pageMark := filepath.Join(dir, "app"), filepath.Join(dir, "page")
-	held := map[string][]byte{}
+	dir, held := t.TempDir(), map[string][]byte{}
+	firstMark, release, appMark, pageMark := filepath.Join(dir, "1"), filepath.Join(dir, "r"), filepath.Join(dir, "a"), filepath.Join(dir, "p")
 	r := run(t, repository(t, held)("session"))
-
-	goFiles := func(main string) []byte {
+	goApp := func(main string) []byte {
 		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
 	}
-	r.post(runtimecontract.ReloadPath, goFiles(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
+	r.post(runtimecontract.ReloadPath, goApp(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
 	first := r.pid()
 
 	reloaded := make(chan string, 1)
-	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goFiles(app("second"))) }()
-	r.wait("the previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goApp(app("second"))) }()
+	r.wait("previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
 	r.serves("second")
 	if !alive(first) {
-		t.Fatal("the next app did not serve until the previous one exited")
+		t.Fatal("next app waited for previous app to exit")
 	}
 	select {
 	case early := <-reloaded:
-		t.Fatalf("reload answered while the previous app was still stopping: %s", early)
+		t.Fatalf("reload answered early: %s", early)
 	default:
 	}
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("reload: %s", reply)
-	}
-	if alive(first) || at(firstMark) != "clean" {
-		t.Fatalf("previous app alive=%v state=%q", alive(first), at(firstMark))
+	_ = os.WriteFile(release, nil, 0o600)
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || alive(first) || at(firstMark) != "c" {
+		t.Fatalf("reload=%q alive=%v mark=%q", reply, alive(first), at(firstMark))
 	}
 
 	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
 	r.stop()
 	_ = r.exits(4 * time.Second)
-	if at(appMark) != "clean" || at(pageMark) != "clean" {
-		t.Fatalf("app=%q, page=%q", at(appMark), at(pageMark))
+	if at(appMark) != "c" || at(pageMark) != "c" {
+		t.Fatalf("app=%q page=%q", at(appMark), at(pageMark))
 	}
 }
 
 func TestAppAndPageServerStartInParallel(t *testing.T) {
 	pyPaged := func(lock, server, main string) map[string]string {
-		files := paged(server, "")
-		maps.Copy(files, source(lock, main, true))
-		delete(files, "server.go")
-		delete(files, "go.mod")
+		files := source(lock, main, true)
+		files["vite.config.ts"], files["page.py"] = `import { holon } from "holon-ui/vite";`, server
 		return files
 	}
-	waitFor := func(path string) string {
-		return "import os, time\nwhile not os.path.exists(" + strconv.Quote(path) + "):\n    time.sleep(0.01)\n"
+	rendezvous := func(mark, other string) string {
+		return fmt.Sprintf("import os, time\nopen(%q,'w').close()\nwhile not os.path.exists(%q): time.sleep(0.01)\n", mark, other)
 	}
-	writePids := func(path string) string {
-		q := strconv.Quote(path)
-		return "open(" + q + "+'.tmp', 'w').write(f'{os.getpid()} {_c.pid}')\nos.replace(" + q + "+'.tmp', " + q + ")\n"
+	sibling := func(pids, ready string) string {
+		return fmt.Sprintf("import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep','60'])\nprint('sibling',flush=True)\n%s"+
+			"open(%q+'.t','w').write(f'{os.getpid()} {_c.pid}')\nos.replace(%q+'.t',%q)\ntime.sleep(60)\n", ready, pids, pids, pids)
 	}
+	fail := func(pids, msg string) string {
+		return fmt.Sprintf("import os, time\nwhile not os.path.exists(%q): time.sleep(0.01)\nprint(%q,flush=True)\nraise SystemExit(1)\n", pids, msg)
+	}
+	tcpReady := "socket.create_server((os.environ['HOST'],int(os.environ['PORT']))).accept()[0].close()\n"
+	unixReady := "u=socket.socket(socket.AF_UNIX); u.bind(os.environ['HOLON_PAGE_SOCKET']); u.listen(1); u.accept()[0].close()\n"
 
-	dir := t.TempDir()
+	dir, held := t.TempDir(), map[string][]byte{}
 	appUp, pageUp := filepath.Join(dir, "app.up"), filepath.Join(dir, "page.up")
-	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 
-	rendezvous := func(mark, other string) string {
-		return "import os\nopen(" + strconv.Quote(mark) + ", 'w').close()\n" + waitFor(other)
-	}
 	first := save(held, overlay(pyPaged("one", rendezvous(pageUp, appUp)+pageServer, rendezvous(appUp, pageUp)+app("first"))))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -200,39 +186,26 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 	r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)
 
 	for _, tc := range []struct {
-		name, lock, pageScript, appScript, wantOutput, wantErr string
+		name, lock string
+		pageFails  bool
+		ready      string
+		msg, err   string
 	}{
-		{
-			"page fails after app starts", "two",
-			waitFor("$PIDS") + "print('page boom', flush=True)\nraise SystemExit(3)\n",
-			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('serving', flush=True)\n" +
-				"_s = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n_s.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
-			"uv sync\nnpm install\npage boom\n", "page server exited before ready",
-		},
-		{
-			"app fails after page starts", "three",
-			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('page ready', flush=True)\n" +
-				"_t = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n" +
-				"_u = socket.socket(socket.AF_UNIX)\n_u.bind(os.environ['HOLON_PAGE_SOCKET']); _u.listen(1)\n" +
-				"_t.accept()[0].close(); _u.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
-			waitFor("$PIDS") + "print('app boom', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp boom\n", "application exited before ready",
-		},
-		{
-			"app fails while page starts", "four",
-			"import os, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\n$WRITE\ntime.sleep(60)\n",
-			waitFor("$PIDS") + "print('app early', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp early\n", "application exited before ready",
-		},
+		{"page fails after app starts", "two", true, tcpReady, "page boom", "page server exited before ready"},
+		{"app fails after page starts", "three", false, tcpReady + unixReady, "app boom", "application exited before ready"},
+		{"app fails while page starts", "four", false, "", "app early", "application exited before ready"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pids := filepath.Join(t.TempDir(), "pids")
-			expand := strings.NewReplacer(strconv.Quote("$PIDS"), strconv.Quote(pids), "$WRITE", writePids(pids)).Replace
+			pageScript, appScript := sibling(pids, tc.ready), fail(pids, tc.msg)
+			if tc.pageFails {
+				pageScript, appScript = appScript, pageScript
+			}
 			var reply runtimecontract.BuildReply
 			r.within(15*time.Second, func() {
-				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, expand(tc.pageScript), expand(tc.appScript)))), "/chat/"), http.StatusInternalServerError, tc.wantOutput)
+				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, pageScript, appScript))), "/chat/"), http.StatusInternalServerError, "uv sync\nnpm install\n"+tc.msg+"\n")
 			})
-			if !strings.Contains(reply.Error, tc.wantErr) {
+			if !strings.Contains(reply.Error, tc.err) {
 				t.Fatalf("reply %+v", reply)
 			}
 			data, _ := os.ReadFile(pids)
@@ -256,12 +229,10 @@ import http.server, json, os, runpy, signal, socket, socketserver, sys, time
 from contextlib import suppress
 
 if sys.argv[1:4] != ["-m", "holon.serve", "--zygote"]:
-    args = sys.argv[3:] if sys.argv[1:3] == ["-m", "holon.serve"] else sys.argv[1:]
-    os.execvp("python3", ["python3", *args])
+    os.execvp("python3", ["python3", *(sys.argv[3:] if sys.argv[1:3] == ["-m", "holon.serve"] else sys.argv[1:])])
 if open("uv.lock").read().strip() == "legacy":
     open(os.environ["LEGACY_PROBES"], "a").write("probe\n")
-    print("unsupported --zygote", file=sys.stderr)
-    raise SystemExit(2)
+    print("unsupported --zygote", file=sys.stderr); raise SystemExit(2)
 
 sock_path, workers = sys.argv[4], set()
 open(os.environ["ZYGOTE_PID"], "w").write(str(os.getpid()))
@@ -272,64 +243,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def reply(self, status, payload):
         body = json.dumps(payload).encode()
-        with suppress(BrokenPipeError, ConnectionResetError):
-            self.send_response(status)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        with suppress(OSError):
+            self.send_response(status); self.send_header("content-length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
         host, port = req.get("host") or "127.0.0.1", req.get("port") or 0
         if "# gone" in open(req["entry"]).read():
-            dead = os.fork()
-            if dead == 0: os._exit(0)
-            while True:
-                try: os.kill(dead, 0)
-                except ProcessLookupError: break
-                time.sleep(0.005)
-            self.reply(200, {"pid": dead, "host": host, "port": 1})
-            return
+            return self.reply(200, {"pid": 9999999, "host": host, "port": 1})
         if port == 0:
             with socket.socket() as s:
-                s.bind((host, 0))
-                port = s.getsockname()[1]
+                s.bind((host, 0)); port = s.getsockname()[1]
         sys.stdout.flush(); sys.stderr.flush()
         pid = os.fork()
         if pid == 0:
             os.setpgrp()
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD):
-                signal.signal(sig, signal.SIG_DFL)
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD): signal.signal(sig, signal.SIG_DFL)
             os.close(server.fileno()); os.close(self.connection.fileno())
             os.environ["HOST"], os.environ["PORT"] = host, str(port)
-            try:
-                runpy.run_path(req["entry"], run_name="__main__")
-            except SystemExit as e:
-                os._exit(e.code if isinstance(e.code, int) else 1)
-            except BaseException as e:
-                print(f"Traceback: {e}", file=sys.stderr, flush=True)
-                os._exit(1)
+            try: runpy.run_path(req["entry"], run_name="__main__")
+            except SystemExit as e: os._exit(e.code if isinstance(e.code, int) else 1)
             os._exit(0)
         with suppress(OSError): os.setpgid(pid, pid)
         workers.add(pid)
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
+        for _ in range(500):
             try:
                 with socket.create_connection((host, port), timeout=0.05):
-                    self.reply(200, {"pid": pid, "host": host, "port": port})
-                    return
+                    return self.reply(200, {"pid": pid, "host": host, "port": port})
             except OSError:
                 try: os.kill(pid, 0)
-                except ProcessLookupError:
-                    workers.discard(pid)
-                    break
+                except ProcessLookupError: workers.discard(pid); break
                 time.sleep(0.02)
         with suppress(ProcessLookupError): os.killpg(pid, signal.SIGKILL)
         self.reply(500, {"error": "worker exited"})
 
 server = socketserver.UnixStreamServer(sock_path, Handler)
-try:
-    server.serve_forever(poll_interval=0.05)
+try: server.serve_forever(poll_interval=0.05)
 finally:
     server.server_close()
     with suppress(OSError): os.unlink(sock_path)
@@ -338,8 +286,8 @@ finally:
 `
 
 func TestPythonZygoteReloads(t *testing.T) {
-	dir := t.TempDir()
-	zygotePIDFile, legacyProbes, zygotePy := filepath.Join(dir, "zygote.pid"), filepath.Join(dir, "legacy.probes"), filepath.Join(dir, "zygote_python")
+	dir, held := t.TempDir(), map[string][]byte{}
+	zygotePIDFile, legacyProbes, zygotePy := filepath.Join(dir, "z.pid"), filepath.Join(dir, "probes"), filepath.Join(dir, "z.py")
 	if err := os.WriteFile(zygotePy, []byte(fakeZygotePython), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -347,28 +295,33 @@ func TestPythonZygoteReloads(t *testing.T) {
 	t.Setenv("LEGACY_PROBES", legacyProbes)
 	t.Setenv("ZYGOTE_PY", zygotePy)
 
-	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 	uvBin := filepath.Join(filepath.SplitList(os.Getenv("PATH"))[0], "uv")
-	customUV := "#!/bin/sh\necho \"uv $*\"\ncat pyproject.toml uv.lock > /dev/null\nmkdir -p .venv/bin && cp \"$ZYGOTE_PY\" .venv/bin/python\n"
-	if err := os.WriteFile(uvBin, []byte(customUV), 0o700); err != nil {
+	if err := os.WriteFile(uvBin, []byte("#!/bin/sh\necho \"uv $*\"\ncat pyproject.toml uv.lock > /dev/null\nmkdir -p .venv/bin && cp \"$ZYGOTE_PY\" .venv/bin/python\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	zygotePID := func() int {
-		id, _ := strconv.Atoi(strings.TrimSpace(at(zygotePIDFile)))
-		return id
+	zygotePID := func() int { id, _ := strconv.Atoi(strings.TrimSpace(at(zygotePIDFile))); return id }
+	mustZygote := func(want int) int {
+		t.Helper()
+		got := zygotePID()
+		if got == 0 || !alive(got) || (want != 0 && got != want) {
+			t.Fatalf("zygote=%d alive=%v want=%d", got, alive(got), want)
+		}
+		return got
 	}
-	savePy := func(lock, main string) []byte {
-		return reload(save(held, overlay(source(lock, main, false))), false)
+	savePy := func(lock, main string) []byte { return reload(save(held, overlay(source(lock, main, false))), false) }
+	apply := func(lock, main, out, serves string) {
+		t.Helper()
+		r.post(runtimecontract.ReloadPath, savePy(lock, main), http.StatusOK, out)
+		r.serves(serves)
 	}
 
-	firstMark, release := filepath.Join(dir, "first.mark"), filepath.Join(dir, "release")
-	r.post(runtimecontract.ReloadPath, savePy("v1", waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "uv sync\n")
-	r.serves("first")
-	z1, w1 := zygotePID(), r.pid()
-	if z1 == 0 || w1 == 0 || z1 == w1 || !alive(z1) || !alive(w1) {
-		t.Fatalf("z1=%d (alive=%v) w1=%d (alive=%v)", z1, alive(z1), w1, alive(w1))
+	firstMark, release := filepath.Join(dir, "1"), filepath.Join(dir, "r")
+	apply("v1", waitOnTerm(firstMark, release)+app("first"), "uv sync\n", "first")
+	z1, w1 := mustZygote(0), r.pid()
+	if w1 == 0 || z1 == w1 || !alive(w1) {
+		t.Fatalf("z1=%d w1=%d alive=%v", z1, w1, alive(w1))
 	}
 
 	reloaded := make(chan string, 1)
@@ -377,38 +330,27 @@ func TestPythonZygoteReloads(t *testing.T) {
 	r.wait("previous zygote worker receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
 	r.serves("second")
 	if !alive(w1) {
-		t.Fatal("next worker did not serve while previous worker drained")
+		t.Fatal("next worker waited for previous worker")
 	}
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatal(err)
+	_ = os.WriteFile(release, nil, 0o600)
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || mustZygote(z1) != z1 || r.pid() == w1 || alive(w1) || at(firstMark) != "c" {
+		t.Fatalf("reload=%q w1=%d alive=%v mark=%q", reply, w1, alive(w1), at(firstMark))
 	}
-	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("overlapped reload: %s", reply)
+
+	for _, tc := range []struct{ name, code, out string }{
+		{"crashing worker", `import sys; print("Traceback: broken", file=sys.stderr, flush=True); raise SystemExit(1)`, "Traceback: broken\n"},
+		{"untrackable worker pid", "# gone\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if reply := r.post(runtimecontract.ReloadPath, savePy("v1", tc.code), http.StatusInternalServerError, tc.out); !strings.Contains(reply.Error, "application exited before ready") {
+				t.Fatalf("reply %+v", reply)
+			}
+			r.poll("second")
+			mustZygote(z1)
+		})
 	}
+
 	w2 := r.pid()
-	if zNow := zygotePID(); zNow != z1 || !alive(z1) || w2 == w1 || alive(w1) || at(firstMark) != "clean" {
-		t.Fatalf("z=%d (want %d, alive=%v) w2=%d w1=%d (alive=%v, mark=%q)", zNow, z1, alive(z1), w2, w1, alive(w1), at(firstMark))
-	}
-
-	crashing := `import sys; print("Traceback: broken", file=sys.stderr, flush=True); raise SystemExit(1)`
-	reply := r.post(runtimecontract.ReloadPath, savePy("v1", crashing), http.StatusInternalServerError, "Traceback: broken\n")
-	if !strings.Contains(reply.Error, "application exited before ready") {
-		t.Fatalf("reply %+v", reply)
-	}
-	r.poll("second")
-	if zygotePID() != z1 || !alive(z1) {
-		t.Fatalf("zygote was not reused across failed reload and restore: z1=%d alive=%v now=%d", z1, alive(z1), zygotePID())
-	}
-
-	if gone := r.post(runtimecontract.ReloadPath, savePy("v1", "# gone\n"), http.StatusInternalServerError, ""); !strings.Contains(gone.Error, "application exited before ready") {
-		t.Fatalf("untrackable worker reply %+v", gone)
-	}
-	r.poll("second")
-	if zygotePID() != z1 || !alive(z1) {
-		t.Fatalf("zygote not reused after untrackable worker: z1=%d alive=%v now=%d", z1, alive(z1), zygotePID())
-	}
-
-	w2 = r.pid()
 	if err := syscall.Kill(w2, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -418,55 +360,51 @@ func TestPythonZygoteReloads(t *testing.T) {
 	})
 	r.post(runtimecontract.ReloadPath, second, http.StatusOK, "")
 	r.serves("second")
-	if zygotePID() != z1 || !alive(z1) || r.pid() == w2 {
-		t.Fatalf("zygote not reused after worker crash: z1=%d now=%d w2=%d w3=%d", z1, zygotePID(), w2, r.pid())
+	if mustZygote(z1); r.pid() == w2 {
+		t.Fatalf("worker not restarted: %d", w2)
 	}
 
-	hangStarted := filepath.Join(dir, "hang.started")
-	hanging := savePy("v1", "import time\nopen("+strconv.Quote(hangStarted)+", 'w').close()\ntime.sleep(60)\n")
+	hangStarted := filepath.Join(dir, "hang")
 	hangCtx, hangCancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer hangCancel()
 	canceled := make(chan string, 1)
-	go func() { canceled <- r.ask(hangCtx, runtimecontract.ReloadPath, hanging) }()
+	go func() {
+		canceled <- r.ask(hangCtx, runtimecontract.ReloadPath, savePy("v1", fmt.Sprintf("import time\nopen(%q,'w').close()\ntime.sleep(60)\n", hangStarted)))
+	}()
 	r.wait("hanging worker starts", func() bool { return at(hangStarted) != "nothing" })
 	hangCancel()
 	if ans := <-canceled; !strings.Contains(ans, "canceled") {
 		t.Fatalf("canceled reload: %s", ans)
 	}
 	r.poll("second")
-	zAfterCancel := zygotePID()
+	zAfterCancel := mustZygote(0)
 	if zAfterCancel == z1 || alive(z1) {
-		t.Fatalf("canceled reload did not replace stuck zygote: old=%d (alive=%v) new=%d", z1, alive(z1), zAfterCancel)
+		t.Fatalf("canceled reload kept stuck zygote %d (alive=%v)", z1, alive(z1))
 	}
 
-	r.post(runtimecontract.ReloadPath, savePy("v2", app("reinstalled")), http.StatusOK, "uv sync\n")
-	r.serves("reinstalled")
-	z2 := zygotePID()
-	if z2 == zAfterCancel || alive(zAfterCancel) || !alive(z2) {
-		t.Fatalf("reinstall did not replace zygote: prev=%d (alive=%v) z2=%d (alive=%v)", zAfterCancel, alive(zAfterCancel), z2, alive(z2))
+	apply("v2", app("reinstalled"), "uv sync\n", "reinstalled")
+	z2 := mustZygote(0)
+	if z2 == zAfterCancel || alive(zAfterCancel) {
+		t.Fatalf("reinstall kept zygote %d (alive=%v)", zAfterCancel, alive(zAfterCancel))
 	}
 
-	r.post(runtimecontract.ReloadPath, savePy("legacy", app("legacy1")), http.StatusOK, "uv sync\n")
-	r.serves("legacy1")
+	apply("legacy", app("legacy1"), "uv sync\n", "legacy1")
 	if alive(z2) {
-		t.Fatalf("reinstall to legacy sdk leaked zygote %d", z2)
+		t.Fatalf("legacy reinstall leaked zygote %d", z2)
 	}
-	r.post(runtimecontract.ReloadPath, savePy("legacy", app("legacy2")), http.StatusOK, "")
-	r.serves("legacy2")
+	apply("legacy", app("legacy2"), "", "legacy2")
 	if probes := strings.Fields(at(legacyProbes)); len(probes) != 1 {
-		t.Fatalf("legacy --zygote probes = %d, want 1", len(probes))
+		t.Fatalf("legacy probes = %d, want 1", len(probes))
 	}
 
-	r.post(runtimecontract.ReloadPath, savePy("v3", app("upgraded")), http.StatusOK, "uv sync\n")
-	r.serves("upgraded")
-	z3, wLast := zygotePID(), r.pid()
-	if z3 == z2 || !alive(z3) || !alive(wLast) {
-		t.Fatalf("upgrade after legacy did not start zygote: z3=%d alive=%v wLast=%d alive=%v", z3, alive(z3), wLast, alive(wLast))
+	apply("v3", app("upgraded"), "uv sync\n", "upgraded")
+	z3, wLast := mustZygote(0), r.pid()
+	if z3 == z2 || !alive(wLast) {
+		t.Fatalf("upgrade z3=%d wLast=%d alive=%v", z3, wLast, alive(wLast))
 	}
-
 	r.stop()
 	_ = r.exits(5 * time.Second)
 	if alive(z3) || alive(wLast) {
-		t.Fatalf("shutdown leaked processes: z3=%d (alive=%v) wLast=%d (alive=%v)", z3, alive(z3), wLast, alive(wLast))
+		t.Fatalf("shutdown leaked z3=%d (%v) wLast=%d (%v)", z3, alive(z3), wLast, alive(wLast))
 	}
 }

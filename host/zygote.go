@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json/v2"
@@ -16,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/holon-sh/protocol"
 	"golang.org/x/sys/unix"
 )
 
@@ -77,7 +75,7 @@ func (s *supervisor) spawnApp(ctx context.Context, argv []string, output io.Writ
 		sock := s.root + ".zygote.sock"
 		_ = os.Remove(sock)
 		z := &zygote{control: controlClient(sock), out: tee{to: io.Discard}, err: tee{to: io.Discard}}
-		c, err := s.startChild(ctx, "zygote", "unix", sock, append(slices.Clone(pythonServe), "--zygote", sock), &z.out, &z.err)
+		c, err := s.startChild(ctx, "zygote", "unix", sock, append(argv[:3:3], "--zygote", sock), &z.out, &z.err)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
@@ -98,14 +96,7 @@ func (s *supervisor) reloadZygote(ctx context.Context, entry string, output io.W
 		z.out.set(os.Stdout)
 		z.err.set(os.Stderr)
 	}()
-	body, _ := json.Marshal(struct {
-		Entry string `json:"entry"`
-		Host  string `json:"host"`
-		Port  int    `json:"port"`
-	}{Entry: entry, Host: "127.0.0.1"})
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://zygote/reload", bytes.NewReader(body))
-	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	response, err := z.control.Do(request)
+	response, err := postJSON(ctx, z.control, "http://zygote/reload", map[string]any{"entry": entry, "host": "127.0.0.1", "port": 0})
 	if err != nil {
 		stop(s.dropZygote())
 		if ctx.Err() != nil {
@@ -121,10 +112,10 @@ func (s *supervisor) reloadZygote(ctx context.Context, entry string, output io.W
 		Error string `json:"error"`
 	}
 	if err := json.UnmarshalRead(response.Body, &reply); err == nil {
-		if response.StatusCode == http.StatusOK && reply.PID > 0 && reply.Port > 0 {
+		switch {
+		case response.StatusCode == http.StatusOK && reply.PID > 0 && reply.Port > 0:
 			return watchWorker(reply.PID, net.JoinHostPort(cmp.Or(reply.Host, "127.0.0.1"), strconv.Itoa(reply.Port)))
-		}
-		if response.StatusCode == http.StatusInternalServerError {
+		case response.StatusCode == http.StatusInternalServerError:
 			time.Sleep(20 * time.Millisecond)
 			return nil, fmt.Errorf("application exited before ready: %s", cmp.Or(reply.Error, response.Status))
 		}
@@ -139,14 +130,13 @@ func watchWorker(pid int, address string) (*child, error) {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		return nil, fmt.Errorf("application exited before ready: %w", err)
 	}
-	done := make(chan struct{})
 	f := os.NewFile(uintptr(fd), "pidfd")
 	alive, cancel := context.WithCancel(context.Background())
-	c := &child{name: "application", address: address, exited: "exited", cancel: cancel, done: done}
+	c := &child{name: "application", address: address, exited: "exited", cancel: cancel, done: make(chan struct{})}
 	stopCancel := context.AfterFunc(alive, func() {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		select {
-		case <-done:
+		case <-c.done:
 		case <-time.After(5 * time.Second):
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		}
@@ -154,16 +144,15 @@ func watchWorker(pid int, address string) (*child, error) {
 	go func() {
 		if rc, err := f.SyscallConn(); err == nil {
 			_ = rc.Read(func(u uintptr) bool {
-				pfd := []unix.PollFd{{Fd: int32(u), Events: unix.POLLIN}}
-				n, _ := unix.Poll(pfd, 0)
+				n, _ := unix.Poll([]unix.PollFd{{Fd: int32(u), Events: unix.POLLIN}}, 0)
 				return n != 0
 			})
 		}
 		stopCancel()
 		cancel()
-		_ = f.Close()
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		close(done)
+		_ = f.Close()
+		close(c.done)
 	}()
 	return c, nil
 }
