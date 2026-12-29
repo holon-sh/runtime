@@ -57,7 +57,8 @@ type supervisor struct {
 	returning bool
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
 	// of. It does not change.
-	seeded []string
+	seeded  []string
+	standby standby
 }
 
 // job is a reload or a build that was asked for, with its overlay staged.
@@ -124,6 +125,9 @@ func Run(ctx context.Context) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
+	if err := s.standby.configure(); err != nil {
+		return err
+	}
 	seeded, err := os.ReadDir(os.Getenv(seedEnv))
 	if err != nil {
 		return err
@@ -218,9 +222,12 @@ func (s *supervisor) restore(ctx context.Context) error {
 	var next *staged
 	var back *runtimecontract.Reload
 	if err := s.unasked(ctx, func(ctx context.Context) error {
-		place, err := where()
+		place, ok, err := s.standby.restorePlace()
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
+		}
+		if !ok {
+			return nil
 		}
 		repository := s.repository(place, place.Repository, place.Token)
 		if back, err = recorded(ctx, repository, place.Tag); err != nil {
@@ -416,9 +423,11 @@ func (s *supervisor) ask(r *http.Request) answer {
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}
 	}
-	if asked.place, err = where(); err != nil {
+	var commit, release func()
+	if asked.place, commit, release, err = s.standby.prepare(r); err != nil {
 		return answer{err: err}
 	}
+	defer release()
 	select {
 	case s.staging <- struct{}{}:
 		defer func() { <-s.staging }()
@@ -430,6 +439,11 @@ func (s *supervisor) ask(r *http.Request) answer {
 	}
 	defer func() { _ = remove(asked.next.dir) }()
 	s.waiting.Add(1)
+	if asked.ctx.Err() != nil {
+		s.waiting.Add(-1)
+		return answer{err: errEnded}
+	}
+	commit()
 	select {
 	case s.asked <- asked:
 		return <-asked.done
@@ -581,9 +595,9 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads
 // it again.
-func where() (runtimecontract.OverlayRecord, error) {
+func where(file string) (runtimecontract.OverlayRecord, error) {
 	var record runtimecontract.OverlayRecord
-	data, _ := os.ReadFile(os.Getenv(runtimecontract.OverlayFileEnv))
+	data, _ := os.ReadFile(file)
 	if protocol.DecodeJSONNonNull(data, &record) != nil || record.Location() == nil {
 		return record, errors.New("invalid " + runtimecontract.OverlayFileEnv)
 	}

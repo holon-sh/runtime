@@ -117,7 +117,7 @@ func remains(group int) string {
 // command runs argv in the source directory, in a process group of its own that ends with ctx.
 func (s *supervisor) command(ctx context.Context, argv []string, env ...string) *exec.Cmd {
 	command := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	command.Dir, command.Env = s.root, append(append(os.Environ(), "PWD="+s.root), env...)
+	command.Dir, command.Env = s.root, s.standby.childEnv(s.root, env)
 	if s.held.profile == recipe.Deployment {
 		command.Env = append(command.Env, "SOURCE_DATE_EPOCH=0")
 	}
