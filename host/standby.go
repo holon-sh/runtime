@@ -83,7 +83,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 			if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
 				return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
 			}
-			return incoming.Overlay, b.commit(incoming, verify)
+			return incoming.Overlay, b.commit(cur, incoming, verify)
 		}
 		<-b.claiming
 	}
@@ -93,14 +93,14 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 	if !cur.SameBinding(*incoming) {
 		return place, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	}
-	return incoming.Overlay, b.commit(incoming, verify)
+	return incoming.Overlay, b.commit(cur, incoming, verify)
 }
 
-func (b *standby) commit(claim *runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
+func (b *standby) commit(cur, claim *runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
 	if err := verify(claim.Overlay); err != nil {
 		return err
 	}
-	b.latched.Store(claim)
+	b.latched.CompareAndSwap(cur, claim)
 	return nil
 }
 

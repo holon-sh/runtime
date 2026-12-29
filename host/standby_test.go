@@ -48,16 +48,17 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
 }
 
 func TestStandbyBootErrors(t *testing.T) {
-	for _, tc := range []struct{ file, registry string }{
-		{"", ""},
-		{"/tmp/overlay", "http://127.0.0.1:5000"},
-		{"", "http://registry.example:5000/v2"},
+	t.Setenv(reloadDirEnv, t.TempDir())
+	t.Setenv(seedEnv, t.TempDir())
+	for _, tc := range []struct{ file, registry, want string }{
+		{"", "", runtimecontract.OverlayFileEnv},
+		{"/tmp/overlay", "http://127.0.0.1:5000", runtimecontract.OverlayFileEnv},
+		{"", "http://registry.example:5000/v2", "invalid " + runtimecontract.OverlayRegistryEnv},
 	} {
-		t.Setenv(reloadDirEnv, t.TempDir())
 		t.Setenv(runtimecontract.OverlayFileEnv, tc.file)
 		t.Setenv(runtimecontract.OverlayRegistryEnv, tc.registry)
-		if err := Run(t.Context()); err == nil {
-			t.Fatalf("Run(file=%q, registry=%q) = nil, want error", tc.file, tc.registry)
+		if err := Run(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("Run(file=%q, registry=%q) = %v, want %q", tc.file, tc.registry, err, tc.want)
 		}
 	}
 }
