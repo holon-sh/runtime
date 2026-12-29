@@ -269,7 +269,7 @@ func (s *supervisor) appHandler(target *url.URL) http.Handler {
 	}
 }
 
-func (s *supervisor) startChild(name string, argv []string, stdout, stderr io.Writer, env ...string) (*child, error) {
+func (s *supervisor) startChild(ctx context.Context, name, network, address string, argv []string, stdout, stderr io.Writer, env ...string) (*child, error) {
 	alive, cancel := context.WithCancel(context.Background())
 	command := s.command(alive, argv, env...)
 	command.Cancel = func() error { return syscall.Kill(-command.Process.Pid, syscall.SIGTERM) }
@@ -279,7 +279,7 @@ func (s *supervisor) startChild(name string, argv []string, stdout, stderr io.Wr
 		cancel()
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
-	c := &child{name: name, cancel: cancel, done: make(chan struct{})}
+	c := &child{name: name, address: address, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		_ = command.Wait()
 		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
@@ -287,6 +287,9 @@ func (s *supervisor) startChild(name string, argv []string, stdout, stderr io.Wr
 		c.exited = fmt.Sprint(command.ProcessState)
 		close(c.done)
 	}()
+	if err := c.accepts(ctx, network, address); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -296,15 +299,7 @@ func (s *supervisor) spawn(ctx context.Context, name string, argv []string, outp
 		return nil, err
 	}
 	host, port, _ := net.SplitHostPort(address)
-	c, err := s.startChild(name, argv, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr), append(env, "HOST="+host, "PORT="+port)...)
-	if err != nil {
-		return nil, err
-	}
-	c.address = address
-	if err := c.accepts(ctx, "tcp", address); err != nil {
-		return nil, err
-	}
-	return c, nil
+	return s.startChild(ctx, name, "tcp", address, argv, io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr), append(env, "HOST="+host, "PORT="+port)...)
 }
 
 // accepts waits until the child accepts connections at address, and stops one that does not.
