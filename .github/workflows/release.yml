@@ -10,12 +10,15 @@ jobs:
   images:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
     env:
       SOURCE_DATE_EPOCH: 0
+      REGISTRY: ghcr.io/holon-sh
+      TAG: ${{ github.ref_name }}
+      PLATFORMS: linux/amd64,linux/arm64
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -25,25 +28,43 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Publish the runtime image
-        id: runtime
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: development/Dockerfile
-          target: runtime
-          platforms: linux/amd64,linux/arm64
-          outputs: type=image,name=ghcr.io/holon-sh/runtime:${{ github.ref_name }},push=true,rewrite-timestamp=true
-      - name: Publish the development image
-        id: development
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: development/Dockerfile
-          build-args: RUNTIME_IMAGE=ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}
-          platforms: linux/amd64,linux/arm64
-          outputs: type=image,name=ghcr.io/holon-sh/development:${{ github.ref_name }},push=true,rewrite-timestamp=true
-      - name: Report the digests the holon chart pins
+      - name: Build and push runtime and toolchain images
         run: |
-          echo "ghcr.io/holon-sh/runtime@${{ steps.runtime.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "ghcr.io/holon-sh/development@${{ steps.development.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx bake \
+            -f images/docker-bake.hcl \
+            --provenance=false \
+            --metadata-file /tmp/bake-metadata.json \
+            --set '*.output=type=image,push=true,rewrite-timestamp=true'
+      - name: Generate runtime-catalog.json
+        run: |
+          set -euo pipefail
+          jq -e '
+            {
+              images: (
+                to_entries
+                | map(
+                    (.value["image.name"] | split(",")[0] | sub(":[^/:]+$"; "")) as $repo
+                    | ($repo | split("/") | last) as $name
+                    | { key: $name, value: "\($repo)@\(.value["containerimage.digest"])" }
+                  )
+                | sort_by(.key)
+                | from_entries
+              )
+            }
+          ' /tmp/bake-metadata.json > runtime-catalog.json
+          jq -e '
+            ["runtime-go","runtime-node24","runtime-python3.13","runtime-python3.14","runtime-python3.15","dev-py-node","dev-go"] as $req
+            | (.images | keys | sort) == ($req | sort)
+            and ([.images[] | test("^ghcr\\.io/holon-sh/[a-z0-9._-]+@sha256:[0-9a-f]{64}$")] | all)
+          ' runtime-catalog.json >/dev/null
+          {
+            echo '```json'
+            cat runtime-catalog.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload runtime-catalog.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: runtime-catalog
+          path: runtime-catalog.json
+          if-no-files-found: error
