@@ -2,13 +2,8 @@ package host
 
 import (
 	"cmp"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
 )
 
 const goSeedEnv = "HOLON_GO_SEED"
@@ -18,43 +13,24 @@ func seedGoCache(root string) {
 	if !filepath.IsAbs(seed) {
 		return
 	}
-	seedTree(filepath.Join(seed, "mod"), cmp.Or(os.Getenv("GOMODCACHE"), filepath.Join(root, "cache", "go")), "")
-	buildDst := filepath.Join(root, "cache", "go-build")
-	if seedTree(filepath.Join(seed, "build"), buildDst, "-d") {
-		writeAtomic(filepath.Join(buildDst, "trim.txt"), strconv.AppendInt(nil, time.Now().Unix(), 10))
-	}
+	seedTree(filepath.Join(seed, "mod"), cmp.Or(os.Getenv("GOMODCACHE"), filepath.Join(root, "cache", "go")))
+	seedTree(filepath.Join(seed, "build"), filepath.Join(root, "cache", "go-build"))
 }
 
-func seedTree(src, dst, linkSuffix string) bool {
-	if !filepath.IsAbs(dst) {
-		return false
+func seedTree(src, dst string) {
+	dst = filepath.Clean(dst)
+	if !filepath.IsAbs(dst) || !isDir(src) {
+		return
 	}
-	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, path[len(src):])
-		switch {
-		case entry.IsDir():
-			return os.MkdirAll(target, 0o755)
-		case linkSuffix != "" && strings.HasSuffix(path, linkSuffix):
-			_ = os.Symlink(path, target)
-		default:
-			if _, err := os.Lstat(target); err != nil {
-				if data, err := os.ReadFile(path); err == nil {
-					writeAtomic(target, data)
-				}
-			}
-		}
-		return nil
-	}) == nil
-}
-
-func writeAtomic(target string, data []byte) {
-	if tmp, err := os.CreateTemp(filepath.Dir(target), ".seed-*"); err == nil {
-		_, err = tmp.Write(data)
-		if errors.Join(err, tmp.Chmod(0o644), tmp.Close()) != nil || os.Rename(tmp.Name(), target) != nil {
-			_ = os.Remove(tmp.Name())
-		}
+	if entries, err := os.ReadDir(dst); err == nil && len(entries) > 0 {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return
+	}
+	stage := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".seed")
+	_ = os.RemoveAll(stage)
+	if err := os.CopyFS(stage, os.DirFS(src)); err != nil || os.Rename(stage, dst) != nil {
+		_ = os.RemoveAll(stage)
 	}
 }

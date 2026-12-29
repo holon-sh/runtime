@@ -5,21 +5,20 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
-	"time"
 )
 
 func TestGoCacheSeed(t *testing.T) {
 	depMod, depData := "module example.test/dep\ngo 1.27.0\n", "seed"
 	depGo := "package dep\nimport _ \"embed\"\n//go:embed data.txt\nvar value string\nfunc Value() string { return value }\n"
 	zipSum := sha256.Sum256(fmt.Appendf(nil, "%x  example.test/dep@v1.0.0/data.txt\n%x  example.test/dep@v1.0.0/dep.go\n%x  example.test/dep@v1.0.0/go.mod\n", sha256.Sum256([]byte(depData)), sha256.Sum256([]byte(depGo)), sha256.Sum256([]byte(depMod))))
-	seedRoot, appDir, root := t.TempDir(), t.TempDir(), t.TempDir()
+	seedRoot, badSeed, appDir, root := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	seedMod, seedBuild := filepath.Join(seedRoot, "mod"), filepath.Join(seedRoot, "build")
 	if err := errors.Join(
 		os.CopyFS(seedMod, fstest.MapFS{
@@ -30,7 +29,12 @@ func TestGoCacheSeed(t *testing.T) {
 			"cache/download/example.test/dep/@v/v1.0.0.mod":     {Data: []byte(depMod)},
 			"cache/download/example.test/dep/@v/v1.0.0.ziphash": {Data: []byte("h1:" + base64.StdEncoding.EncodeToString(zipSum[:]) + "\n")},
 		}),
-		os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.test/app\ngo 1.27.0\nrequire example.test/dep v1.0.0\n"), 0o644),
+		os.CopyFS(appDir, fstest.MapFS{
+			"go.mod": {Data: []byte("module example.test/app\ngo 1.27.0\nrequire example.test/dep v1.0.0\n")},
+			"app.go": {Data: []byte("package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() }\n")},
+		}),
+		os.CopyFS(filepath.Join(badSeed, "mod"), fstest.MapFS{"a.txt": {Data: []byte("x")}}),
+		syscall.Mkfifo(filepath.Join(badSeed, "mod", "z.fifo"), 0o644),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -45,37 +49,28 @@ func TestGoCacheSeed(t *testing.T) {
 		return string(out)
 	}
 	runGo([]string{"GOMODCACHE=" + seedMod, "GOCACHE=" + seedBuild}, "build", "-mod=mod", "-buildvcs=false", "-trimpath", "example.test/dep")
-	if err := errors.Join(
-		os.Remove(filepath.Join(seedBuild, "trim.txt")),
-		filepath.WalkDir(seedRoot, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return err
-			}
-			return errors.Join(os.Chtimes(path, time.Unix(0, 0), time.Unix(0, 0)), os.Chmod(path, 0o444))
-		}),
-	); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("GOMODCACHE", "")
 	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "unused"))
-	var childEnv []string
-	for _, seed := range []string{"relative/seed", filepath.Join(t.TempDir(), "missing"), seedRoot, seedRoot} {
+	start := func(seed string) []string {
 		t.Setenv(goSeedEnv, seed)
 		sup, err := NewSupervisor(t.Context(), Config{RootDir: root})
 		if err != nil {
 			t.Fatal(err)
 		}
-		childEnv = sup.baseEnv()
-		sup.Close()
+		defer sup.Close()
+		return sup.baseEnv()
 	}
+	for _, seed := range []string{"relative/seed", filepath.Join(t.TempDir(), "missing"), badSeed} {
+		start(seed)
+	}
+	if entries := readDir(filepath.Join(root, "cache")); len(entries) != 0 {
+		t.Fatalf("failed seeds left %d cache entries", len(entries))
+	}
+	childEnv := start(seedRoot)
 	runGo(childEnv, "mod", "verify")
-	for _, tag := range []string{"-1", "-2"} {
-		if err := os.WriteFile(filepath.Join(appDir, "app.go"), fmt.Appendf(nil, "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + %q }\n", tag), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if out := runGo(childEnv, "build", "-v", "-buildvcs=false", "-trimpath", "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
-			t.Fatalf("build %s = %q; want example.test/app only", tag, out)
-		}
+	if out := runGo(childEnv, "build", "-v", "-buildvcs=false", "-trimpath", "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
+		t.Fatalf("build = %q; want example.test/app only", out)
 	}
+	start(seedRoot)
 	runGo(append(childEnv, "GODEBUG=gocacheverify=1"), "build", "-buildvcs=false", "-trimpath", "-a", "example.test/dep")
 }
