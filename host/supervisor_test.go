@@ -652,9 +652,9 @@ func TestReload(t *testing.T) {
 	if leader, err := syscall.Getpgid(exited); err != nil || syscall.Kill(leader, syscall.SIGKILL) != nil {
 		t.Fatal("the second app does not run")
 	}
-	for status, _ := r.send(http.MethodGet, "/", nil); status != http.StatusServiceUnavailable; status, _ = r.send(http.MethodGet, "/", nil) {
-	}
-	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "npm run build\n")
+	r.wait("the second app to restart", func() bool { return r.pid() != exited })
+	r.serves("second")
+	r.post(runtimecontract.ReloadPath, reload(second, true), http.StatusOK, "")
 	if alive(replaced) || alive(exited) {
 		t.Fatal("an earlier app still runs")
 	}
@@ -1275,26 +1275,91 @@ func TestASaveWhoseRecordFails(t *testing.T) {
 	_ = r.exits(3 * time.Second)
 }
 
-// TestAnAppThatExitsIsNotStartedAgain is of one that has exited by the time its save is recorded.
-func TestAnAppThatExitsIsNotStartedAgain(t *testing.T) {
-	held := map[string][]byte{}
-	r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/manifests/session") {
-			time.Sleep(300 * time.Millisecond)
+// TestAnAppThatExitsRestarts is of an app that exits after starting: it restarts in place while requests wait, resets
+// its backoff once healthy, stops after the restart limit, and gives way to a reload during backoff or a hanging restart.
+func TestAnAppThatExitsRestarts(t *testing.T) {
+	setupRestart := func(t *testing.T, delay, reset time.Duration) (*running, func(main, output string), func(), func() bool) {
+		d, rs, l := restartDelay, restartReset, restartLimit
+		restartDelay, restartReset, restartLimit = delay, reset, 2
+		t.Cleanup(func() { restartDelay, restartReset, restartLimit = d, rs, l })
+		held := map[string][]byte{}
+		r := run(t, behind(t, repository(t, held)("session"), func(w http.ResponseWriter, r *http.Request, registry http.Handler) {
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/manifests/session") {
+				time.Sleep(150 * time.Millisecond)
+			}
+			registry.ServeHTTP(w, r)
+		}))
+		post := func(main, output string) {
+			t.Helper()
+			r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", main, false))), false), http.StatusOK, output)
 		}
-		registry.ServeHTTP(w, r)
-	}))
-	exiting := `import os, socket
-open("starts", "a").write("x\n")
-socket.create_server((os.environ["HOST"], int(os.environ["PORT"]))).accept()
-`
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", exiting, false))), false), http.StatusOK, "uv sync\n")
-	time.Sleep(500 * time.Millisecond)
-	if starts := r.holds("starts"); starts != "x\n" {
-		t.Fatalf("starts %q", starts)
+		kill := func() {
+			t.Helper()
+			if err := syscall.Kill(r.pid(), syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+		}
+		down := func() bool {
+			status, _ := r.send(http.MethodGet, "/", nil)
+			return status == http.StatusServiceUnavailable
+		}
+		return r, post, kill, down
 	}
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source("one", app("next"), false))), false), http.StatusOK, "")
-	r.serves("next")
+	crashing := "import os, socket\nopen('starts', 'a').write('x\\n')\nsocket.create_server((os.environ['HOST'], int(os.environ['PORT']))).accept()\nraise SystemExit(1)\n"
+
+	t.Run("restarts while requests wait, resets once healthy, and yields to reloads", func(t *testing.T) {
+		r, post, kill, down := setupRestart(t, 5*time.Second, 400*time.Millisecond)
+		gated := "import os, time\nopen('starts', 'a').write('x\\n')\nif os.path.exists('ran'):\n    open('restarting', 'w').close()\n    while not os.path.exists('go'): time.sleep(0.01)\nopen('ran', 'w').close()\n" + app("steady")
+		post(gated, "uv sync\n")
+		kill()
+		r.within(2*time.Second, func() { r.wait("restarting", func() bool { return r.holds("restarting") != "nothing" }) })
+		served := make(chan string, 1)
+		go func() {
+			status, body, err := r.do(t.Context(), http.MethodGet, "/", nil)
+			served <- fmt.Sprint(status, body, err)
+		}()
+		select {
+		case early := <-served:
+			t.Fatalf("while restarting: %s", early)
+		case <-time.After(100 * time.Millisecond):
+		}
+		_ = os.WriteFile(filepath.Join(r.root, "go"), nil, 0o600)
+		if answer := <-served; !strings.HasPrefix(answer, `200["steady"`) || r.holds("starts") != "x\nx\n" {
+			t.Fatalf("after restart: %s, starts %q", answer, r.holds("starts"))
+		}
+		time.Sleep(450 * time.Millisecond)
+		_ = os.Remove(filepath.Join(r.root, "restarting"))
+		_ = os.Remove(filepath.Join(r.root, "go"))
+		kill()
+		r.within(2*time.Second, func() { r.wait("restarting after reset", func() bool { return r.holds("restarting") != "nothing" }) })
+		if starts := r.holds("starts"); starts != "x\nx\nx\n" {
+			t.Fatalf("after reset: starts %q", starts)
+		}
+		r.within(2*time.Second, func() { post(app("replaced"), "") })
+		r.serves("replaced")
+		post(crashing, "")
+		r.wait("backoff", down)
+		r.within(2*time.Second, func() { post(app("recovered"), "") })
+		r.serves("recovered")
+	})
+
+	t.Run("stops after the restart limit", func(t *testing.T) {
+		r, post, kill, down := setupRestart(t, 50*time.Millisecond, 10*time.Second)
+		stopped := func(what string) {
+			t.Helper()
+			r.wait(what, func() bool { return r.holds("starts") == "x\nx\nx\n" && down() })
+			time.Sleep(150 * time.Millisecond)
+			if starts := r.holds("starts"); starts != "x\nx\nx\n" {
+				t.Fatalf("%s: restarted past limit: %q", what, starts)
+			}
+		}
+		post(crashing, "uv sync\n")
+		stopped("all restarts")
+		_ = os.Remove(filepath.Join(r.root, "starts"))
+		post("import os\nopen('starts', 'a').write('x\\n')\nif os.path.exists('ran'): raise SystemExit(2)\nopen('ran', 'w').close()\n"+app("once"), "")
+		kill()
+		stopped("failed restarts")
+	})
 }
 
 func TestAHookRunsWhereAsked(t *testing.T) {

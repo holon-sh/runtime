@@ -201,6 +201,20 @@ type child struct {
 	command *exec.Cmd
 	cancel  context.CancelFunc
 	done    chan struct{}
+	started time.Time
+}
+
+// alive reports whether c is a running child.
+func (c *child) alive() bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // launch starts the app and waits until it accepts connections.
@@ -213,7 +227,8 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		return err
 	}
 	target := &url.URL{Scheme: "http", Host: app.address}
-	app.serve(&s.app, running, &httputil.ReverseProxy{
+	app.running, app.started = running, time.Now()
+	app.Handler = &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -224,7 +239,8 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
-	})
+	}
+	s.app.Store(app)
 	return nil
 }
 

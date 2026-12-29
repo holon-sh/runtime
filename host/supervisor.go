@@ -110,6 +110,14 @@ var (
 	returnLimit = 10 * time.Minute
 	// returnPause is how long the pod waits before it tries again to read what it recorded.
 	returnPause = 5 * time.Second
+	// restartTimeout is how long an in-place restart waits for the app to accept connections.
+	restartTimeout = time.Minute
+	// restartDelay is the wait before the second consecutive restart; each further attempt doubles it.
+	restartDelay = time.Second
+	// restartReset is how long a restarted app must run before the crash count resets.
+	restartReset = 30 * time.Second
+	// restartLimit is how many consecutive restarts the pod tries before waiting for the next save.
+	restartLimit = 5
 )
 
 // Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
@@ -165,13 +173,22 @@ func (s *supervisor) stop() {
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
 // after a request that left no app running, it returns to the overlay the pod recorded. An app that exits by itself it
-// leaves to the next request. It ends with the server, when it cannot read at boot what the pod recorded, or over a
-// directory it cannot put right in place: the container then starts again from nothing.
+// restarts in place with backoff, giving way to any request. It ends with the server, when it cannot read at boot what
+// the pod recorded, or over a directory it cannot put right in place: the container then starts again from nothing.
 func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
-	for boot, runs := true, false; ; boot = false {
-		var again <-chan time.Time
-		if !runs && s.app.Load() == nil {
-			err := s.restore(ctx)
+	var crashed *child
+	var attempts int
+	var again <-chan time.Time
+	for boot, restoring := true, true; ; boot = false {
+		if again == nil && (restoring || crashed != nil) {
+			s.returning = true
+			var err error
+			if restoring {
+				err = s.restore(ctx)
+			} else {
+				err = s.relaunch(ctx, crashed)
+			}
+			s.returning = false
 			unread := status(err) == http.StatusBadGateway
 			switch {
 			case ctx.Err() != nil:
@@ -181,29 +198,79 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 			case errors.Is(err, errGaveWay):
 				// Whoever it gave way to may have left.
 				again = time.After(20 * time.Millisecond)
-			case err != nil:
+			case err != nil && restoring:
 				fmt.Fprintln(os.Stderr, "the recorded overlay does not run:", err)
 				if unread {
 					again = time.After(returnPause)
+				} else {
+					restoring = false
 				}
+			case err != nil:
+				fmt.Fprintln(os.Stderr, "restart application:", err)
+				if attempts++; attempts < restartLimit {
+					again = time.After(restartDelay << (attempts - 1))
+				} else {
+					crashed = nil
+				}
+			default:
+				if crashed != nil {
+					attempts++
+				}
+				restoring, crashed = false, nil
 			}
 		}
-		s.idle.Store(again == nil)
+		var exited <-chan struct{}
+		app := s.app.Load()
+		if app != nil {
+			exited = app.done
+		}
+		s.idle.Store(again == nil || crashed != nil && attempts > 0)
 		select {
 		case next := <-s.asked:
+			if next.ctx.Err() != nil {
+				s.waiting.Add(-1)
+				next.done <- answer{err: errEnded}
+				continue
+			}
 			s.idle.Store(false)
 			s.waiting.Add(-1)
-			var err error
-			if runs, err = s.do(ctx, next); err != nil {
+			crashed, attempts, again = nil, 0, nil
+			if err := s.do(ctx, next); err != nil {
 				return err
 			}
+			restoring = s.app.Load() == nil
+		case <-exited:
+			fmt.Fprintln(os.Stderr, app.name, "exited:", app.command.ProcessState)
+			if time.Since(app.started) >= restartReset {
+				attempts = 0
+			}
+			if attempts < restartLimit {
+				crashed = app
+				if attempts == 0 {
+					s.idle.Store(false)
+				} else {
+					again = time.After(restartDelay << (attempts - 1))
+				}
+			}
+			s.app.Store(nil)
 		case <-again:
+			s.idle.Store(false)
+			again = nil
 		case err := <-served:
 			return err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
+}
+
+// relaunch starts an exited app again from the prepared source directory, giving way to any request.
+func (s *supervisor) relaunch(ctx context.Context, app *child) error {
+	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
+	defer cancel()
+	return s.unasked(ctx, func(ctx context.Context) error {
+		return s.launch(ctx, app.running, app.command.Args, io.Discard)
+	})
 }
 
 // restore reloads the overlay this pod recorded, which is the last one it started and recorded. It is the least of what
@@ -213,8 +280,6 @@ func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
 func (s *supervisor) restore(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, returnLimit, fmt.Errorf("it did not start within %s", returnLimit))
 	defer cancel()
-	s.returning = true
-	defer func() { s.returning = false }()
 	var next *staged
 	var back *runtimecontract.Reload
 	if err := s.unasked(ctx, func(ctx context.Context) error {
@@ -270,26 +335,22 @@ func (s *supervisor) unasked(ctx context.Context, step func(context.Context) err
 	return err
 }
 
-// do answers a request whose overlay is staged, and reports whether that overlay's app runs. A reload that starts it is
-// recorded before it is answered, by the pod and in the pod's one order of things, so the record and the pod never name
-// different overlays. One that already runs was recorded then.
-func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) {
+// do answers a request whose overlay is staged. A reload that starts it is recorded before it is answered, by the pod
+// and in the pod's one order of things, so the record and the pod never name different overlays. One that already runs
+// was recorded then.
+func (s *supervisor) do(ctx context.Context, asked *job) (err error) {
 	var a answer
 	repository := s.repository(asked.place, asked.place.Repository, asked.token)
 	switch app := s.app.Load(); {
-	case asked.ctx.Err() != nil:
-		a.err = asked.ctx.Err()
 	case asked.build != nil:
 		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
-	case app != nil && app.running == asked.reload && s.front() != nil:
-		runs = true
+	case app.alive() && app.running == asked.reload && s.front().alive():
 	default:
 		pushed := make(chan error, 1)
 		go func() { pushed <- asked.push(ctx, repository) }()
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
-		runs = true
 		// The app runs, whether or not who asked for it is still there.
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := <-pushed
@@ -297,7 +358,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
 		if err != nil {
-			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
+			a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
 			s.app.Swap(nil).stop()
 		}
 		cancel()
@@ -307,7 +368,7 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	}
 	a.err = asked.why(a.err)
 	asked.done <- a
-	return runs, err
+	return err
 }
 
 // push gives the registry the overlay that the request brought, if any.
@@ -366,10 +427,16 @@ func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func()
 // await returns the running child that find returns. Without one it waits for the child that the loop is bringing, and
 // returns nothing once none is coming or ctx ends.
 func (s *supervisor) await(ctx context.Context, find func() *child) *child {
-	// The loop stores the child it brought before it is idle, and is no longer idle before it takes who waits, so this
-	// reads the three in the other order.
-	for coming := true; ; coming = s.waiting.Load() != 0 || !s.idle.Load() {
-		if c := find(); c != nil || !coming {
+	// The loop clears an exited app only after marking itself not idle when restarting at once, marks itself not idle
+	// before taking who waits, and stores a new child before marking itself idle.
+	for {
+		c := find()
+		if c == nil && s.waiting.Load() == 0 && s.idle.Load() {
+			if c = find(); c == nil {
+				return nil
+			}
+		}
+		if c.alive() {
 			return c
 		}
 		select {
@@ -449,7 +516,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 	asked.Hook = false
 	if err == nil {
 		reply.Output = output.String()
-		if app := s.app.Load(); app != nil {
+		if app := s.app.Load(); app.alive() {
 			app.running = asked
 			return nil
 		}
@@ -518,7 +585,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
 		s.stop()
-	} else if asked.Hook || !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
+	} else if asked.Hook || !s.paged.Load() || !app.alive() || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
 		s.app.Swap(nil).stop()
 	}
 	if !fresh && !resumed {
@@ -565,7 +632,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
 		return err
 	}
-	if s.app.Load() != nil {
+	if s.app.Load().alive() {
 		return nil
 	}
 	var after [][]string
