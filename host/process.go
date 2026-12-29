@@ -84,8 +84,7 @@ func newChild(ctx context.Context, pgid int, waited <-chan struct{}, grace time.
 			case <-timer.C:
 			}
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		drainPGID(pgid)
+		killPGID(pgid)
 	}
 	if ctx != nil && ctx.Done() != nil {
 		stopCancel := context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
@@ -136,8 +135,7 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 				err = errors.New("step left descendant processes running past grace period")
 			}
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		drainPGID(pgid)
+		killPGID(pgid)
 		drainPipes()
 		if err != nil {
 			c.done <- err
@@ -175,7 +173,8 @@ func commandLine(argv []string) string {
 	return strings.Join(words, " ")
 }
 
-func drainPGID(pgid int) {
+func killPGID(pgid int) {
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	for deadline := time.Now().Add(2 * time.Second); pgidAlive(pgid) && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}

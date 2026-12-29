@@ -29,13 +29,9 @@ type pyZygote struct {
 }
 
 func (s *Supervisor) stopZygote() {
-	z := s.actor.zygote
-	s.actor.zygote = nil
-	if z == nil {
-		return
-	}
-	z.proc.Stop()
-	if z.sock != "" {
+	if z := s.actor.zygote; z != nil {
+		s.actor.zygote = nil
+		z.proc.Stop()
 		_ = os.Remove(z.sock)
 	}
 }
@@ -56,33 +52,30 @@ func (s *Supervisor) spawnApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir 
 			case <-z.proc.Done():
 				s.stopZygote()
 			default:
+				return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
 			}
 		}
 	}
-	if s.actor.zygote == nil {
-		if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	sock := s.dir("run", fmt.Sprintf("zygote-%d.sock", s.stageSeq.Add(1)))
+	zArgv := []string{filepath.Join(pyEnvDir, "bin", "python"), "-m", "holon.serve", "--zygote", sock}
+	zEnv := setEnvMap(appEnv, map[string]string{"PWD": pyEnvDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, []string{"PYTHONPATH", "HOST", "PORT"})
+	proc, err := startChild(s.ctx, pyEnvDir, zArgv, zEnv, io.Discard, io.Discard, s.cfg.StopGrace)
+	if err == nil {
+		err = waitReady(ctx, "unix", sock, proc.Done())
+	}
+	if err != nil {
+		proc.Stop()
+		_ = os.Remove(sock)
+		if ctx.Err() != nil {
 			return nil, "", err
 		}
-		sock := s.dir("run", fmt.Sprintf("zygote-%d.sock", s.stageSeq.Add(1)))
-		_ = os.Remove(sock)
-		zArgv := []string{filepath.Join(pyEnvDir, "bin", "python"), "-m", "holon.serve", "--zygote", sock}
-		zEnv := setEnvMap(appEnv, map[string]string{"PWD": pyEnvDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, []string{"PYTHONPATH", "HOST", "PORT"})
-		proc, err := startChild(s.ctx, pyEnvDir, zArgv, zEnv, io.Discard, io.Discard, s.cfg.StopGrace)
-		if err == nil {
-			if err = waitReady(ctx, "unix", sock, proc.Done()); err != nil {
-				proc.Stop()
-			}
-		}
-		if err != nil {
-			_ = os.Remove(sock)
-			if ctx.Err() != nil {
-				return nil, "", err
-			}
-			s.actor.zygote = &pyZygote{pyEnv: pyEnvDir}
-			return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
-		}
-		s.actor.zygote = &pyZygote{proc: proc, pyEnv: pyEnvDir, sock: sock}
+		s.actor.zygote = &pyZygote{pyEnv: pyEnvDir}
+		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
 	}
+	s.actor.zygote = &pyZygote{proc: proc, pyEnv: pyEnvDir, sock: sock}
 	return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
 }
 
@@ -141,14 +134,12 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 	fd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
 		_ = conn.Close()
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		drainPGID(pid)
+		killPGID(pid)
 		return fail(err)
 	}
 	if _, err := conn.Write([]byte{1}); err != nil {
 		_ = conn.Close()
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		drainPGID(pid)
+		killPGID(pid)
 		_ = unix.Close(fd)
 		s.stopZygote()
 		return fail(err)
@@ -167,8 +158,7 @@ func watchWorker(ctx context.Context, pid, fd int, grace time.Duration, drainPip
 		for _, err := unix.Poll(pfd, -1); err == syscall.EINTR; _, err = unix.Poll(pfd, -1) {
 		}
 		close(waited)
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		drainPGID(pid)
+		killPGID(pid)
 		_ = unix.Close(fd)
 		drainPipes()
 		c.done <- errors.New("exited")

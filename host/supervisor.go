@@ -586,17 +586,21 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			}
 		}
 
-		if !servesPage && flags.page {
-			for _, cmd := range rec.Build {
+		runSteps := func(label string, cmds ...[]string) error {
+			for _, cmd := range cmds {
 				if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
-					return stepFailure(meta.Digest, fmt.Errorf("page build: %w", err), output.String())
+					return fmt.Errorf("%s: %w", label, err)
 				}
 			}
+			return nil
 		}
-		for _, cmd := range rec.Compile {
-			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
-				return stepFailure(meta.Digest, fmt.Errorf("compile: %w", err), output.String())
+		if !servesPage && flags.page {
+			if err := runSteps("page build", rec.Build...); err != nil {
+				return stepFailure(meta.Digest, err, output.String())
 			}
+		}
+		if err := runSteps("compile", rec.Compile...); err != nil {
+			return stepFailure(meta.Digest, err, output.String())
 		}
 		if runHook {
 			oldApp, oldGen := s.actor.app, s.actor.genDir
@@ -604,8 +608,8 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
 			oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
 			_ = removeTree(oldGen)
-			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, &output, s.cfg.StepGrace); err != nil {
-				return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
+			if err := runSteps("pre-deploy hook", rec.Hook); err != nil {
+				return stepFailure(meta.Digest, err, output.String())
 			}
 		}
 
@@ -722,14 +726,12 @@ func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, oldPyEnv, 
 	if oldApp == nil && oldPage == nil && oldGenDir == "" && oldPyEnv == "" && oldNodeEnv == "" {
 		return
 	}
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.bgWG.Go(func() {
 		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
 		oldPage.drainAndStop(s.ctx.Done(), pageDrainWait)
 		_ = removeTree(oldGenDir)
 		s.releaseAndPruneEnvs(oldPyEnv, oldNodeEnv)
-	}()
+	})
 }
 
 func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir string, nEnv nodeEnv, meta treeMeta, rec recipe.Recipe, mount string, baseEnv, genEnv []string, output *outputTail) (nextPage, spawnedPage, newApp *Service, err error) {
@@ -747,38 +749,38 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 			cancel()
 		}
 	}
-	pageDone := make(chan struct{})
+	watch := func(svc *Service, startErr error, sibling <-chan struct{}, label string, out *outputTail) {
+		if startErr != nil || svc == nil {
+			return
+		}
+		report := func(e error) { fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out) }
+		select {
+		case e := <-svc.Proc.Done():
+			report(e)
+		case <-sibling:
+			select {
+			case e := <-svc.Proc.Done():
+				report(e)
+			default:
+			}
+		}
+	}
+	pageDone, appDone := make(chan struct{}), make(chan struct{})
 	wg.Go(func() {
-		defer close(pageDone)
 		var pErr error
 		nextPage, spawnedPage, pErr = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
 		fail(pErr, &pageOut)
+		close(pageDone)
+		watch(spawnedPage, pErr, appDone, "page server", &pageOut)
 	})
 	wg.Go(func() {
 		var aErr error
 		newApp, aErr = s.startApp(startCtx, genDir, pyEnvDir, nEnv.dir, rec.Start, genEnv, &appOut)
-		if aErr == nil {
-			select {
-			case exitErr := <-newApp.Proc.Done():
-				aErr = fmt.Errorf("application: exited before page ready: %w", cmp.Or(exitErr, errors.New("exited")))
-			case <-pageDone:
-				select {
-				case exitErr := <-newApp.Proc.Done():
-					aErr = fmt.Errorf("application: exited before page ready: %w", cmp.Or(exitErr, errors.New("exited")))
-				default:
-				}
-			}
-		}
 		fail(aErr, &appOut)
+		close(appDone)
+		watch(newApp, aErr, pageDone, "application", &appOut)
 	})
 	wg.Wait()
-	if err == nil && spawnedPage != nil {
-		select {
-		case exitErr := <-spawnedPage.Proc.Done():
-			err, firstOut = fmt.Errorf("page server: exited before app ready: %w", cmp.Or(exitErr, errors.New("exited"))), &pageOut
-		default:
-		}
-	}
 	if err != nil {
 		_, _ = io.WriteString(output, firstOut.String())
 		return nextPage, spawnedPage, newApp, err
@@ -875,9 +877,7 @@ func (s *Supervisor) startApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir 
 }
 
 func (s *Supervisor) startServiceWatcher(svc *Service) {
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.bgWG.Go(func() {
 		err := <-svc.Proc.Done()
 		svc.alive.Store(false)
 		s.updateSnapshot(func(next *RouterSnapshot) bool {
@@ -893,7 +893,7 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 			}
 			return changed
 		})
-	}()
+	})
 }
 
 func (s *Supervisor) baseEnv() []string {
@@ -927,11 +927,8 @@ func waitReady(ctx context.Context, network, addr string, done <-chan error) err
 			return nil
 		}
 		select {
-		case err, ok := <-done:
-			if ok && err != nil {
-				return err
-			}
-			return errors.New("exited before ready")
+		case err := <-done:
+			return cmp.Or(err, errors.New("exited before ready"))
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(15 * time.Millisecond):
