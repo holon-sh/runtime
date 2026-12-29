@@ -224,7 +224,7 @@ func pack(files map[string]string, names []string) []byte {
 
 // repository serves what held has of holon/app and, under development/, of the development image. It adds to
 // holon/app what is pushed or mounted there, and returns the record of one of its tags.
-func repository(t *testing.T, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
+func repository(t testing.TB, held map[string][]byte) func(tag string) runtimecontract.OverlayRecord {
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		holding.Lock()
 		defer holding.Unlock()

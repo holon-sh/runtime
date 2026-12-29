@@ -10,11 +10,9 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,7 +410,7 @@ func TestSavesOverDifferentBases(t *testing.T) {
 		t.Fatalf("save over kept base blocked on unchanged file: %q", reply)
 	}
 
-	if err := os.Remove(filepath.Join(r.root, "docs", "0.md")); err != nil {
+	if err := os.RemoveAll(filepath.Join(r.root, "docs")); err != nil {
 		t.Fatal(err)
 	}
 	replies := make(chan string, 2)
@@ -432,8 +430,8 @@ func TestSavesOverDifferentBases(t *testing.T) {
 			t.Errorf("answered %q", reply)
 		}
 	}
-	if got := r.holds("docs/0.md"); got != "text" {
-		t.Errorf("docs/0.md is %q, want %q", got, "text")
+	if got, last := r.holds("docs/0.md"), r.holds("docs/99.md"); got != "text" || last != "text" {
+		t.Errorf("docs/0.md is %q, docs/99.md is %q, want %q", got, last, "text")
 	}
 	if kept := r.staged(); len(kept) != 1 {
 		t.Errorf("the pod keeps %q", kept)
@@ -722,25 +720,12 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 				deltas[i].bytes = overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
 				deltas[i].digest = save(held, deltas[i].bytes)
 			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				name := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/")
-				data, ok := held[name]
-				if !ok {
-					http.NotFound(w, r)
-					return
-				}
-				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-				w.Header().Set("Docker-Content-Digest", strings.TrimPrefix(name, "blobs/"))
-				_, _ = w.Write(data)
-			}))
-			b.Cleanup(srv.Close)
-
-			s := &supervisor{root: filepath.Join(b.TempDir(), "source"), client: srv.Client(), held: tree{opened: map[string]bool{}}}
+			record := repository(b, held)("session")
+			s := &supervisor{root: filepath.Join(b.TempDir(), "source"), client: http.DefaultClient, held: tree{opened: map[string]bool{}}}
 			if err := errors.Join(os.MkdirAll(s.beside(), 0o700), os.MkdirAll(s.root, 0o700)); err != nil {
 				b.Fatal(err)
 			}
-			record := runtimecontract.OverlayRecord{Registry: srv.URL, Repository: "holon/app", Tag: "session", Token: "pull"}
-			repo := s.repository(record, record.Repository, "pull")
+			repo := s.repository(record, record.Repository, record.Token)
 			step := func(i int) {
 				d := deltas[i&1]
 				next, err := s.stage(b.Context(), repo, runtimecontract.Reload{Source: d.digest, Base: base}, d.bytes, recipe.Development)

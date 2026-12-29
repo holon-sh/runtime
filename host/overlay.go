@@ -288,23 +288,20 @@ func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Rea
 }
 
 func (u *unpacked) merge(base *unpacked) {
-	grown := make(map[string]entry, len(base.entries)+len(u.entries))
-	maps.Copy(grown, u.entries)
-	u.entries = grown
+	merged := make(map[string]entry, len(base.entries)+len(u.entries))
+	maps.Copy(merged, u.entries)
 	for name, below := range base.entries {
 		if base.implied[name] || u.hides(name, below) {
 			continue
 		}
 		for at := filepath.Dir(name); at != "."; at = filepath.Dir(at) {
-			if _, held := u.entries[at]; !held {
-				u.entries[at], u.implied[at] = entry{mode: fs.ModeDir | 0o755}, true
+			if _, held := merged[at]; !held {
+				merged[at] = entry{mode: fs.ModeDir | 0o755}
 			}
 		}
-		if below.mode.IsDir() {
-			delete(u.implied, name)
-		}
-		u.entries[name] = below
+		merged[name] = below
 	}
+	u.entries = merged
 }
 
 type overlayFS struct {
@@ -327,7 +324,7 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 	}
 	cur, parts := ".", strings.Split(name, "/")
 	for hops := 0; len(parts) > 0; {
-		next := path.Clean(path.Join(cur, parts[0]))
+		next := path.Join(cur, parts[0])
 		parts = parts[1:]
 		if !filepath.IsLocal(next) {
 			return "", entry{}, fs.ErrInvalid
@@ -370,9 +367,6 @@ func (f *overlayFS) Open(name string) (fs.File, error) {
 	if errors.Is(err, fs.ErrNotExist) && f.base != nil {
 		file, err = os.Open(filepath.Join(f.base.dir, resolved))
 	}
-	if err == nil && path.Base(resolved) != path.Base(name) {
-		return namedFile{file, path.Base(name)}, nil
-	}
 	return file, err
 }
 
@@ -398,27 +392,13 @@ func (d *overlayDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	return take, nil
 }
 
-type namedFile struct {
-	*os.File
-	name string
-}
-
-func (f namedFile) Stat() (fs.FileInfo, error) {
-	info, err := f.File.Stat()
-	if err != nil {
-		return nil, err
-	}
-	return entryInfo{name: f.name, mode: info.Mode(), size: info.Size()}, nil
-}
-
 type entryInfo struct {
 	name string
 	mode fs.FileMode
-	size int64
 }
 
 func (i entryInfo) Name() string               { return i.name }
-func (i entryInfo) Size() int64                { return i.size }
+func (i entryInfo) Size() int64                { return 0 }
 func (i entryInfo) Mode() fs.FileMode          { return i.mode }
 func (i entryInfo) Type() fs.FileMode          { return i.mode.Type() }
 func (i entryInfo) ModTime() time.Time         { return time.Time{} }
