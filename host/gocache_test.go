@@ -28,17 +28,24 @@ func TestGoCacheSeed(t *testing.T) {
 			}
 		}
 	}
-	depMod := "module example.test/dep\ngo 1.27.0\n"
-	zipHash := "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-	modSum := sha256.Sum256([]byte(depMod))
-	modDirSum := sha256.Sum256(fmt.Appendf(nil, "%x  go.mod\n", modSum))
-	modHash := "h1:" + base64.StdEncoding.EncodeToString(modDirSum[:])
+	depMod, depGo := "module example.test/dep\ngo 1.27.0\n", "package dep\nfunc Value() string { return \"seed\" }\n"
+	dirHash := func(entries ...string) string {
+		var buf []byte
+		for i := 0; i < len(entries); i += 2 {
+			sum := sha256.Sum256([]byte(entries[i+1]))
+			buf = fmt.Appendf(buf, "%x  %s\n", sum, entries[i])
+		}
+		sum := sha256.Sum256(buf)
+		return "h1:" + base64.StdEncoding.EncodeToString(sum[:])
+	}
+	zipHash := dirHash("example.test/dep@v1.0.0/dep.go", depGo, "example.test/dep@v1.0.0/go.mod", depMod)
+	modHash := dirHash("go.mod", depMod)
 
 	seedRoot, appDir := t.TempDir(), t.TempDir()
 	seedMod, seedBuild := filepath.Join(seedRoot, "mod"), filepath.Join(seedRoot, "build")
 	put(map[string]string{
 		filepath.Join(seedMod, "example.test/dep@v1.0.0/go.mod"):                    depMod,
-		filepath.Join(seedMod, "example.test/dep@v1.0.0/dep.go"):                    "package dep\nfunc Value() string { return \"seed\" }\n",
+		filepath.Join(seedMod, "example.test/dep@v1.0.0/dep.go"):                    depGo,
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.info"):    `{"Version":"v1.0.0"}`,
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.mod"):     depMod,
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.ziphash"): zipHash + "\n",
@@ -46,18 +53,18 @@ func TestGoCacheSeed(t *testing.T) {
 		filepath.Join(appDir, "go.sum"):                                             fmt.Sprintf("example.test/dep v1.0.0 %s\nexample.test/dep v1.0.0/go.mod %s\n", zipHash, modHash),
 		filepath.Join(appDir, "app.go"):                                             "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-1\" }\n",
 	})
-	runGo := func(extraEnv []string, extraArgs ...string) string {
+	runGo := func(extraEnv []string, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), goBin, append([]string{"build", "-v", "-buildvcs=false", "-trimpath"}, extraArgs...)...)
+		cmd := exec.CommandContext(t.Context(), goBin, args...)
 		cmd.Dir = appDir
 		cmd.Env = append(append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off", "GOCACHEPROG="), extraEnv...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("go %v: %v\n%s", extraArgs, err, out)
+			t.Fatalf("go %v: %v\n%s", args, err, out)
 		}
 		return string(out)
 	}
-	runGo([]string{"GOMODCACHE=" + seedMod, "GOCACHE=" + seedBuild}, "example.test/dep")
+	runGo([]string{"GOMODCACHE=" + seedMod, "GOCACHE=" + seedBuild}, "build", "-buildvcs=false", "-trimpath", "example.test/dep")
 	_ = errors.Join(os.Remove(filepath.Join(seedBuild, "trim.txt")), os.Remove(filepath.Join(seedBuild, "README")))
 	var dirs []string
 	if err := filepath.WalkDir(seedRoot, func(path string, d fs.DirEntry, err error) error {
@@ -87,12 +94,13 @@ func TestGoCacheSeed(t *testing.T) {
 
 	t.Setenv(goSeedEnv, seedRoot)
 	run(t, repository(t, map[string][]byte{})("session"))
-	if out := runGo(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
+	runGo(nil, "mod", "verify")
+	if out := runGo(nil, "build", "-v", "-buildvcs=false", "-trimpath", "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
 		t.Fatalf("cold build = %q; want example.test/app only", out)
 	}
 	put(map[string]string{filepath.Join(appDir, "app.go"): "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-2\" }\n"})
-	if out := runGo(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
+	if out := runGo(nil, "build", "-v", "-buildvcs=false", "-trimpath", "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
 		t.Fatalf("edit rebuild = %q; want example.test/app only", out)
 	}
-	runGo([]string{"GODEBUG=gocacheverify=1"}, "-a", "example.test/dep")
+	runGo([]string{"GODEBUG=gocacheverify=1"}, "build", "-v", "-buildvcs=false", "-trimpath", "-a", "example.test/dep")
 }
