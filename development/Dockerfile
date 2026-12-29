@@ -53,7 +53,7 @@ RUN npm install -g pnpm@10.34.9 && rm -rf /tmp/node-compile-cache /tmp/.npm
 RUN node=/opt/holon/seed/.toolchain/node && version=node-versions/$(node --version)/installation \
  && mkdir -p $node/$version $node/aliases && ln -s /usr/local/bin $node/$version/bin && ln -s ../$version $node/aliases/default
 ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IMAGE=$RUNTIME_IMAGE \
-    HOME=/app NODE_ENV= \
+    HOME=/app NODE_ENV= NODE_COMPILE_CACHE=/app/.cache/node-compile-cache \
     FNM_DIR=/app/source/.toolchain/node FNM_MULTISHELL_PATH=/app/source/.toolchain/node/current FNM_VERSION_FILE_STRATEGY=recursive \
     UV_PYTHON_INSTALL_DIR=/app/source/.toolchain/python UV_COMPILE_BYTECODE=1 PYC_INVALIDATION_MODE=CHECKED_HASH UV_NO_DEV=1 \
     GOPATH=/app/.cache/go GOMODCACHE=/app/.cache/go/pkg/mod GOCACHE=/app/.cache/go-build GOTMPDIR=/app \
@@ -62,7 +62,8 @@ ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IM
     PATH=/usr/local/go/bin:$PATH
 RUN --mount=type=tmpfs,target=/app cp -a $HOLON_SOURCE_SEED $HOLON_RELOAD_DIR && cd $HOLON_RELOAD_DIR && fnm use --install-if-missing \
  && test "$(command -v node)" = $FNM_MULTISHELL_PATH/bin/node && test "$(command -v go)" = /usr/local/go/bin/go \
- && test "$(go list -trimpath -f '{{.Stale}}' std | sort -u)" = false
+ && test "$(go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
+ && case "$(node -p 'require("node:module").getCompileCacheDir()')" in /app/.cache/node-compile-cache/*) ;; *) exit 1 ;; esac
 COPY --from=build /out/holon-mcp-runtime /
 USER 10001:10001
 # tini is the pod's init: it reaps what an app or an install leaves behind when its process group is killed.
