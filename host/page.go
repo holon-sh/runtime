@@ -31,7 +31,7 @@ func (s *supervisor) servePage(ctx context.Context, argv []string, asked runtime
 	}
 	s.paged.Store(serves)
 	if !serves {
-		stop(s.app.Swap(nil), s.page.Swap(nil))
+		s.stop()
 		return nil
 	}
 	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {

@@ -50,10 +50,9 @@ type supervisor struct {
 	basing sync.RWMutex
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
 	// the children, and the fields below. waiting counts those that it has yet to take.
-	asked    chan *job
-	waiting  atomic.Int32
-	held     tree
-	stopping *child
+	asked   chan *job
+	waiting atomic.Int32
+	held    tree
 	// returning says that the pod is going back to its record by itself, and not doing what a request asks.
 	returning bool
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
@@ -160,8 +159,7 @@ func Run(ctx context.Context) error {
 
 // stop leaves no child running.
 func (s *supervisor) stop() {
-	stop(s.app.Swap(nil), s.page.Swap(nil), s.stopping)
-	s.stopping = nil
+	stop(s.app.Swap(nil), s.page.Swap(nil))
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -297,13 +295,10 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		if err == nil {
 			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
-		var failed *child
 		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			failed = s.app.Swap(nil)
+			stop(s.app.Swap(nil))
 		}
-		stop(failed, s.stopping)
-		s.stopping = nil
 		cancel()
 	}
 	if errors.Is(a.err, errUnusable) {
@@ -449,7 +444,8 @@ func (s *supervisor) ask(r *http.Request) answer {
 // only where asked, which the pod's own return never does.
 func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, asked, &output)
+	old, err := s.prepare(ctx, next, asked, &output)
+	defer stop(old)
 	asked.Hook = false
 	if err == nil {
 		reply.Output = output.String()
@@ -462,8 +458,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		})
 	}
 	if err != nil {
-		stop(s.app.Swap(nil), s.stopping)
-		s.stopping = nil
+		stop(s.app.Swap(nil), old)
 		reply.Output = output.String()
 	}
 	return err
@@ -473,7 +468,8 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 // an image and runs a command there. It leaves no app.
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
+	old, err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
+	stop(old)
 	if err == nil && asked.Freeze != nil {
 		err = s.run(ctx, next.steps.Prune, &output)
 	}
@@ -514,7 +510,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 //
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
-func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) error {
+func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) (old *child, err error) {
 	project, generated := split(next.entries)
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
@@ -526,8 +522,8 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	} else if asked.Hook {
 		stop(s.app.Swap(nil))
 	} else if !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		if s.stopping = s.app.Swap(nil); s.stopping != nil {
-			s.stopping.cancel()
+		if old = s.app.Swap(nil); old != nil {
+			old.cancel()
 		}
 	}
 	if !fresh && !resumed {
@@ -537,14 +533,14 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			s.stop()
+			stop(s.app.Swap(nil), s.page.Swap(nil), old)
 			fresh, due = true, true
 		}
 	}
 	if fresh {
 		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
 			s.held.torn = true
-			return fmt.Errorf("%w: %w", errUnusable, err)
+			return old, fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
 	if due {
@@ -556,7 +552,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 			}
 		}
 		if err := s.install(ctx, next.steps.Install, output); err != nil {
-			return err
+			return old, err
 		}
 		s.held.installed = fmt.Sprint(next.steps.Install)
 		if next.profile == recipe.Deployment {
@@ -566,16 +562,16 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if due || resumed {
 		if err := s.bring(next.dir, generated, true); err != nil {
 			s.held.torn = true
-			return fmt.Errorf("add what the CLI generated: %w", err)
+			return old, fmt.Errorf("add what the CLI generated: %w", err)
 		}
 	}
 	s.held.entries = next.entries
 	_ = remove(next.dir)
 	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
-		return err
+		return old, err
 	}
 	if s.app.Load() != nil {
-		return nil
+		return old, nil
 	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
@@ -585,7 +581,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	return s.run(ctx, after, output)
+	return old, s.run(ctx, after, output)
 }
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads
