@@ -23,6 +23,7 @@ import (
 
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -205,14 +206,52 @@ type child struct {
 
 var discardLog = log.New(io.Discard, "", 0)
 
-// launch starts the app and waits until it accepts connections.
-func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, argv []string, output io.Writer) error {
-	app, err := s.spawn(ctx, "application", argv, output)
-	if err != nil {
-		return err
-	}
-	target := &url.URL{Scheme: "http", Host: app.address}
-	app.serve(&s.app, running, &httputil.ReverseProxy{
+func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, steps recipe.Recipe, startApp, startPage bool, output io.Writer) error {
+	return s.unasked(ctx, func(ctx context.Context) error {
+		g, ctx := errgroup.WithContext(ctx)
+		var app, page *child
+		var failErr error
+		var failSaid string
+		var once sync.Once
+		start := func(fn func(context.Context, io.Writer) (*child, error), target **child) {
+			g.Go(func() error {
+				var said tail
+				c, err := fn(ctx, &said)
+				if err != nil {
+					once.Do(func() { failErr, failSaid = err, said.String() })
+					return err
+				}
+				*target = c
+				return nil
+			})
+		}
+		if startApp {
+			start(func(ctx context.Context, w io.Writer) (*child, error) {
+				return s.spawn(ctx, "application", steps.Start, w)
+			}, &app)
+		}
+		if startPage {
+			start(func(ctx context.Context, w io.Writer) (*child, error) {
+				return s.spawnPage(ctx, steps.Serve, running.Mount, w)
+			}, &page)
+		}
+		if g.Wait() != nil {
+			stop(app, page)
+			_, _ = io.WriteString(output, failSaid)
+			return failErr
+		}
+		if app != nil {
+			app.serve(&s.app, running, s.appHandler(&url.URL{Scheme: "http", Host: app.address}))
+		}
+		if page != nil {
+			page.serve(&s.page, runtimecontract.Reload{Mount: running.Mount}, s.pageHandler(&url.URL{Scheme: "http", Host: page.address, Path: running.Mount}))
+		}
+		return nil
+	})
+}
+
+func (s *supervisor) appHandler(target *url.URL) http.Handler {
+	return &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
@@ -223,8 +262,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
-	})
-	return nil
+	}
 }
 
 func (s *supervisor) spawn(ctx context.Context, name string, argv []string, output io.Writer, env ...string) (*child, error) {

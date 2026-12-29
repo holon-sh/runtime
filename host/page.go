@@ -20,10 +20,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-// servePage has the page's development server, which argv starts, serve what the source directory holds after changes.
-// Where asked wants none, or the project's install brought none, it leaves none running, nor an app that has no page of
-// its own yet.
-func (s *supervisor) servePage(ctx context.Context, argv []string, asked runtimecontract.Reload, changes change, output io.Writer) error {
+func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimecontract.Reload, changes change) bool {
 	serves := asked.Page && asked.Mount != "" && len(argv) != 0
 	if serves {
 		_, err := os.Stat(filepath.Join(s.root, argv[0]))
@@ -32,33 +29,25 @@ func (s *supervisor) servePage(ctx context.Context, argv []string, asked runtime
 	s.paged.Store(serves)
 	if !serves {
 		s.stop()
-		return nil
+		return false
 	}
 	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {
 		stop(s.page.Swap(nil))
 	}
-	if s.page.Load() != nil {
-		return nil
-	}
-	return s.unasked(ctx, func(ctx context.Context) error { return s.startPage(ctx, argv, asked.Mount, output) })
+	return s.page.Load() == nil
 }
 
-// startPage starts the page's development server at mount, and waits until it accepts connections from browsers and from
-// the supervisor. The end of what it printed goes to output if it does not come to that.
-func (s *supervisor) startPage(ctx context.Context, argv []string, mount string, output io.Writer) error {
-	var said tail
+func (s *supervisor) spawnPage(ctx context.Context, argv []string, mount string, output io.Writer) (*child, error) {
 	control := socket(s.root)
 	_ = os.Remove(control)
-	page, err := s.spawn(ctx, "page server", argv, &said, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
+	page, err := s.spawn(ctx, "page server", argv, output, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
 	if err == nil {
 		err = page.accepts(ctx, "unix", control)
 	}
 	if err != nil {
-		_, _ = io.WriteString(output, said.String())
-		return err
+		return nil, err
 	}
-	page.serve(&s.page, runtimecontract.Reload{Mount: mount}, s.pageHandler(&url.URL{Scheme: "http", Host: page.address, Path: mount}))
-	return nil
+	return page, nil
 }
 
 var errNoSuchPage = errors.New("the page server found nothing")
