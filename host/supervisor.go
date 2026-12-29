@@ -158,7 +158,7 @@ func Run(ctx context.Context) error {
 	return err
 }
 
-// stop leaves no child or zygote running.
+// stop leaves no child running.
 func (s *supervisor) stop(extra ...*child) {
 	stop(append(extra, s.app.Swap(nil), s.page.Swap(nil), s.dropZygote())...)
 }
