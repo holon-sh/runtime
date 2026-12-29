@@ -484,14 +484,6 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 	})
 }
 
-func writeCheckpointFile(t *testing.T, registry string) string {
-	t.Helper()
-	cpFile := filepath.Join(t.TempDir(), "checkpoint.json")
-	b, _ := json.Marshal(runtimecontract.CheckpointRecord{Registry: registry, Repository: "holon/upload/u/app", Tag: "sess-1", Token: "ro-tok"})
-	_ = os.WriteFile(cpFile, b, 0o600)
-	return cpFile
-}
-
 func TestPythonEnvAndColdStartRestore(t *testing.T) {
 	t.Run("python direct UV_PROJECT_ENVIRONMENT", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{"uv": `
@@ -530,7 +522,6 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 			"hooks/pre-deploy": {content: fmt.Sprintf("#!/bin/sh\ntouch %q\n", hookMarker), mode: 0o755},
 		}, nil)
 
-		const failedFetches = 6
 		var pushes, fetches atomic.Int32
 		lastAttempt := make(chan struct{})
 		reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -542,10 +533,10 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 			switch r.URL.Path {
 			case "/v2/holon/upload/u/app/manifests/sess-1":
 				switch n := fetches.Add(1); {
-				case n <= failedFetches:
+				case n <= 6:
 					w.WriteHeader(http.StatusBadGateway)
 					return
-				case n == failedFetches+2:
+				case n == 8:
 					close(lastAttempt)
 				}
 				_, _ = fmt.Fprintf(w, `{"layers":[{"digest":%q}],"annotations":{"sh.holon.source.page":"false","sh.holon.source.mount":"/app/"}}`, dig)
@@ -557,7 +548,11 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		}))
 		defer reg.Close()
 
-		srv := startSupervisor(t, host.Config{CheckpointFile: writeCheckpointFile(t, reg.URL), RestartDelay: time.Nanosecond})
+		cpFile := filepath.Join(t.TempDir(), "checkpoint.json")
+		b, _ := json.Marshal(runtimecontract.CheckpointRecord{Registry: reg.URL, Repository: "holon/upload/u/app", Tag: "sess-1", Token: "ro-tok"})
+		_ = os.WriteFile(cpFile, b, 0o600)
+
+		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile, RestartDelay: time.Nanosecond})
 		select {
 		case <-lastAttempt:
 		case <-time.After(10 * time.Second):
@@ -574,31 +569,6 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		}
 		if _, err := os.Stat(hookMarker); err != nil {
 			t.Fatalf("expected hook on ?hook=1: %v", err)
-		}
-	})
-
-	t.Run("sync replaces a cold-start restore that waits to try again", func(t *testing.T) {
-		installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
-		reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
-		defer reg.Close()
-		srv := startSupervisor(t, host.Config{CheckpointFile: writeCheckpointFile(t, reg.URL), RestartDelay: time.Hour})
-		resp, err := http.Get(srv.URL + "/")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
-			t.Fatalf("between attempts: %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
-		}
-		arc, _ := makeArchive(t, map[string]tarEntry{
-			"package.json": {content: `{"name":"synced"}`}, "server.js": {content: "// entry\n"},
-			"version.json": {content: `{"version":"synced-v1"}`},
-		}, nil)
-		if code, reply := postSync(t, srv.URL, "", arc); code != http.StatusOK {
-			t.Fatalf("sync between attempts: %d %+v", code, reply)
-		}
-		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != "synced-v1" {
-			t.Fatalf("got %q, want synced-v1", got.Version)
 		}
 	})
 }
@@ -753,6 +723,16 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 		}
 		a.clear("hang")
 		a.serves("v4", fourth)
+	})
+
+	t.Run("a sync cuts short the backoff of a failed boot restore", func(t *testing.T) {
+		srv := startSupervisor(t, host.Config{CheckpointFile: filepath.Join(t.TempDir(), "missing"), RestartDelay: time.Hour})
+		a := restartingApp{t, srv, t.TempDir(), ""}
+		if reply := a.get("/"); reply != restarting {
+			t.Fatalf("between attempts: %s", reply)
+		}
+		a.save("v1", "", http.StatusOK)
+		a.serves("v1", "")
 	})
 
 	t.Run("staying up resets the backoff", func(t *testing.T) {
