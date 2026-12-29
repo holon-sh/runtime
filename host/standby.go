@@ -12,23 +12,19 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-var noop = func() {}
-
 type standby struct {
 	file     string
 	registry *url.URL
 
 	claiming chan struct{}
 	mu       sync.RWMutex
-	claimed  bool
 	latched  runtimecontract.OverlayClaim
-	env      []string
 }
 
 func (b *standby) configure() error {
 	file, rawRegistry := os.Getenv(runtimecontract.OverlayFileEnv), os.Getenv(runtimecontract.OverlayRegistryEnv)
-	if file != "" && rawRegistry != "" {
-		return errors.New(runtimecontract.OverlayFileEnv + " and " + runtimecontract.OverlayRegistryEnv + " cannot both be set")
+	if (file == "") == (rawRegistry == "") {
+		return errors.New("exactly one of " + runtimecontract.OverlayFileEnv + " or " + runtimecontract.OverlayRegistryEnv + " must be set")
 	}
 	if rawRegistry == "" {
 		b.file = file
@@ -42,11 +38,11 @@ func (b *standby) configure() error {
 	return nil
 }
 
-func (b *standby) current() (bool, runtimecontract.OverlayClaim) {
+func (b *standby) current() (runtimecontract.OverlayClaim, bool) {
 	b.mu.RLock()
-	claimed, latched := b.claimed, b.latched
+	latched := b.latched
 	b.mu.RUnlock()
-	return claimed, latched
+	return latched, latched.Overlay.Registry != ""
 }
 
 func (b *standby) restorePlace() (runtimecontract.OverlayRecord, bool, error) {
@@ -54,76 +50,74 @@ func (b *standby) restorePlace() (runtimecontract.OverlayRecord, bool, error) {
 		record, err := where(b.file)
 		return record, err == nil, err
 	}
-	claimed, latched := b.current()
-	return latched.Overlay, claimed, nil
+	latched, ok := b.current()
+	return latched.Overlay, ok, nil
 }
 
 func (b *standby) childEnv(root string, extra []string) []string {
+	base := os.Environ()
 	b.mu.RLock()
-	latched := b.env
+	latched := b.latched.Env
 	b.mu.RUnlock()
-	return slices.Concat(os.Environ(), latched, []string{"PWD=" + root}, extra)
+	env := make([]string, len(base), len(base)+len(latched)+1+len(extra))
+	copy(env, base)
+	for _, name := range slices.Sorted(maps.Keys(latched)) {
+		env = append(env, name+"="+latched[name])
+	}
+	return append(append(env, "PWD="+root), extra...)
 }
 
-func (b *standby) prepare(r *http.Request) (place runtimecontract.OverlayRecord, commit, release func(), err error) {
+func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayRecord) error) (place runtimecontract.OverlayRecord, err error) {
 	incoming, err := parseClaimHeader(r.Header)
 	if err != nil {
-		return place, noop, noop, err
+		return place, err
 	}
 	if b.registry == nil {
 		if place, err = where(b.file); err != nil {
-			return place, noop, noop, err
+			return place, err
 		}
 		if incoming != nil && !matchesFileBinding(place, *incoming) {
-			return place, noop, noop, fault{errors.New("claim conflicts with pod configuration"), http.StatusConflict}
+			return place, fault{errors.New("claim conflicts with pod configuration"), http.StatusConflict}
 		}
-		return place, noop, noop, nil
+		return place, verify(place)
 	}
 	if r.Header.Get(runtimecontract.RegistryTokenHeader) == "" {
-		return place, noop, noop, fault{errors.New("missing " + runtimecontract.RegistryTokenHeader), http.StatusUnauthorized}
+		return place, fault{errors.New("missing " + runtimecontract.RegistryTokenHeader), http.StatusUnauthorized}
 	}
-	claimed, cur := b.current()
+	cur, claimed := b.current()
 	if !claimed {
 		select {
 		case b.claiming <- struct{}{}:
 		case <-r.Context().Done():
-			return place, noop, noop, errEnded
+			return place, errEnded
 		}
-		var once sync.Once
-		unlock := func() { once.Do(func() { <-b.claiming }) }
-		if claimed, cur = b.current(); !claimed {
-			if incoming == nil {
-				unlock()
-				return place, noop, noop, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
-			}
-			if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
-				unlock()
-				return place, noop, noop, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
-			}
-			claim := *incoming
-			return claim.Overlay, func() {
-				b.mu.Lock()
-				b.claimed = true
-				b.latched = runtimecontract.OverlayClaim{Overlay: claim.Overlay, Env: maps.Clone(claim.Env)}
-				b.env = formatEnv(b.latched.Env)
-				b.mu.Unlock()
-				unlock()
-			}, unlock, nil
+		if cur, claimed = b.current(); !claimed {
+			defer func() { <-b.claiming }()
+		} else {
+			<-b.claiming
 		}
-		unlock()
 	}
-	if incoming == nil {
-		return cur.Overlay, noop, noop, nil
+	switch {
+	case !claimed && incoming == nil:
+		return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
+	case !claimed && *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry:
+		return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
+	case claimed && incoming == nil:
+		return cur.Overlay, verify(cur.Overlay)
+	case claimed && !cur.SameBinding(*incoming):
+		return place, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	}
-	if !cur.SameBinding(*incoming) {
-		return place, noop, noop, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
+	if err := verify(incoming.Overlay); err != nil {
+		return place, err
 	}
-	token := incoming.Overlay.Token
-	return incoming.Overlay, func() {
-		b.mu.Lock()
-		b.latched.Overlay.Token = token
-		b.mu.Unlock()
-	}, noop, nil
+	b.mu.Lock()
+	if !claimed {
+		b.latched = *incoming
+	} else {
+		b.latched.Overlay.Token = incoming.Overlay.Token
+	}
+	b.mu.Unlock()
+	return incoming.Overlay, nil
 }
 
 func parseClaimHeader(header http.Header) (*runtimecontract.OverlayClaim, error) {
@@ -142,22 +136,10 @@ func parseClaimHeader(header http.Header) (*runtimecontract.OverlayClaim, error)
 }
 
 func matchesFileBinding(place runtimecontract.OverlayRecord, claim runtimecontract.OverlayClaim) bool {
-	env := make(map[string]string, len(claim.Env))
-	for name := range claim.Env {
-		if value := os.Getenv(name); value != "" {
-			env[name] = value
+	for name, value := range claim.Env {
+		if os.Getenv(name) != value {
+			return false
 		}
 	}
-	return (runtimecontract.OverlayClaim{Overlay: place, Env: env}).SameBinding(claim)
-}
-
-func formatEnv(env map[string]string) []string {
-	if len(env) == 0 {
-		return nil
-	}
-	formatted := make([]string, 0, len(env))
-	for _, name := range slices.Sorted(maps.Keys(env)) {
-		formatted = append(formatted, name+"="+env[name])
-	}
-	return formatted
+	return (runtimecontract.OverlayClaim{Overlay: place, Env: claim.Env}).SameBinding(claim)
 }

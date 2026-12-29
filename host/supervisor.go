@@ -423,27 +423,32 @@ func (s *supervisor) ask(r *http.Request) answer {
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}
 	}
-	var commit, release func()
-	if asked.place, commit, release, err = s.standby.prepare(r); err != nil {
-		return answer{err: err}
-	}
-	defer release()
-	select {
-	case s.staging <- struct{}{}:
-		defer func() { <-s.staging }()
-	case <-asked.ctx.Done():
-		return answer{err: errEnded}
-	}
-	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
+	var stagedSlot bool
+	defer func() {
+		if stagedSlot {
+			<-s.staging
+		}
+	}()
+	if asked.place, err = s.standby.claim(r, func(place runtimecontract.OverlayRecord) error {
+		select {
+		case s.staging <- struct{}{}:
+			stagedSlot = true
+		case <-asked.ctx.Done():
+			return errEnded
+		}
+		if asked.next, err = s.stage(asked.ctx, s.repository(place, place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
+			return err
+		}
+		if asked.ctx.Err() != nil {
+			_ = remove(asked.next.dir)
+			return errEnded
+		}
+		return nil
+	}); err != nil {
 		return answer{err: asked.why(err)}
 	}
 	defer func() { _ = remove(asked.next.dir) }()
 	s.waiting.Add(1)
-	if asked.ctx.Err() != nil {
-		s.waiting.Add(-1)
-		return answer{err: errEnded}
-	}
-	commit()
 	select {
 	case s.asked <- asked:
 		return <-asked.done
