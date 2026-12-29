@@ -134,7 +134,7 @@ func pgidAlive(pgid int) bool {
 }
 
 func lookPathInEnv(dir, file string, env []string) (string, bool, error) {
-	if strings.ContainsRune(file, filepath.Separator) {
+	if file == "" || file == "." || file == ".." || strings.ContainsAny(file, `/\`) {
 		return file, false, nil
 	}
 	for i := len(env) - 1; i >= 0; i-- {
@@ -146,13 +146,17 @@ func lookPathInEnv(dir, file string, env []string) (string, bool, error) {
 			if !filepath.IsAbs(entry) && dir != "" {
 				entry = filepath.Join(dir, entry)
 			}
-			cand := filepath.Join(entry, file)
-			if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-				abs, err := filepath.Abs(cand)
-				if err != nil {
+			for _, e := range readDir(entry) {
+				if e.Name() != file {
+					continue
+				}
+				cand := filepath.Join(entry, e.Name())
+				if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+					if abs, err := filepath.Abs(cand); err == nil {
+						return abs, true, nil
+					}
 					return cand, true, nil
 				}
-				return abs, true, nil
 			}
 		}
 		return "", true, &exec.Error{Name: file, Err: exec.ErrNotFound}
