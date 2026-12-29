@@ -34,11 +34,11 @@ func (s *supervisor) servePage(ctx context.Context, argv []string, asked runtime
 		s.stop()
 		return nil
 	}
-	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {
+	if page := s.page.Load(); page != nil {
+		if page.running.Mount == asked.Mount && s.tell(ctx, changes) == nil {
+			return nil
+		}
 		stop(s.page.Swap(nil))
-	}
-	if s.page.Load() != nil {
-		return nil
 	}
 	return s.unasked(ctx, func(ctx context.Context) error { return s.startPage(ctx, argv, asked.Mount, output) })
 }

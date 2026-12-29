@@ -257,8 +257,7 @@ func (s *supervisor) spawn(ctx context.Context, name string, argv []string, outp
 
 // accepts waits until the child accepts connections at address, and stops one that does not.
 func (c *child) accepts(ctx context.Context, network, address string) error {
-	err := dial(ctx, network, address, c.done)
-	if err == nil {
+	if dial(ctx, network, address, c.done) == nil {
 		return nil
 	}
 	stop(c)

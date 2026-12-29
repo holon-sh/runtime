@@ -158,8 +158,8 @@ func Run(ctx context.Context) error {
 }
 
 // stop leaves no child running.
-func (s *supervisor) stop() {
-	stop(s.app.Swap(nil), s.page.Swap(nil))
+func (s *supervisor) stop(extra ...*child) {
+	stop(append(extra, s.app.Swap(nil), s.page.Swap(nil))...)
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -458,7 +458,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		})
 	}
 	if err != nil {
-		stop(s.app.Swap(nil), old)
+		stop(s.app.Swap(nil))
 		reply.Output = output.String()
 	}
 	return err
@@ -533,7 +533,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			stop(s.app.Swap(nil), s.page.Swap(nil), old)
+			s.stop(old)
 			fresh, due = true, true
 		}
 	}

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -109,56 +110,44 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	_ = r.exits(4 * time.Second)
 }
 
-func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
-	waitOnTerm := func(mark, waitFor string) string {
-		return "import os, signal, time\n" +
-			"def _term(*_):\n" +
-			"    open(" + strconv.Quote(mark) + ", 'w').write('stopping')\n" +
-			"    while not os.path.exists(" + strconv.Quote(waitFor) + "):\n" +
-			"        time.sleep(0.01)\n" +
-			"    open(" + strconv.Quote(mark) + ", 'w').write('clean')\n" +
-			"    os._exit(0)\n" +
-			"signal.signal(signal.SIGTERM, _term)\n"
-	}
-	dir := t.TempDir()
-	firstMark, release := filepath.Join(dir, "first"), filepath.Join(dir, "release")
-	appMark, pageMark := filepath.Join(dir, "app"), filepath.Join(dir, "page")
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
+func waitOnTerm(mark, wait string) string {
+	return fmt.Sprintf("import os, signal, time\n"+
+		"def _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\n"+
+		"signal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
+}
 
-	goFiles := func(main string) []byte {
+func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
+	dir, held := t.TempDir(), map[string][]byte{}
+	firstMark, release, appMark, pageMark := filepath.Join(dir, "1"), filepath.Join(dir, "r"), filepath.Join(dir, "a"), filepath.Join(dir, "p")
+	r := run(t, repository(t, held)("session"))
+	goApp := func(main string) []byte {
 		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
 	}
-	r.post(runtimecontract.ReloadPath, goFiles(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
+	r.post(runtimecontract.ReloadPath, goApp(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
 	first := r.pid()
 
 	reloaded := make(chan string, 1)
-	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goFiles(app("second"))) }()
-	r.wait("the previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goApp(app("second"))) }()
+	r.wait("previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
 	r.serves("second")
 	if !alive(first) {
-		t.Fatal("the next app did not serve until the previous one exited")
+		t.Fatal("next app waited for previous app to exit")
 	}
 	select {
 	case early := <-reloaded:
-		t.Fatalf("reload answered while the previous app was still stopping: %s", early)
+		t.Fatalf("reload answered early: %s", early)
 	default:
 	}
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("reload: %s", reply)
-	}
-	if alive(first) || at(firstMark) != "clean" {
-		t.Fatalf("previous app alive=%v state=%q", alive(first), at(firstMark))
+	_ = os.WriteFile(release, nil, 0o600)
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || alive(first) || at(firstMark) != "c" {
+		t.Fatalf("reload=%q alive=%v mark=%q", reply, alive(first), at(firstMark))
 	}
 
 	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
 	r.stop()
 	_ = r.exits(4 * time.Second)
-	if at(appMark) != "clean" || at(pageMark) != "clean" {
-		t.Fatalf("app=%q, page=%q", at(appMark), at(pageMark))
+	if at(appMark) != "c" || at(pageMark) != "c" {
+		t.Fatalf("app=%q page=%q", at(appMark), at(pageMark))
 	}
 }
