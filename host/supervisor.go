@@ -235,7 +235,11 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		parentCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	s.cfg, s.root, s.httpTransport, s.httpClient = cfg, root, transport, &http.Client{Transport: transport}
+	s.cfg, s.root, s.httpTransport = cfg, root, transport
+	s.httpClient = &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	s.ctx, s.cancel, s.requests = ctx, cancel, make(chan *syncRequest)
 	s.envRefs, s.actorDone, s.actorBusy = make(map[string]int), make(chan struct{}), cfg.CheckpointFile != ""
 	s.snapshot.Store(&RouterSnapshot{Busy: s.actorBusy, Changed: make(chan struct{})})

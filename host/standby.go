@@ -95,7 +95,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointR
 		if *runtimecontract.CheckpointRegistryOrigin(incoming.Checkpoint.Registry) != *b.registry {
 			return fault{errors.New("claim registry does not match " + runtimecontract.CheckpointRegistryEnv), http.StatusForbidden}
 		}
-		return b.commit(r.Context(), incoming, verify)
+		return b.commit(r.Context(), cur, incoming, verify)
 	}
 	<-b.claiming
 	if incoming == nil {
@@ -104,14 +104,14 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointR
 	if !cur.SameBinding(*incoming) {
 		return errClaimConflict
 	}
-	return b.commit(r.Context(), incoming, verify)
+	return b.commit(r.Context(), cur, incoming, verify)
 }
 
-func (b *standby) commit(ctx context.Context, claim *runtimecontract.CheckpointClaim, verify func(runtimecontract.CheckpointRecord) error) error {
+func (b *standby) commit(ctx context.Context, before, claim *runtimecontract.CheckpointClaim, verify func(runtimecontract.CheckpointRecord) error) error {
 	if err := cmp.Or(verify(claim.Checkpoint), ctx.Err()); err != nil {
 		return err
 	}
-	b.latched.Store(claim)
+	b.latched.CompareAndSwap(before, claim)
 	return nil
 }
 

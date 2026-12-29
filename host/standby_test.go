@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,10 +64,11 @@ func TestStandby(t *testing.T) {
 	}
 
 	gate, entered, sentB := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var firstHead sync.Once
+	t2InHead, t3Done := make(chan struct{}), make(chan struct{})
+	var firstHead, renewHead sync.Once
 	var hits, bHits, rogueHits atomic.Int32
-	var validToken atomic.Value
-	validToken.Store("pull-1")
+	var validTokens atomic.Value
+	validTokens.Store("pull-1")
 	rogue := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { rogueHits.Add(1) }))
 	t.Cleanup(rogue.Close)
 	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,9 +77,13 @@ func TestStandby(t *testing.T) {
 		if tag == "session-b" {
 			bHits.Add(1)
 		}
-		if r.Header.Get(protocol.HeaderAuthorization) != protocol.BearerPrefix+validToken.Load().(string) {
+		tok, ok := strings.CutPrefix(r.Header.Get(protocol.HeaderAuthorization), protocol.BearerPrefix)
+		if !ok || !slices.Contains(strings.Fields(validTokens.Load().(string)), tok) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
+		}
+		if tok == "pull-2" {
+			renewHead.Do(func() { close(t2InHead); <-t3Done })
 		}
 		switch tag {
 		case "session-500":
@@ -200,24 +206,31 @@ func TestStandby(t *testing.T) {
 	if _, _, got := get(url); hits.Load() != hitsBefore || got != "second|demo-a|alpha|"+attrs {
 		t.Fatalf("claim-free hits delta=%d app=%q", hits.Load()-hitsBefore, got)
 	}
-	validToken.Store("pull-2")
+
+	rawRenew3 := claim("", "", "pull-3", nil)
+	validTokens.Store("pull-2 pull-3")
 	assertSync(url, first, http.StatusUnauthorized, rawA)
-	assertSync(url, first, http.StatusOK, rawRenewed)
-	assertSync(url, second, http.StatusConflict, rawConflict)
-	if tok := sup.standby.latched.Load().Checkpoint.Token; tok != "pull-2" {
-		t.Fatalf("latched token = %q, want pull-2", tok)
+	resRenew2 := make(chan int, 1)
+	go func() { resRenew2 <- post(t.Context(), url, bytes.NewReader(first), rawRenewed) }()
+	<-t2InHead
+	assertSync(url, first, http.StatusOK, rawRenew3)
+	close(t3Done)
+	st2 := <-resRenew2
+	if tok := sup.standby.latched.Load().Checkpoint.Token; st2 != http.StatusOK || tok != "pull-3" {
+		t.Fatalf("concurrent renewal: pull-2=%d latched=%q, want 200 / pull-3", st2, tok)
 	}
+	assertSync(url, second, http.StatusConflict, rawConflict)
 
 	t.Setenv(runtimecontract.SessionEnv, "demo-file")
 	cpFile := filepath.Join(t.TempDir(), "cp.json")
 	fileRec := recA
-	fileRec.Tag, fileRec.Token = "session-file", "pull-2"
+	fileRec.Tag, fileRec.Token = "session-file", "pull-3"
 	b, _ := json.Marshal(fileRec)
 	_ = os.WriteFile(cpFile, b, 0o600)
 	_, furl := startSup(Config{CheckpointFile: cpFile})
 	_, surl := startSup(Config{})
-	assertSync(furl, first, http.StatusOK, claim("", "session-file", "pull-2", map[string]string{runtimecontract.SessionEnv: "demo-file"}))
-	assertSync(furl, first, http.StatusConflict, claim("", "session-file", "pull-2", map[string]string{runtimecontract.SessionEnv: "demo-other"}))
+	assertSync(furl, first, http.StatusOK, claim("", "session-file", "pull-3", map[string]string{runtimecontract.SessionEnv: "demo-file"}))
+	assertSync(furl, first, http.StatusConflict, claim("", "session-file", "pull-3", map[string]string{runtimecontract.SessionEnv: "demo-other"}))
 	assertSync(surl, first, http.StatusConflict, rawA)
 
 	csup, curl := startSup(Config{CheckpointRegistry: reg.URL})
@@ -230,37 +243,20 @@ func TestStandby(t *testing.T) {
 	origVerify, origRead := claimVerifyTimeout, syncReadTimeout
 	claimVerifyTimeout, syncReadTimeout = 50*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { claimVerifyTimeout, syncReadTimeout = origVerify, origRead })
-	assertSync(curl, first, http.StatusBadGateway, claim("", "session-hang", "pull-2", nil))
+	assertSync(curl, first, http.StatusBadGateway, claim("", "session-hang", "pull-3", nil))
 	pr, pw := io.Pipe()
 	go func() {
 		zw, _ := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
 		_ = tar.NewWriter(zw).WriteHeader(&tar.Header{Name: runtimecontract.SourcePlanPath, Typeflag: tar.TypeReg, Mode: 0o644, Size: 64})
 		_ = zw.Flush()
 	}()
-	stalled := post(t.Context(), curl, pr, rawRenewed)
+	stalled := post(t.Context(), curl, pr, rawRenew3)
 	_ = pw.Close()
 	checkFailedClaim("stalled plan body", stalled, http.StatusRequestTimeout)
 	claimVerifyTimeout, syncReadTimeout = origVerify, origRead
 
 	ctx, cancel := context.WithCancel(t.Context())
 	w := httptest.NewRecorder()
-	csup.HandleSync(w, syncReq(ctx, "http://pod", io.NopCloser(io.MultiReader(bytes.NewReader(first), eofCancel(cancel))), rawRenewed))
+	csup.HandleSync(w, syncReq(ctx, "http://pod", io.NopCloser(io.MultiReader(bytes.NewReader(first), eofCancel(cancel))), rawRenew3))
 	checkFailedClaim("canceled sync", w.Code, http.StatusServiceUnavailable)
-
-	noop := func(runtimecontract.CheckpointRecord) error { return nil }
-	err1 := csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-1", nil)), noop)
-	t3InVerify, t2Done, t3Done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	go func() {
-		t3Done <- csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-3", nil)), func(runtimecontract.CheckpointRecord) error {
-			close(t3InVerify)
-			<-t2Done
-			return nil
-		})
-	}()
-	<-t3InVerify
-	err2 := csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-2", nil)), noop)
-	close(t2Done)
-	if err := errors.Join(err1, err2, <-t3Done); err != nil || csup.standby.latched.Load().Checkpoint.Token != "pull-3" {
-		t.Fatalf("concurrent renewal = %q (%v), want pull-3", csup.standby.latched.Load().Checkpoint.Token, err)
-	}
 }

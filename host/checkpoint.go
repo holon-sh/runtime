@@ -34,25 +34,22 @@ const ociManifestAccept = "application/vnd.oci.image.manifest.v1+json"
 
 var claimVerifyTimeout = 30 * time.Second
 
-func doCheckpointRequest(ctx context.Context, client *http.Client, method, rawURL, accept, token string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+func checkpointRequest(ctx context.Context, client *http.Client, method string, rec runtimecontract.CheckpointRecord, accept string, elem ...string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rec.Location().JoinPath(elem...).String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+token)
-	return (&http.Client{
-		Transport:     client.Transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}).Do(req)
+	req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+rec.Token)
+	return client.Do(req)
 }
 
 func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtimecontract.CheckpointRecord) error {
 	ctx, cancel := context.WithTimeout(ctx, claimVerifyTimeout)
 	defer cancel()
-	resp, err := doCheckpointRequest(ctx, client, http.MethodHead, rec.Location().JoinPath("manifests", rec.Tag).String(), ociManifestAccept, rec.Token)
+	resp, err := checkpointRequest(ctx, client, http.MethodHead, rec, ociManifestAccept, "manifests", rec.Tag)
 	if err != nil {
 		return fault{fmt.Errorf("verify checkpoint claim: %w", err), http.StatusBadGateway}
 	}
@@ -71,12 +68,7 @@ func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtime
 // fetchCheckpoint pulls the single-layer tar+zstd checkpoint using the pod's
 // read-only pull token and extracts it into dst.
 func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontract.CheckpointRecord, dst string) (meta treeMeta, page bool, mount string, found bool, err error) {
-	loc := rec.Location()
-	if loc == nil {
-		return treeMeta{}, false, "", false, errors.New("invalid checkpoint location")
-	}
-
-	resp, err := doCheckpointRequest(ctx, client, http.MethodGet, loc.JoinPath("manifests", rec.Tag).String(), ociManifestAccept, rec.Token)
+	resp, err := checkpointRequest(ctx, client, http.MethodGet, rec, ociManifestAccept, "manifests", rec.Tag)
 	if err != nil {
 		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint manifest: %w", err)
 	}
@@ -101,7 +93,7 @@ func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontra
 	}
 	wantDigest := manifest.Layers[0].Digest
 
-	blobResp, err := doCheckpointRequest(ctx, client, http.MethodGet, loc.JoinPath("blobs", wantDigest).String(), "", rec.Token)
+	blobResp, err := checkpointRequest(ctx, client, http.MethodGet, rec, "", "blobs", wantDigest)
 	if err != nil {
 		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint blob: %w", err)
 	}
