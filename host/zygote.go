@@ -155,7 +155,10 @@ func watchWorker(ctx context.Context, pid, fd int, grace time.Duration, drainPip
 	c := newChild(ctx, pid, waited, grace)
 	go func() {
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		for _, err := unix.Poll(pfd, -1); err == syscall.EINTR; _, err = unix.Poll(pfd, -1) {
+		for _, err := unix.Poll(pfd, -1); err == syscall.EINTR || err == syscall.ENOMEM; _, err = unix.Poll(pfd, -1) {
+			if err == syscall.ENOMEM {
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 		close(waited)
 		killPGID(pid)
