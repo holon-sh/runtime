@@ -10,9 +10,11 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,13 +427,24 @@ func TestSavesOverDifferentBases(t *testing.T) {
 	cancel()
 	r.wait("one base to be all that is there", func() bool { return len(r.staged()) == 1 })
 
-	// One that still copies from the kept base when another takes its place gets all of it. A pipe in the place of a file
-	// has the copy wait there.
+	// A save over the kept base does not open unchanged base files that the source directory already holds. A pipe in
+	// place of one would block if staging copied the base.
 	pipe := filepath.Join(r.staged()[0], "docs", "0.md")
 	if err := errors.Join(os.Remove(pipe), syscall.Mkfifo(pipe, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	replies := make(chan string)
+	unchangedCtx, cancelUnchanged := context.WithTimeout(t.Context(), 5*time.Second)
+	if reply := r.ask(unchangedCtx, runtimecontract.ReloadPath, saves("one", "unchanged")); !strings.HasPrefix(reply, "200 ") {
+		t.Fatalf("save over kept base blocked on unchanged file: %q", reply)
+	}
+	cancelUnchanged()
+
+	// One that still copies from the kept base when another takes its place gets all of it. Removing the file from the
+	// source directory forces bring to copy it from the kept base, where the pipe makes it wait.
+	if err := os.Remove(filepath.Join(r.root, "docs", "0.md")); err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan string, 2)
 	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("one", "third")) }()
 	var writer *os.File
 	r.wait("the copy to reach the pipe", func() bool {
@@ -440,13 +453,16 @@ func TestSavesOverDifferentBases(t *testing.T) {
 		return err == nil
 	})
 	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("two", "third")) }()
-	time.Sleep(300 * time.Millisecond)
+	r.wait("the second save to stage over the other base", func() bool { return len(r.staged()) == 4 })
 	_, _ = writer.WriteString("text")
 	_ = writer.Close()
 	for range 2 {
 		if reply := <-replies; !strings.HasPrefix(reply, "200 ") {
 			t.Errorf("answered %q", reply)
 		}
+	}
+	if got := r.holds("docs/0.md"); got != "text" {
+		t.Errorf("docs/0.md is %q, want %q", got, "text")
 	}
 	if kept := r.staged(); len(kept) != 1 {
 		t.Errorf("the pod keeps %q", kept)
@@ -708,5 +724,93 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(s.beside()); len(left) != 0 {
 		t.Fatalf("left what it staged: %v", left)
+	}
+}
+
+func BenchmarkStageAndApplyDelta(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		files     int
+		fileBytes int
+	}{
+		{"250_files_2.5MB", 250, 10 << 10},
+		{"1000_files_10MB", 1000, 10 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			files := source("one", app("base"), true)
+			payload := strings.Repeat("x", tc.fileBytes)
+			for i := range tc.files {
+				files[fmt.Sprintf("pkg/mod%02d/file%04d.txt", i%20, i)] = payload
+			}
+			baseBlob := overlay(files)
+			baseDigest := digest.FromBytes(baseBlob).String()
+			deltas := [2]struct {
+				digest string
+				bytes  []byte
+			}{}
+			for i := range deltas {
+				blob := overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
+				deltas[i].digest = digest.FromBytes(blob).String()
+				deltas[i].bytes = blob
+			}
+			blobs := map[string][]byte{
+				baseDigest:       baseBlob,
+				deltas[0].digest: deltas[0].bytes,
+				deltas[1].digest: deltas[1].bytes,
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				d := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/blobs/")
+				data, ok := blobs[d]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Header().Set("Docker-Content-Digest", d)
+				_, _ = w.Write(data)
+			}))
+			b.Cleanup(srv.Close)
+
+			s := &supervisor{
+				root:   filepath.Join(b.TempDir(), "source"),
+				client: srv.Client(),
+				held:   tree{opened: map[string]bool{}},
+			}
+			if err := errors.Join(os.MkdirAll(s.beside(), 0o700), os.MkdirAll(s.root, 0o700)); err != nil {
+				b.Fatal(err)
+			}
+			record := runtimecontract.OverlayRecord{Registry: srv.URL, Repository: "holon/app", Tag: "session", Token: "pull"}
+			repo := s.repository(record, record.Repository, "pull")
+			ctx := b.Context()
+
+			// Warm s.base and s.root so the loop measures steady-state 1-file delta reloads over the kept base.
+			warm, err := s.stage(ctx, repo, runtimecontract.Reload{Source: deltas[1].digest, Base: baseDigest}, deltas[1].bytes, recipe.Development)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := s.apply(warm.dir, warm.entries, false); err != nil {
+				b.Fatal(err)
+			}
+			s.held.entries = warm.entries
+			if err := remove(warm.dir); err != nil {
+				b.Fatal(err)
+			}
+
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				d := deltas[i&1]
+				next, err := s.stage(ctx, repo, runtimecontract.Reload{Source: d.digest, Base: baseDigest}, d.bytes, recipe.Development)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := s.apply(next.dir, next.entries, false); err != nil {
+					b.Fatal(err)
+				}
+				s.held.entries = next.entries
+				if err := remove(next.dir); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

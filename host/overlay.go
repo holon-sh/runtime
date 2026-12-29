@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,6 +66,28 @@ type entry struct {
 	held string
 }
 
+// basePin keeps a base directory on disk until neither s.base nor any staged overlay refers to it.
+type basePin struct {
+	dir  string
+	refs atomic.Int32
+}
+
+func (p *basePin) release() {
+	if p != nil && p.refs.Add(-1) == 0 {
+		_ = remove(p.dir)
+	}
+}
+
+// stagedBases maps a staged delta overlay's directory to its pinned base.
+var stagedBases sync.Map
+
+func stagedBaseDir(dir string) string {
+	if pin, ok := stagedBases.Load(dir); ok {
+		return pin.(*basePin).dir
+	}
+	return ""
+}
+
 // unpacked is an overlay in a directory of its own beside the source directory.
 type unpacked struct {
 	overlay ocispec.Descriptor
@@ -73,6 +97,8 @@ type unpacked struct {
 	implied map[string]bool
 	// removed are the paths that the overlay takes away, with all below them, from the one that it lies over.
 	removed map[string]bool
+	// pin holds the reference count of a kept base directory.
+	pin *basePin
 }
 
 // staged is the overlay of a save or a build, with the recipe of its project.
@@ -88,9 +114,9 @@ type staged struct {
 func (s *supervisor) beside() string { return s.root + ".staging" }
 
 // stage unpacks the overlay of repository that asked names into a directory of its own beside the source directory, and
-// reads its recipe there. One that lies over a base makes the directory that a whole overlay of the same files makes, and
-// nothing after this can tell them apart. Nothing the app runs from changes and no other request is held up, so an
-// overlay that is refused costs nothing. The caller removes the directory.
+// reads its recipe there. One that lies over a base merges the base's entries in memory and pins the base directory
+// until the staged directory is removed, so unchanged base files are not copied. Nothing the app runs from changes and
+// no other request is held up, so an overlay that is refused costs nothing. The caller removes the directory.
 func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, asked runtimecontract.Reload, brought []byte, profile recipe.Profile) (_ *staged, err error) {
 	next := &staged{profile: profile}
 	if next.unpacked, err = s.fetch(ctx, repository, "source", asked.Source, asked.Base != "", brought); err != nil {
@@ -101,13 +127,9 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, a
 			_ = remove(next.dir)
 		}
 	}()
-	root, err := os.OpenRoot(next.dir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUnusable, err)
-	}
-	defer func() { _ = root.Close() }()
+	var base string
 	if asked.Base != "" {
-		if err = s.complete(ctx, repository, next, root, asked.Base); err != nil {
+		if base, err = s.complete(ctx, repository, next, asked.Base); err != nil {
 			return nil, err
 		}
 	}
@@ -116,35 +138,45 @@ func (s *supervisor) stage(ctx context.Context, repository *remote.Repository, a
 			return nil, fault{fmt.Errorf("the source holds %s, which is where the pod keeps its toolchains", name), http.StatusBadRequest}
 		}
 	}
-	if next.steps, err = recipe.Read(root.FS(), next.profile); err != nil {
+	source, err := openOverlayFS(next.dir, base, next.entries)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUnusable, err)
+	}
+	defer func() { _ = source.close() }()
+	if next.steps, err = recipe.Read(source, next.profile); err != nil {
 		return nil, fault{err, http.StatusBadRequest}
 	}
 	return next, nil
 }
 
-// complete adds to next, whose directory is root, what its overlay leaves of the base named. The pod keeps the last base
-// that a save lay over for those to come. They copy its files, because the app's tools can write to whatever a save
-// brings. A request over another base fetches that one itself, so that none waits for what another fetches.
-func (s *supervisor) complete(ctx context.Context, repository *remote.Repository, next *staged, root *os.Root, named string) error {
+// complete adds to next what its overlay leaves of the base named, and pins that base until next's directory is
+// removed. The pod keeps the last base that a save lay over for those to come. A request over another base fetches that
+// one itself, so that none waits for what another fetches.
+func (s *supervisor) complete(ctx context.Context, repository *remote.Repository, next *staged, named string) (string, error) {
 	s.basing.RLock()
-	if s.base.overlay.Digest.String() == named {
-		defer s.basing.RUnlock()
-		next.base = s.base.overlay
-		return next.fill(root, s.base)
+	base := s.base
+	hit := base.overlay.Digest.String() == named
+	if hit {
+		base.pin.refs.Add(1)
 	}
 	s.basing.RUnlock()
-	base, err := s.fetch(ctx, repository, "base", named, false, nil)
-	if err != nil {
-		return err
+	if !hit {
+		var err error
+		if base, err = s.fetch(ctx, repository, "base", named, false, nil); err != nil {
+			return "", err
+		}
+		base.pin = &basePin{dir: base.dir}
+		base.pin.refs.Store(2)
+		s.basing.Lock()
+		old := s.base
+		s.base = base
+		s.basing.Unlock()
+		old.pin.release()
 	}
+	stagedBases.Store(next.dir, base.pin)
 	next.base = base.overlay
-	err = next.fill(root, base)
-	// Nobody copies from the one before by the time this has the lock, nor starts to after.
-	s.basing.Lock()
-	base, s.base = s.base, base
-	s.basing.Unlock()
-	_ = remove(base.dir)
-	return err
+	next.merge(base)
+	return base.dir, nil
 }
 
 // fetch unpacks the overlay named of repository into a directory of its own beside the source directory. What it is to
@@ -280,28 +312,259 @@ func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Rea
 	return nil
 }
 
-// fill puts into u, whose directory is root, what base holds and u neither replaces nor removes. A directory that base
-// does not name comes with what is left in it, and not without.
-func (u *unpacked) fill(root *os.Root, base unpacked) error {
+// merge adds to u what base holds and u neither replaces nor removes. A directory that base does not name comes with
+// what is left in it, and not without.
+func (u *unpacked) merge(base unpacked) {
+	grown := make(map[string]entry, len(base.entries)+len(u.entries))
+	maps.Copy(grown, u.entries)
+	u.entries = grown
 	for name, below := range base.entries {
 		if base.implied[name] || u.hides(name, below) {
 			continue
 		}
-		var file *os.File
-		var err error
-		if below.mode.IsRegular() {
-			file, err = os.Open(filepath.Join(base.dir, name))
+		for at := filepath.Dir(name); at != "."; at = filepath.Dir(at) {
+			if _, held := u.entries[at]; !held {
+				u.entries[at], u.implied[at] = entry{mode: fs.ModeDir | 0o755}, true
+			}
 		}
-		if err == nil {
-			err = u.put(root, name, below, file)
-			_ = file.Close()
+		if below.mode.IsDir() {
+			delete(u.implied, name)
 		}
-		if err != nil {
-			return fmt.Errorf("%w: copy the base: %w", errUnusable, err)
+		u.entries[name] = below
+	}
+}
+
+// overlayFS presents a staged overlay's merged entries as an fs.FS, reading regular files from top and, where top does
+// not hold one, from base.
+type overlayFS struct {
+	top, base *os.Root
+	entries   map[string]entry
+	children  map[string][]string
+}
+
+func openOverlayFS(topDir, baseDir string, entries map[string]entry) (*overlayFS, error) {
+	top, err := os.OpenRoot(topDir)
+	if err != nil {
+		return nil, err
+	}
+	var base *os.Root
+	if baseDir != "" {
+		if base, err = os.OpenRoot(baseDir); err != nil {
+			_ = top.Close()
+			return nil, err
 		}
 	}
-	return nil
+	children := make(map[string][]string)
+	for name := range entries {
+		dir := path.Dir(name)
+		children[dir] = append(children[dir], name)
+	}
+	for _, names := range children {
+		slices.Sort(names)
+	}
+	return &overlayFS{top: top, base: base, entries: entries, children: children}, nil
 }
+
+func (f *overlayFS) close() error {
+	var err error
+	if f.base != nil {
+		err = f.base.Close()
+	}
+	return errors.Join(f.top.Close(), err)
+}
+
+func (f *overlayFS) resolve(name string) (string, entry, error) {
+	if !fs.ValidPath(name) {
+		return "", entry{}, fs.ErrInvalid
+	}
+	rootEntry := entry{mode: fs.ModeDir | 0o755}
+	cur, curEntry := ".", rootEntry
+	parts := strings.Split(name, "/")
+	for hops := 0; len(parts) > 0; {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" {
+			continue
+		}
+		if !curEntry.mode.IsDir() {
+			return "", entry{}, syscall.ENOTDIR
+		}
+		switch part {
+		case ".":
+			continue
+		case "..":
+			if cur == "." {
+				return "", entry{}, fs.ErrInvalid
+			}
+			if cur = path.Dir(cur); cur == "." {
+				curEntry = rootEntry
+			} else {
+				curEntry = f.entries[cur]
+			}
+			continue
+		}
+		next := path.Join(cur, part)
+		e, ok := f.entries[next]
+		if !ok {
+			return "", entry{}, fs.ErrNotExist
+		}
+		if e.mode.Type() == fs.ModeSymlink {
+			if hops++; hops > 40 {
+				return "", entry{}, syscall.ELOOP
+			}
+			if e.held == "" {
+				return "", entry{}, fs.ErrNotExist
+			}
+			if strings.HasPrefix(e.held, "/") {
+				return "", entry{}, fs.ErrInvalid
+			}
+			extra := strings.Split(e.held, "/")
+			if strings.HasSuffix(e.held, "/") {
+				extra[len(extra)-1] = "."
+			}
+			parts = slices.Concat(extra, parts)
+			continue
+		}
+		cur, curEntry = next, e
+	}
+	return cur, curEntry, nil
+}
+
+func (f *overlayFS) openRegular(name string) (*os.File, error) {
+	file, err := f.top.Open(name)
+	if errors.Is(err, fs.ErrNotExist) && f.base != nil {
+		return f.base.Open(name)
+	}
+	return file, err
+}
+
+func (f *overlayFS) statRegular(name string) (fs.FileInfo, error) {
+	info, err := f.top.Stat(name)
+	if errors.Is(err, fs.ErrNotExist) && f.base != nil {
+		return f.base.Stat(name)
+	}
+	return info, err
+}
+
+func (f *overlayFS) Open(name string) (fs.File, error) {
+	resolved, e, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	if e.mode.IsDir() {
+		return &overlayDir{fs: f, dir: resolved, name: path.Base(name), mode: e.mode, children: f.children[resolved]}, nil
+	}
+	file, err := f.openRegular(resolved)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	return file, nil
+}
+
+func (f *overlayFS) Stat(name string) (fs.FileInfo, error) {
+	resolved, e, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	if e.mode.IsDir() {
+		return overlayInfo{name: path.Base(name), mode: e.mode}, nil
+	}
+	info, err := f.statRegular(resolved)
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	return overlayInfo{name: path.Base(name), size: info.Size(), mode: e.mode, modTime: info.ModTime()}, nil
+}
+
+func (f *overlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	resolved, e, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
+	if !e.mode.IsDir() {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: syscall.ENOTDIR}
+	}
+	return f.dirEntries(f.children[resolved]), nil
+}
+
+func (f *overlayFS) dirEntries(names []string) []fs.DirEntry {
+	out := make([]fs.DirEntry, len(names))
+	for i, full := range names {
+		out[i] = overlayDirEntry{fs: f, full: full, name: path.Base(full), mode: f.entries[full].mode}
+	}
+	return out
+}
+
+type overlayDir struct {
+	fs       *overlayFS
+	dir      string
+	name     string
+	mode     fs.FileMode
+	children []string
+	offset   int
+}
+
+func (d *overlayDir) Stat() (fs.FileInfo, error) {
+	return overlayInfo{name: d.name, mode: d.mode}, nil
+}
+
+func (d *overlayDir) Read([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "read", Path: d.dir, Err: syscall.EISDIR}
+}
+
+func (d *overlayDir) Close() error { return nil }
+
+func (d *overlayDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	remaining := d.children[d.offset:]
+	if n <= 0 {
+		d.offset = len(d.children)
+		return d.fs.dirEntries(remaining), nil
+	}
+	if len(remaining) == 0 {
+		return nil, io.EOF
+	}
+	if n < len(remaining) {
+		remaining = remaining[:n]
+	}
+	d.offset += len(remaining)
+	return d.fs.dirEntries(remaining), nil
+}
+
+type overlayDirEntry struct {
+	fs   *overlayFS
+	full string
+	name string
+	mode fs.FileMode
+}
+
+func (d overlayDirEntry) Name() string      { return d.name }
+func (d overlayDirEntry) IsDir() bool       { return d.mode.IsDir() }
+func (d overlayDirEntry) Type() fs.FileMode { return d.mode.Type() }
+
+func (d overlayDirEntry) Info() (fs.FileInfo, error) {
+	if !d.mode.IsRegular() {
+		return overlayInfo{name: d.name, mode: d.mode}, nil
+	}
+	info, err := d.fs.statRegular(d.full)
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: d.full, Err: err}
+	}
+	return overlayInfo{name: d.name, size: info.Size(), mode: d.mode, modTime: info.ModTime()}, nil
+}
+
+type overlayInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
+}
+
+func (i overlayInfo) Name() string       { return i.name }
+func (i overlayInfo) Size() int64        { return i.size }
+func (i overlayInfo) Mode() fs.FileMode  { return i.mode }
+func (i overlayInfo) ModTime() time.Time { return i.modTime }
+func (i overlayInfo) IsDir() bool        { return i.mode.IsDir() }
+func (i overlayInfo) Sys() any           { return nil }
 
 // hides reports whether u replaces or removes below, which the overlay under it holds at name. A directory that u only
 // has something in is still the one below.
@@ -359,6 +622,7 @@ func (s *supervisor) apply(dir string, entries map[string]entry, install bool) e
 // tool may have written into it, unless exactly asks for the overlay's bytes. An install does: what an earlier one
 // wrote into a lockfile is not the save's.
 func (s *supervisor) bring(dir string, entries map[string]entry, exactly bool) error {
+	base := stagedBaseDir(dir)
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		brought, path := entries[name], filepath.Join(s.root, name)
 		there, err := os.Lstat(path)
@@ -384,14 +648,32 @@ func (s *supervisor) bring(dir string, entries map[string]entry, exactly bool) e
 		case fs.ModeSymlink:
 			err = os.Symlink(brought.held, path)
 		default:
-			// The staged file stays, for an apply that starts again.
+			// The staged file stays, for an apply that starts again. Files inherited from the kept base are copied so
+			// the app's tools cannot write through a link into the kept base.
 			err = os.Link(filepath.Join(dir, name), path)
+			if errors.Is(err, fs.ErrNotExist) && base != "" {
+				err = copyFile(filepath.Join(base, name), path, brought.mode.Perm())
+			}
 		}
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func copyFile(src, dst string, mode fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Chmod(mode), out.Close())
 }
 
 func traceOf(path string) (trace, error) {
@@ -538,6 +820,14 @@ func read(path string, there fs.FileInfo) entry {
 
 // remove deletes the tree at name, also where a directory in it refuses writes.
 func remove(name string) error {
+	err := removeTree(name)
+	if pin, ok := stagedBases.LoadAndDelete(name); ok {
+		pin.(*basePin).release()
+	}
+	return err
+}
+
+func removeTree(name string) error {
 	if os.RemoveAll(name) == nil {
 		return nil
 	}
