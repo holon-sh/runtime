@@ -3,15 +3,13 @@ package host
 import (
 	"cmp"
 	"context"
-	"encoding/json/v2"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"slices"
-	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
@@ -20,40 +18,16 @@ import (
 
 var (
 	pythonServe = []string{".venv/bin/python", "-m", "holon.serve"}
-	noZygote    = new(zygote)
+	noZygote    = new(child)
 )
-
-type zygote struct {
-	*child
-	control  *http.Client
-	out, err tee
-}
-
-type tee struct {
-	mu sync.Mutex
-	to io.Writer
-}
-
-func (t *tee) set(to io.Writer) {
-	t.mu.Lock()
-	t.to = to
-	t.mu.Unlock()
-}
-
-func (t *tee) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	to := t.to
-	t.mu.Unlock()
-	return to.Write(p)
-}
 
 func (s *supervisor) dropZygote() *child {
 	z := s.zygote
 	s.zygote = nil
-	if z == nil {
+	if z == noZygote {
 		return nil
 	}
-	return z.child
+	return z
 }
 
 func (s *supervisor) spawnApp(ctx context.Context, argv []string, output io.Writer) (*child, error) {
@@ -74,8 +48,7 @@ func (s *supervisor) spawnApp(ctx context.Context, argv []string, output io.Writ
 	if s.zygote == nil {
 		sock := s.root + ".zygote.sock"
 		_ = os.Remove(sock)
-		z := &zygote{control: controlClient(sock), out: tee{to: io.Discard}, err: tee{to: io.Discard}}
-		c, err := s.startChild(ctx, "zygote", "unix", sock, append(argv[:3:3], "--zygote", sock), &z.out, &z.err)
+		c, err := s.startChild(ctx, "zygote", "unix", sock, append(argv[:3:3], "--zygote", sock), os.Stdout, os.Stderr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
@@ -83,54 +56,62 @@ func (s *supervisor) spawnApp(ctx context.Context, argv []string, output io.Writ
 			s.zygote = noZygote
 			return s.spawn(ctx, "application", argv, output)
 		}
-		z.child, s.zygote = c, z
+		s.zygote = c
 	}
 	return s.reloadZygote(ctx, argv[3], output)
 }
 
 func (s *supervisor) reloadZygote(ctx context.Context, entry string, output io.Writer) (*child, error) {
-	z := s.zygote
-	z.out.set(io.MultiWriter(output, os.Stdout))
-	z.err.set(io.MultiWriter(output, os.Stderr))
-	defer func() {
-		z.out.set(os.Stdout)
-		z.err.set(os.Stderr)
-	}()
-	response, err := postJSON(ctx, z.control, "http://zygote/reload", map[string]any{"entry": entry, "host": "127.0.0.1", "port": 0})
+	address, err := loopbackAddress()
+	if err != nil {
+		return nil, err
+	}
+	rawConn, err := new(net.Dialer).DialContext(ctx, "unix", s.zygote.address)
 	if err != nil {
 		stop(s.dropZygote())
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("application exited before ready: %w", err)
+		return nil, cmp.Or(ctx.Err(), fmt.Errorf("application exited before ready: %w", err))
 	}
-	defer func() { _ = response.Body.Close() }()
-	var reply struct {
-		PID   int    `json:"pid"`
-		Host  string `json:"host"`
-		Port  int    `json:"port"`
-		Error string `json:"error"`
+	conn := rawConn.(*net.UnixConn)
+	defer func() { _ = conn.Close() }()
+	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopConn()
+	out, errs, passed, err := pipes(io.MultiWriter(output, os.Stdout), io.MultiWriter(output, os.Stderr))
+	if err != nil {
+		return nil, err
 	}
-	if err := json.UnmarshalRead(response.Body, &reply); err == nil {
-		switch {
-		case response.StatusCode == http.StatusOK && reply.PID > 0 && reply.Port > 0:
-			return watchWorker(reply.PID, net.JoinHostPort(cmp.Or(reply.Host, "127.0.0.1"), strconv.Itoa(reply.Port)))
-		case response.StatusCode == http.StatusInternalServerError:
-			time.Sleep(20 * time.Millisecond)
-			return nil, fmt.Errorf("application exited before ready: %s", cmp.Or(reply.Error, response.Status))
-		}
+	host, port, _ := net.SplitHostPort(address)
+	payload, _ := json.Marshal(map[string]any{"entry": entry, "env": map[string]string{"HOST": host, "PORT": port}})
+	_, _, err = conn.WriteMsgUnix(payload, unix.UnixRights(int(out.Fd()), int(errs.Fd())), nil)
+	_ = out.Close()
+	_ = errs.Close()
+	var pid int
+	if err == nil {
+		_, err = fmt.Fscan(conn, &pid)
 	}
-	stop(s.dropZygote())
-	return nil, fmt.Errorf("application exited before ready: %s", response.Status)
-}
-
-func watchWorker(pid int, address string) (*child, error) {
-	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
+	if err != nil || pid <= 0 {
+		passed()
+		stop(s.dropZygote())
+		return nil, cmp.Or(ctx.Err(), fmt.Errorf("application exited before ready: %w", cmp.Or(err, errors.New("invalid pid"))))
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		passed()
 		return nil, fmt.Errorf("application exited before ready: %w", err)
 	}
-	f := os.NewFile(uintptr(fd), "pidfd")
+	if _, err := conn.Write([]byte{1}); err != nil {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = unix.Close(fd)
+		passed()
+		stop(s.dropZygote())
+		return nil, cmp.Or(ctx.Err(), fmt.Errorf("application exited before ready: %w", err))
+	}
+	stopConn()
+	_ = conn.Close()
+	return watchWorker(ctx, pid, fd, address, passed)
+}
+
+func watchWorker(ctx context.Context, pid, fd int, address string, passed func()) (*child, error) {
 	alive, cancel := context.WithCancel(context.Background())
 	c := &child{name: "application", address: address, exited: "exited", cancel: cancel, done: make(chan struct{})}
 	stopCancel := context.AfterFunc(alive, func() {
@@ -142,17 +123,18 @@ func watchWorker(pid int, address string) (*child, error) {
 		}
 	})
 	go func() {
-		if rc, err := f.SyscallConn(); err == nil {
-			_ = rc.Read(func(u uintptr) bool {
-				n, _ := unix.Poll([]unix.PollFd{{Fd: int32(u), Events: unix.POLLIN}}, 0)
-				return n != 0
-			})
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for _, err := unix.Poll(pfd, -1); err == syscall.EINTR; _, err = unix.Poll(pfd, -1) {
 		}
 		stopCancel()
 		cancel()
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = f.Close()
+		_ = unix.Close(fd)
+		passed()
 		close(c.done)
 	}()
+	if err := c.accepts(ctx, "tcp", address); err != nil {
+		return nil, err
+	}
 	return c, nil
 }

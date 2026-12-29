@@ -37,7 +37,7 @@ type supervisor struct {
 	client, control *http.Client
 	// app is the running app, and page the running development server of its page. Requests are proxied to them.
 	app, page atomic.Pointer[child]
-	zygote    *zygote
+	zygote    *child
 	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
 	paged atomic.Bool
 	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The

@@ -129,7 +129,19 @@ func (s *supervisor) command(ctx context.Context, argv []string, env ...string) 
 // start starts command and passes what it prints on to stdout and stderr. The command writes to pipes of the
 // supervisor's: exec's own would keep Wait until the last process that holds them has ended. passed returns when all
 // that was printed is passed on. A process that outlives the command and still holds a pipe finds it closed soon after.
-func start(command *exec.Cmd, stdout, stderr io.Writer) (passed func(), err error) {
+func start(command *exec.Cmd, stdout, stderr io.Writer) (func(), error) {
+	out, errs, passed, err := pipes(stdout, stderr)
+	if err != nil {
+		return passed, err
+	}
+	command.Stdout, command.Stderr = out, errs
+	err = command.Start()
+	_ = out.Close()
+	_ = errs.Close()
+	return passed, err
+}
+
+func pipes(stdout, stderr io.Writer) (out, errs *os.File, passed func(), err error) {
 	var passing sync.WaitGroup
 	var readers []*os.File
 	pipe := func(to io.Writer) *os.File {
@@ -145,23 +157,23 @@ func start(command *exec.Cmd, stdout, stderr io.Writer) (passed func(), err erro
 		})
 		return writer
 	}
-	out := pipe(stdout)
-	errs := out
+	out = pipe(stdout)
+	errs = out
 	if stderr != stdout {
 		errs = pipe(stderr)
 	}
-	if err == nil {
-		command.Stdout, command.Stderr = out, errs
-		err = command.Start()
-	}
-	_ = out.Close()
-	_ = errs.Close()
-	return func() {
+	passed = func() {
 		for _, reader := range readers {
 			_ = reader.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		}
 		passing.Wait()
-	}, err
+	}
+	if err != nil {
+		_ = out.Close()
+		_ = errs.Close()
+		passed()
+	}
+	return out, errs, passed, err
 }
 
 const tailBytes = 4 << 10
@@ -276,6 +288,7 @@ func (s *supervisor) startChild(ctx context.Context, name, network, address stri
 	passed, err := start(command, stdout, stderr)
 	if err != nil {
 		cancel()
+		passed()
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 	c := &child{name: name, address: address, cancel: cancel, done: make(chan struct{})}
