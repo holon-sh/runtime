@@ -126,9 +126,12 @@ type syncOutcome struct {
 type actorState struct {
 	genCounter                       uint64
 	meta                             treeMeta
+	pageMeta                         *treeMeta
+	pageEnvDir                       string
 	nonPageDigest, mount             string
 	pyEnvDir, nodeEnvDir, nodeDepKey string
-	pageFlag, servesPage, pageSynced bool
+	nodeNeedsLocal                   bool
+	pageFlag, servesPage             bool
 	app, page                        *Service
 	genDir                           string
 }
@@ -434,14 +437,20 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	// Fast-path page-only Vite HMR (~15-30ms, zero App restart).
 	if wantsPage && s.actor.app.Alive() && s.actor.page.Alive() &&
 		s.actor.mount == flags.mount && !flags.hook &&
-		s.actor.pageSynced && s.actor.nodeDepKey == nodeKey && s.actor.nonPageDigest == npDigest {
-		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec.Serve, flags.mount, baseEnv, &output)
+		s.actor.pageMeta != nil && s.actor.pageEnvDir == s.actor.nodeEnvDir &&
+		s.actor.nodeDepKey == nodeKey && s.actor.nonPageDigest == npDigest {
+		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec, flags.mount, s.actor.nodeNeedsLocal, baseEnv, &output)
 		if err != nil {
 			return stepFailure(meta.Digest, err, output.String())
 		}
 		if err := syncDistMCP(s.actor.nodeEnvDir, s.actor.genDir); err != nil {
 			spawned.drainAndStop(s.ctx.Done(), 0)
 			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
+		}
+		prevMeta := s.actor.meta
+		if _, _, err := syncPageDir(stagedDir, s.actor.genDir, &prevMeta, meta, pagePreserve); err != nil {
+			spawned.drainAndStop(s.ctx.Done(), 0)
+			return stepFailure(meta.Digest, fmt.Errorf("sync gen page files: %w", err), output.String())
 		}
 		oldPage := s.actor.page
 		s.actor.meta, s.actor.page = meta, nextPage
@@ -518,6 +527,47 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 
 	servesPage := wantsPage && nEnv.dir != "" && fileExistsIn(nEnv.dir, rec.Serve[0])
+	origPageMeta, origPageEnvDir := s.actor.pageMeta, s.actor.pageEnvDir
+	var nextPage, spawnedPage, newApp *Service
+	pageMutated := false
+	defer func() {
+		if keepGenDir {
+			return
+		}
+		spawnedPage.drainAndStop(s.ctx.Done(), 0)
+		newApp.drainAndStop(s.ctx.Done(), 0)
+		if !pageMutated {
+			return
+		}
+		if s.actor.nodeEnvDir != nEnv.dir {
+			s.actor.pageMeta, s.actor.pageEnvDir = origPageMeta, origPageEnvDir
+			return
+		}
+		if s.actor.app.Alive() && s.actor.servesPage && s.actor.genDir != "" {
+			prev := s.actor.pageMeta
+			if s.actor.pageEnvDir != nEnv.dir {
+				prev = nil
+			}
+			s.actor.pageMeta = nil
+			if changed, removed, rbErr := syncPageDir(s.actor.genDir, nEnv.dir, prev, s.actor.meta, pagePreserve); rbErr == nil {
+				m := s.actor.meta
+				s.actor.pageMeta, s.actor.pageEnvDir = &m, nEnv.dir
+				if s.actor.page.Alive() {
+					_ = tellPage(s.ctx, s.actor.page.PageClient, changed, removed)
+				}
+			}
+		}
+	}()
+	if servesPage {
+		pageMutated = true
+		if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nEnv.dir, meta, rec, flags.mount, nEnv.needsLocalInstall, baseEnv, &output); err != nil {
+			return stepFailure(meta.Digest, err, output.String())
+		}
+		if err := syncDistMCP(nEnv.dir, genDir); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
+		}
+	}
+
 	if !servesPage && flags.page {
 		for _, cmd := range rec.Build {
 			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
@@ -541,36 +591,25 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 
-	newApp, err := s.startApp(stepCtx, genDir, nEnv.dir, rec.Start, genEnv, &output)
+	newApp, err = s.startApp(stepCtx, genDir, nEnv.dir, rec.Start, genEnv, &output)
 	if err != nil {
 		return stepFailure(meta.Digest, err, output.String())
-	}
-	var nextPage, spawnedPage *Service
-	defer func() {
-		if !keepGenDir {
-			spawnedPage.drainAndStop(s.ctx.Done(), 0)
-			newApp.drainAndStop(s.ctx.Done(), 0)
-		}
-	}()
-	if servesPage {
-		if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nEnv.dir, meta, rec.Serve, flags.mount, baseEnv, &output); err != nil {
-			return stepFailure(meta.Digest, err, output.String())
-		}
-		if err := syncDistMCP(nEnv.dir, genDir); err != nil {
-			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
-		}
 	}
 
 	keepGenDir = true
 	committedEnvs = true
 	oldApp, oldPage, oldGenDir := s.actor.app, s.actor.page, s.actor.genDir
 	oldPyEnv, oldNodeEnv := s.actor.pyEnvDir, s.actor.nodeEnvDir
-	cleanOldPageFiles := s.actor.pageSynced && !servesPage && s.actor.nodeEnvDir == nEnv.dir && nEnv.dir != ""
+	cleanOldPageFiles := s.actor.pageMeta != nil && !servesPage && s.actor.pageEnvDir == nEnv.dir && nEnv.dir != ""
 
 	s.actor.meta, s.actor.nonPageDigest = meta, npDigest
 	s.actor.pageFlag, s.actor.servesPage, s.actor.mount = flags.page, servesPage, flags.mount
 	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeDepKey = pyEnvDir, nEnv.dir, nodeKey
-	s.actor.pageSynced, s.actor.app, s.actor.page, s.actor.genDir = servesPage, newApp, nextPage, genDir
+	s.actor.nodeNeedsLocal = nEnv.needsLocalInstall
+	if !servesPage {
+		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
+	}
+	s.actor.app, s.actor.page, s.actor.genDir = newApp, nextPage, genDir
 
 	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App, next.Page = newApp, nextPage; return true })
 	s.startServiceWatcher(newApp)
@@ -633,23 +672,30 @@ func (s *Supervisor) releaseAndPruneEnvs(dirs ...string) {
 	}
 }
 
-func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, nodeEnvDir string, meta treeMeta, serve []string, mount string, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
-	var prevPtr *treeMeta
-	if s.actor.pageSynced && s.actor.nodeEnvDir == nodeEnvDir {
-		prev := s.actor.meta
-		prevPtr = &prev
+func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, meta treeMeta, rec recipe.Recipe, mount string, needsLocal bool, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
+	prev := s.actor.pageMeta
+	if s.actor.pageEnvDir != pageDir {
+		prev = nil
 	}
-	changed, removed, err := syncPageDir(srcDir, nodeEnvDir, prevPtr, meta, pagePreserve)
+	s.actor.pageMeta = nil
+	changed, removed, err := syncPageDir(srcDir, pageDir, prev, meta, pagePreserve)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sync page dir: %w", err)
 	}
-	if s.actor.page.Alive() && s.actor.nodeEnvDir == nodeEnvDir && s.actor.mount == mount {
+	if needsLocal && prev == nil {
+		if err := installNodeOffline(ctx, pageDir, rec.NodeManager, rec.NodeLocked, baseEnv, output, s.cfg.StepGrace); err != nil {
+			return nil, nil, fmt.Errorf("offline page workspace install: %w", err)
+		}
+	}
+	m := meta
+	s.actor.pageMeta, s.actor.pageEnvDir = &m, pageDir
+	if s.actor.page.Alive() && s.actor.nodeEnvDir == pageDir && s.actor.mount == mount {
 		if tellPage(s.ctx, s.actor.page.PageClient, changed, removed) == nil {
 			return s.actor.page, nil, nil
 		}
 	}
 	sock := s.dir("run", fmt.Sprintf("page-%d.sock", s.stageSeq.Add(1)))
-	p, err := s.startPage(ctx, nodeEnvDir, sock, serve, mount, baseEnv, output)
+	p, err := s.startPage(ctx, pageDir, sock, rec.Serve, mount, baseEnv, output)
 	return p, p, err
 }
 

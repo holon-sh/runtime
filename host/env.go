@@ -215,11 +215,25 @@ func installNodeOffline(ctx context.Context, genDir, manager string, locked bool
 }
 
 func cleanNonPreserved(dir string, preserve map[string]bool) {
+	cleanDirPreserving(dir, preserve, true)
+}
+
+func cleanDirPreserving(dir string, preserve map[string]bool, top bool) bool {
+	kept := false
 	for _, e := range readDir(dir) {
-		if !preserve[e.Name()] {
-			_ = removeTree(filepath.Join(dir, e.Name()))
+		name := e.Name()
+		if name == "node_modules" || (top && preserve[name]) {
+			kept = true
+			continue
 		}
+		p := filepath.Join(dir, name)
+		if e.IsDir() && cleanDirPreserving(p, preserve, false) {
+			kept = true
+			continue
+		}
+		_ = removeTree(p)
 	}
+	return kept
 }
 
 func readDir(dir string) []os.DirEntry { entries, _ := os.ReadDir(dir); return entries }

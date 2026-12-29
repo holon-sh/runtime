@@ -101,9 +101,13 @@ func (s *Supervisor) proxyPageWithFallback(w http.ResponseWriter, r *http.Reques
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			release()
 			if r.Context().Err() != nil {
+				return
+			}
+			if !errors.Is(err, errPageNotFound) {
+				http.Error(w, "Bad Gateway", http.StatusBadGateway)
 				return
 			}
 			if fallbackApp != nil && fallbackApp.acquire() {
@@ -111,7 +115,8 @@ func (s *Supervisor) proxyPageWithFallback(w http.ResponseWriter, r *http.Reques
 				fallbackApp.Handler.ServeHTTP(w, r)
 				return
 			}
-			s.proxyRequest(w, r)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
 		},
 	}).ServeHTTP(w, r)
 }

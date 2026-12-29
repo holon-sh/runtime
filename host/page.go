@@ -95,9 +95,10 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 		return false
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxViewBodyBytes+1))
+	origBody := r.Body
+	body, err := io.ReadAll(io.LimitReader(origBody, maxViewBodyBytes+1))
 	if err != nil || len(body) > maxViewBodyBytes {
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
+		r.Body = bodyReadCloser{io.MultiReader(bytes.NewReader(body), origBody), origBody}
 		return false
 	}
 	var call struct {
@@ -111,7 +112,7 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 	}
 	rawQuery, ok := strings.CutPrefix(call.Params.URI, "ui://page?")
 	if call.Method != "resources/read" || !ok || len(id) == 0 || bytes.Equal(id, []byte("null")) {
-		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.Body = bodyReadCloser{bytes.NewReader(body), origBody}
 		return false
 	}
 
@@ -146,6 +147,11 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 		},
 	})
 	return true
+}
+
+type bodyReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 type viewReply struct {

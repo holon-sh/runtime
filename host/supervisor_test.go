@@ -147,6 +147,7 @@ const { HOST, PORT, HOLON_PAGE_BASE: base, HOLON_PAGE_SOCKET: sock } = process.e
 fs.mkdirSync(path.join(process.cwd(), "dist", "mcp"), { recursive: true });
 fs.writeFileSync(path.join(process.cwd(), "dist", "mcp", "index.html"), "<html>view</html>");
 const web = http.createServer((req, res) => {
+  if (req.url === base + "boom" || req.url === "/boom") { req.socket.destroy(); return; }
   if (req.url === base + "ui.txt" || req.url === "/ui.txt") {
     res.writeHead(200); res.end(fs.readFileSync(path.join(process.cwd(), "ui", "ui.txt"), "utf8"));
     return;
@@ -319,6 +320,32 @@ func TestPageHMRAndReadViewGates(t *testing.T) {
 		t.Fatalf("page-only save restarted App: %d != %d", a2.PID, a1.PID)
 	}
 
+	// Transport error from page server returns 502 instead of falling back to App.
+	if resp, err := http.Get(srv.URL + "/boom"); err != nil {
+		t.Fatalf("GET /boom: %v", err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("GET /boom status = %d, want 502", resp.StatusCode)
+		}
+	}
+
+	// Failed app start rolls back mutated page files in nodeEnvDir.
+	failFiles := map[string]tarEntry{
+		"package.json":   files["package.json"],
+		"vite.config.ts": files["vite.config.ts"],
+		"server.js":      files["server.js"],
+		"version.json":   {content: `{"fail":true}`},
+		"ui/ui.txt":      {content: "UI_BROKEN"},
+	}
+	arcFail, _ := makeArchive(t, failFiles, nil)
+	if code, _ := postSync(t, srv.URL, "page=1&mount=/app/", arcFail); code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on failed start, got %d", code)
+	}
+	if got := mustGETText(t, srv.URL+"/ui.txt"); got != "UI_V2" {
+		t.Fatalf("expected page rollback to UI_V2, got %q", got)
+	}
+
 	// Table-driven readView gate contract.
 	for _, tc := range []struct {
 		name, methodHdr, body, wantSub string
@@ -359,6 +386,97 @@ func TestPageHMRAndReadViewGates(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "envs", entries[0].Name(), "ui")); !os.IsNotExist(err) {
 		t.Fatal("expected synced ui/ cleaned when servesPage became false")
 	}
+}
+
+func TestGoEmbedAndWorkspacePage(t *testing.T) {
+	t.Run("go compile sees dist/mcp/index.html and rolls back on failure", func(t *testing.T) {
+		installFakeToolchain(t, map[string]string{
+			"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true),
+			"go": fmt.Sprintf(`
+test -f dist/mcp/index.html || { echo "MISSING_DIST_MCP" >&2; exit 2; }
+test ! -f fail.txt || { echo "COMPILE_BOOM" >&2; exit 2; }
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+mkdir -p "$(dirname "$out")"
+cat <<'EOF' > "$out"
+%s
+EOF
+chmod +x "$out"`, fakeHolonServe),
+		})
+		root := shortTempDir(t)
+		srv := startSupervisor(t, host.Config{RootDir: root})
+		files := map[string]tarEntry{
+			"go.mod":         {content: "module example.com/app\n\ngo 1.26\n"},
+			"server.go":      {content: "package main\nfunc main(){}\n"},
+			"package.json":   {content: `{"name":"ui","scripts":{"build":"vite build"}}`},
+			"vite.config.ts": {content: `import ui from "holon-ui/vite"; export default { plugins: [ui()] };`},
+			"version.json":   {content: `{"version":"go-v1"}`},
+			"ui/ui.txt":      {content: "GO_UI_V1"},
+		}
+		arc1, _ := makeArchive(t, files, nil)
+		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", arc1); code != http.StatusOK {
+			t.Fatalf("go+page save 1: %d %+v", code, reply)
+		}
+		if got := mustGETText(t, srv.URL+"/ui.txt"); got != "GO_UI_V1" {
+			t.Fatalf("got %q, want GO_UI_V1", got)
+		}
+		files["ui/ui.txt"] = tarEntry{content: "GO_UI_BROKEN"}
+		files["fail.txt"] = tarEntry{content: "1"}
+		arcFail, _ := makeArchive(t, files, nil)
+		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", arcFail); code != http.StatusUnprocessableEntity || !strings.Contains(reply.Output, "COMPILE_BOOM") {
+			t.Fatalf("expected 422 COMPILE_BOOM, got %d %+v", code, reply)
+		}
+		if got := mustGETText(t, srv.URL+"/ui.txt"); got != "GO_UI_V1" {
+			t.Fatalf("expected page rollback to GO_UI_V1, got %q", got)
+		}
+	})
+
+	t.Run("workspace monorepo installs offline in page dir and preserves nested node_modules", func(t *testing.T) {
+		installFakeToolchain(t, map[string]string{
+			"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
+mkdir -p packages/a/node_modules/ws-dep
+printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
+		})
+		root := shortTempDir(t)
+		srv := startSupervisor(t, host.Config{RootDir: root})
+		files := map[string]tarEntry{
+			"package.json":            {content: `{"name":"ws","workspaces":["packages/*"],"scripts":{"build":"vite build"}}`},
+			"packages/a/package.json": {content: `{"name":"@ws/a"}`},
+			"vite.config.ts":          {content: `import ui from "holon-ui/vite"; export default { plugins: [ui()] };`},
+			"server.js":               {content: "// entry\n"},
+			"version.json":            {content: `{"version":"ws-v1"}`},
+			"ui/ui.txt":               {content: "WS_V1"},
+		}
+		arc1, _ := makeArchive(t, files, nil)
+		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", arc1); code != http.StatusOK {
+			t.Fatalf("ws save 1: %d %+v", code, reply)
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "envs"))
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("expected 1 env dir, got %d (err=%v)", len(entries), err)
+		}
+		nestedMarker := filepath.Join(root, "envs", entries[0].Name(), "packages", "a", "node_modules", "ws-dep", "marker.txt")
+		if _, err := os.Stat(nestedMarker); err != nil {
+			t.Fatalf("expected offline workspace node_modules in page dir: %v", err)
+		}
+		files["ui/ui.txt"] = tarEntry{content: "WS_V2"}
+		arc2, _ := makeArchive(t, files, nil)
+		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", arc2); code != http.StatusOK {
+			t.Fatalf("ws save 2: %d %+v", code, reply)
+		}
+		if _, err := os.Stat(nestedMarker); err != nil {
+			t.Fatalf("nested node_modules lost on page sync: %v", err)
+		}
+		if code, reply := postSync(t, srv.URL, "", arc2); code != http.StatusOK {
+			t.Fatalf("ws disable page: %d %+v", code, reply)
+		}
+		if _, err := os.Stat(nestedMarker); err != nil {
+			t.Fatalf("nested node_modules lost on cleanNonPreserved: %v", err)
+		}
+	})
 }
 
 func TestPythonEnvAndColdStartRestore(t *testing.T) {

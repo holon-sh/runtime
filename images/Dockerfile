@@ -22,18 +22,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
  && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache /etc/*-
 WORKDIR /app
 
-FROM os-base AS runtime-go-rootfs
-RUN mkdir -p /rootfs/etc/ssl/certs /rootfs/usr/share /rootfs/usr/bin \
- && install -d -o 10001 -g 10001 -m 0755 /rootfs/app \
- && install -d -o 0 -g 0 -m 1777 /rootfs/tmp \
- && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
- && cp -a /usr/share/zoneinfo /rootfs/usr/share/zoneinfo \
- && cp /usr/bin/tini-static /rootfs/usr/bin/tini-static \
- && printf 'root:x:0:0:root:/root:/sbin/nologin\nholon:x:10001:10001::/app:/sbin/nologin\n' > /rootfs/etc/passwd \
- && printf 'root:x:0:\nholon:x:10001:\n' > /rootfs/etc/group
-
-FROM scratch AS runtime-go
-COPY --from=runtime-go-rootfs /rootfs /
+FROM os-base AS runtime-go
 ENV HOME=/app TMPDIR=/tmp PATH=/usr/local/bin:/usr/bin:/bin
 WORKDIR /app
 USER 10001:10001

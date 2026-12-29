@@ -186,9 +186,17 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	return meta, nil
 }
 
-func isTopPreserved(rel string, preserve map[string]bool) bool {
+func isPagePreserved(rel string, preserve map[string]bool) bool {
 	top, _, _ := strings.Cut(rel, "/")
-	return preserve[top]
+	if preserve[top] {
+		return true
+	}
+	for seg := range strings.SplitSeq(rel, "/") {
+		if seg == "node_modules" {
+			return true
+		}
+	}
+	return false
 }
 
 // syncPageDir incrementally syncs non-preserved entries from srcGenDir into dstPageDir via atomic renames.
@@ -211,7 +219,7 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 	toWrite := map[string]treeEntry{}
 	var delDirs []string
 	for rel, pe := range prevEntries {
-		if isTopPreserved(rel, preserve) {
+		if isPagePreserved(rel, preserve) {
 			continue
 		}
 		if ne, ok := next.Entries[rel]; !ok {
@@ -234,7 +242,7 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 		_ = root.Remove(rel)
 	}
 	for rel, ne := range next.Entries {
-		if _, ok := prevEntries[rel]; !ok && !isTopPreserved(rel, preserve) {
+		if _, ok := prevEntries[rel]; !ok && !isPagePreserved(rel, preserve) {
 			toWrite[rel] = ne
 			changed = append(changed, rel)
 		}
