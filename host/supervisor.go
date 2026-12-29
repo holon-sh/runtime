@@ -94,6 +94,9 @@ func (svc *Service) drainAndStop(ctxDone <-chan struct{}, maxWait time.Duration)
 		}
 	}
 	svc.Proc.Stop()
+	if svc.PageClient != nil {
+		svc.PageClient.CloseIdleConnections()
+	}
 	if svc.Socket != "" {
 		_ = os.Remove(svc.Socket)
 	}

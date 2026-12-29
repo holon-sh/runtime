@@ -38,7 +38,6 @@ func newUnixClient(socketPath string) *http.Client {
 	return &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
-			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return new(net.Dialer).DialContext(ctx, "unix", socketPath)
 			},
@@ -88,8 +87,10 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 	if r.URL.Path != protocol.MCPPath && !strings.HasPrefix(r.URL.Path, protocol.MCPPathPrefix) {
 		return false
 	}
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get(protocol.HeaderContentType)); mt != protocol.MIMEApplicationJSON {
-		return false
+	if ct := r.Header.Get(protocol.HeaderContentType); ct != protocol.MIMEApplicationJSON {
+		if mt, _, _ := mime.ParseMediaType(ct); mt != protocol.MIMEApplicationJSON {
+			return false
+		}
 	}
 	if vals := r.Header.Values("Mcp-Method"); len(vals) > 1 || (len(vals) == 1 && vals[0] != "resources/read") {
 		return false

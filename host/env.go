@@ -64,7 +64,12 @@ func stageUserDir(envsDir, pattern, srcGenDir string, meta treeMeta) (string, er
 	if err != nil {
 		return "", err
 	}
-	if err := copyUserFiles(srcGenDir, dir, meta); err != nil {
+	root, err := os.OpenRoot(dir)
+	if err == nil {
+		err = copyEntriesAtomic(root, srcGenDir, meta.Entries, meta.Generated)
+		_ = root.Close()
+	}
+	if err != nil {
 		_ = removeTree(dir)
 		return "", err
 	}

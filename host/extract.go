@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -26,7 +27,11 @@ const (
 	maxPlanBytes    = 4 << 20
 )
 
-var syncTempSeq atomic.Uint64
+var (
+	syncTempSeq     atomic.Uint64
+	copyBufPool     = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+	zstdDecoderPool sync.Pool
+)
 
 type entryKind uint8
 
@@ -71,11 +76,28 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 
 	archiveHash := sha256.New()
 	tee := io.TeeReader(r, archiveHash)
-	dec, err := zstd.NewReader(tee, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	var dec *zstd.Decoder
+	if pooled := zstdDecoderPool.Get(); pooled != nil {
+		dec = pooled.(*zstd.Decoder)
+		err = dec.Reset(tee)
+	} else {
+		dec, err = zstd.NewReader(tee, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	}
 	if err != nil {
 		return treeMeta{}, fmt.Errorf("zstd init: %w", err)
 	}
-	defer dec.Close()
+	defer func() {
+		if dec.Reset(nil) == nil {
+			zstdDecoderPool.Put(dec)
+		} else {
+			dec.Close()
+		}
+	}()
+
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
+	fh := sha256.New()
+	var sum [sha256.Size]byte
 
 	meta := treeMeta{Entries: make(map[string]treeEntry), Generated: make(map[string]bool)}
 	var syms []string
@@ -145,15 +167,15 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 			if err != nil {
 				return treeMeta{}, err
 			}
-			fh := sha256.New()
-			n, cErr := io.Copy(f, io.TeeReader(io.LimitReader(tr, hdr.Size), fh))
+			fh.Reset()
+			n, cErr := io.CopyBuffer(f, io.TeeReader(io.LimitReader(tr, hdr.Size), fh), buf[:])
 			if err := errors.Join(cErr, f.Chmod(perm), f.Close()); err != nil {
 				return treeMeta{}, err
 			}
 			if n != hdr.Size {
 				return treeMeta{}, fmt.Errorf("short read for %q", clean)
 			}
-			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(nil))}
+			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
 			if hdr.Linkname == "" || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
 				return treeMeta{}, fmt.Errorf("disallowed symlink target %q at %q", hdr.Linkname, clean)
@@ -165,7 +187,7 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 		}
 	}
 
-	if _, err := io.Copy(io.Discard, tee); err != nil {
+	if _, err := io.CopyBuffer(io.Discard, tee, buf[:]); err != nil {
 		return treeMeta{}, err
 	}
 	for _, rel := range syms {
@@ -182,7 +204,7 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 			return treeMeta{}, fmt.Errorf("symlink %q: %w", rel, err)
 		}
 	}
-	meta.Digest = "sha256:" + hex.EncodeToString(archiveHash.Sum(nil))
+	meta.Digest = "sha256:" + hex.EncodeToString(archiveHash.Sum(sum[:0]))
 	return meta, nil
 }
 
@@ -255,16 +277,9 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 	return changed, removed, nil
 }
 
-func copyUserFiles(srcDir, dstDir string, meta treeMeta) error {
-	root, err := os.OpenRoot(dstDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return copyEntriesAtomic(root, srcDir, meta.Entries, meta.Generated)
-}
-
 func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntry, skip map[string]bool) error {
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
 	for _, rel := range slices.Sorted(maps.Keys(entries)) {
 		if skip[rel] {
 			continue
@@ -289,7 +304,7 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 				_ = src.Close()
 				return err
 			}
-			_, cErr := io.Copy(dst, src)
+			_, cErr := io.CopyBuffer(dst, src, buf[:])
 			err = errors.Join(cErr, dst.Chmod(e.mode), dst.Close(), src.Close())
 			if err == nil {
 				err = root.Rename(tmp, rel)
