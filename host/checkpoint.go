@@ -50,26 +50,22 @@ func doCheckpointRequest(ctx context.Context, client *http.Client, method, rawUR
 }
 
 func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtimecontract.CheckpointRecord) error {
-	loc := rec.Location()
-	if loc == nil {
-		return fault{errors.New("invalid checkpoint location"), http.StatusBadRequest}
-	}
 	ctx, cancel := context.WithTimeout(ctx, claimVerifyTimeout)
 	defer cancel()
-	resp, err := doCheckpointRequest(ctx, client, http.MethodHead, loc.JoinPath("manifests", rec.Tag).String(), ociManifestAccept, rec.Token)
+	resp, err := doCheckpointRequest(ctx, client, http.MethodHead, rec.Location().JoinPath("manifests", rec.Tag).String(), ociManifestAccept, rec.Token)
 	if err != nil {
 		return fault{fmt.Errorf("verify checkpoint claim: %w", err), http.StatusBadGateway}
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
+	code := http.StatusBadGateway
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusNotFound:
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fault{fmt.Errorf("verify checkpoint claim: HTTP %d", resp.StatusCode), resp.StatusCode}
-	default:
-		return fault{fmt.Errorf("verify checkpoint claim: HTTP %d", resp.StatusCode), http.StatusBadGateway}
+		code = resp.StatusCode
 	}
+	return fault{fmt.Errorf("verify checkpoint claim: HTTP %d", resp.StatusCode), code}
 }
 
 // fetchCheckpoint pulls the single-layer tar+zstd checkpoint using the pod's

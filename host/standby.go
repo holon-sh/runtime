@@ -22,7 +22,6 @@ func (f fault) Unwrap() error { return f.error }
 var (
 	errClaimConflict  = fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	errConfigConflict = fault{errors.New("claim conflicts with pod configuration"), http.StatusConflict}
-	errClaimEnded     = fault{errors.New("request canceled"), http.StatusServiceUnavailable}
 )
 
 func claimStatus(ctx context.Context, err error) int {
@@ -85,7 +84,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointR
 	select {
 	case b.claiming <- struct{}{}:
 	case <-r.Context().Done():
-		return errClaimEnded
+		return r.Context().Err()
 	}
 	cur := b.latched.Load()
 	if cur.Checkpoint.Registry == "" {
@@ -112,15 +111,8 @@ func (b *standby) commit(ctx context.Context, claim *runtimecontract.CheckpointC
 	if err := cmp.Or(verify(claim.Checkpoint), ctx.Err()); err != nil {
 		return err
 	}
-	for {
-		cur := b.latched.Load()
-		if cur.Checkpoint.Registry != "" && !cur.SameBinding(*claim) {
-			return errClaimConflict
-		}
-		if b.latched.CompareAndSwap(cur, claim) {
-			return nil
-		}
-	}
+	b.latched.Store(claim)
+	return nil
 }
 
 func parseClaimHeader(header http.Header) (*runtimecontract.CheckpointClaim, error) {
@@ -139,10 +131,9 @@ func parseClaimHeader(header http.Header) (*runtimecontract.CheckpointClaim, err
 }
 
 func matchesFileBinding(rec runtimecontract.CheckpointRecord, claim runtimecontract.CheckpointClaim) bool {
-	for name, value := range claim.Env {
-		if os.Getenv(name) != value {
-			return false
-		}
+	env := make(map[string]string, len(claim.Env))
+	for name := range claim.Env {
+		env[name] = os.Getenv(name)
 	}
-	return (runtimecontract.CheckpointClaim{Checkpoint: rec, Env: claim.Env}).SameBinding(claim)
+	return (runtimecontract.CheckpointClaim{Checkpoint: rec, Env: env}).SameBinding(claim)
 }

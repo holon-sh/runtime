@@ -3,6 +3,7 @@ package host
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,32 +25,16 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-type cancelOnEOF struct {
-	r      io.Reader
-	cancel context.CancelFunc
-}
+type eofCancel func()
 
-func (c cancelOnEOF) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	if errors.Is(err, io.EOF) {
-		c.cancel()
-	}
-	return n, err
-}
+func (f eofCancel) Read([]byte) (int, error) { f(); return 0, io.EOF }
 
 func standbyArchive(t *testing.T, msg string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	enc, _ := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
 	tw := tar.NewWriter(enc)
-	code := `import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers()
-        self.wfile.write("|".join(["` + msg + `", *(os.environ.get(k, "") for k in ("HOLON_SESSION", "OTEL_SERVICE_NAME", "OTEL_RESOURCE_ATTRIBUTES"))]).encode())
-HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
-`
+	code := "import os, http.server\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.end_headers()\n        self.wfile.write('|'.join(['" + msg + "', *(os.environ.get(k, '') for k in ('HOLON_SESSION', 'OTEL_SERVICE_NAME', 'OTEL_RESOURCE_ATTRIBUTES'))]).encode())\nhttp.server.HTTPServer((os.environ['HOST'], int(os.environ['PORT'])), H).serve_forever()\n"
 	for name, content := range map[string]string{"pyproject.toml": "[project]\nname='a'\n", "uv.lock": "version = 1\n", "server.py": code} {
 		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(content))})
 		_, _ = tw.Write([]byte(content))
@@ -57,18 +43,6 @@ HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
 		t.Fatal(err)
 	}
 	return buf.Bytes()
-}
-
-func startStandbyTestSup(t *testing.T, cfg Config) (*Supervisor, string) {
-	t.Helper()
-	cfg.RootDir, cfg.StepGrace, cfg.StopGrace = t.TempDir(), 200*time.Millisecond, 200*time.Millisecond
-	sup, err := NewSupervisor(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(sup)
-	t.Cleanup(func() { srv.Close(); sup.Close() })
-	return sup, srv.URL
 }
 
 func TestStandby(t *testing.T) {
@@ -88,13 +62,6 @@ func TestStandby(t *testing.T) {
 		}
 	}
 
-	enc := func(c runtimecontract.CheckpointClaim) string {
-		s, err := runtimecontract.EncodeCheckpointClaim(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
 	gate, entered, sentB := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var firstHead sync.Once
 	var hits, bHits, rogueHits atomic.Int32
@@ -104,69 +71,96 @@ func TestStandby(t *testing.T) {
 	t.Cleanup(rogue.Close)
 	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if strings.HasSuffix(r.URL.Path, "/manifests/session-b") {
+		tag := path.Base(r.URL.Path)
+		if tag == "session-b" {
 			bHits.Add(1)
 		}
 		if r.Header.Get(protocol.HeaderAuthorization) != protocol.BearerPrefix+validToken.Load().(string) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/manifests/session-500"):
+		switch tag {
+		case "session-500":
 			w.WriteHeader(http.StatusInternalServerError)
-		case strings.HasSuffix(r.URL.Path, "/manifests/session-302"):
+		case "session-302":
 			http.Redirect(w, r, rogue.URL, http.StatusFound)
-		case strings.HasSuffix(r.URL.Path, "/manifests/session-hang"):
+		case "session-hang":
 			<-r.Context().Done()
+		case "session-a":
+			firstHead.Do(func() { close(entered); <-gate })
+			fallthrough
 		default:
-			if strings.HasSuffix(r.URL.Path, "/manifests/session-a") {
-				firstHead.Do(func() { close(entered); <-gate })
-			}
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	t.Cleanup(reg.Close)
 
-	sup, url := startStandbyTestSup(t, Config{CheckpointRegistry: reg.URL})
-	if resp, err := http.Get(url + "/"); err != nil || resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" || hits.Load() != 0 {
-		t.Fatalf("idle = %+v (%v), hits=%d", resp, err, hits.Load())
-	} else {
-		_ = resp.Body.Close()
+	startSup := func(cfg Config) (*Supervisor, string) {
+		cfg.RootDir, cfg.StepGrace, cfg.StopGrace = t.TempDir(), 200*time.Millisecond, 200*time.Millisecond
+		sup, err := NewSupervisor(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(sup)
+		t.Cleanup(func() { srv.Close(); sup.Close() })
+		return sup, srv.URL
 	}
-
-	post := func(ctx context.Context, baseURL string, body []byte, claims ...string) int {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+runtimecontract.SyncPath, bytes.NewReader(body))
+	syncReq := func(ctx context.Context, baseURL string, body io.Reader, claims ...string) *http.Request {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+runtimecontract.SyncPath, body)
 		req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
 		req.Header[runtimecontract.CheckpointClaimHeader] = claims
-		resp, err := http.DefaultClient.Do(req)
+		return req
+	}
+	post := func(ctx context.Context, baseURL string, body io.Reader, claims ...string) int {
+		resp, err := http.DefaultClient.Do(syncReq(ctx, baseURL, body, claims...))
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
 		return resp.StatusCode
 	}
-	getBody := func(baseURL string) string {
+	assertSync := func(baseURL string, body []byte, want int, claims ...string) {
+		t.Helper()
+		if got := post(t.Context(), baseURL, bytes.NewReader(body), claims...); got != want {
+			t.Fatalf("POST %s sync = %d, want %d", baseURL, got, want)
+		}
+	}
+	get := func(baseURL string) (int, string, string) {
 		resp, err := http.Get(baseURL + "/")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
-		return string(b)
+		return resp.StatusCode, resp.Header.Get("Retry-After"), string(b)
 	}
 
-	first, second := standbyArchive(t, "first"), standbyArchive(t, "second")
 	const attrs = "service.namespace=holon-s-0123456789abcdef0123,holon.session=demo-a"
 	recA := runtimecontract.CheckpointRecord{Registry: reg.URL, Repository: "holon/u/a/app", Tag: "session-a", Token: "pull-1"}
 	claimA := runtimecontract.CheckpointClaim{
 		Checkpoint: recA,
 		Env:        map[string]string{runtimecontract.SessionEnv: "demo-a", protocol.OTELServiceNameEnv: "alpha", protocol.OTELResourceAttributesEnv: attrs},
 	}
-	rogueC, badTokC, errRegC, redirC, conflictC, renewedC := claimA, claimA, claimA, claimA, claimA, claimA
-	rogueC.Checkpoint.Registry, badTokC.Checkpoint.Token, errRegC.Checkpoint.Tag = rogue.URL, "wrong", "session-500"
-	redirC.Checkpoint.Tag, conflictC.Checkpoint.Tag, renewedC.Checkpoint.Token = "session-302", "session-b", "pull-2"
-	rawA, rawConflict := enc(claimA), enc(conflictC)
+	claim := func(regURL, tag, tok string, env map[string]string) string {
+		c := claimA
+		c.Checkpoint.Registry, c.Checkpoint.Tag, c.Checkpoint.Token = cmp.Or(regURL, c.Checkpoint.Registry), cmp.Or(tag, c.Checkpoint.Tag), cmp.Or(tok, c.Checkpoint.Token)
+		if env != nil {
+			c.Env = env
+		}
+		s, err := runtimecontract.EncodeCheckpointClaim(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
 
+	sup, url := startSup(Config{CheckpointRegistry: reg.URL})
+	if st, retry, _ := get(url); st != http.StatusServiceUnavailable || retry != "1" || hits.Load() != 0 {
+		t.Fatalf("idle = %d retry=%q hits=%d", st, retry, hits.Load())
+	}
+
+	first, second := standbyArchive(t, "first"), standbyArchive(t, "second")
+	rawA, rawConflict, rawRenewed := claim("", "", "", nil), claim("", "session-b", "", nil), claim("", "", "pull-2", nil)
 	for _, tc := range []struct {
 		body   []byte
 		claims []string
@@ -175,50 +169,43 @@ func TestStandby(t *testing.T) {
 		{first, nil, http.StatusConflict},
 		{first, []string{"***"}, http.StatusBadRequest},
 		{first, []string{rawA, rawA}, http.StatusBadRequest},
-		{first, []string{enc(rogueC)}, http.StatusForbidden},
-		{first, []string{enc(badTokC)}, http.StatusUnauthorized},
-		{first, []string{enc(errRegC)}, http.StatusBadGateway},
-		{first, []string{enc(redirC)}, http.StatusBadGateway},
+		{first, []string{claim(rogue.URL, "", "", nil)}, http.StatusForbidden},
+		{first, []string{claim("", "", "wrong", nil)}, http.StatusUnauthorized},
+		{first, []string{claim("", "session-500", "", nil)}, http.StatusBadGateway},
+		{first, []string{claim("", "session-302", "", nil)}, http.StatusBadGateway},
 		{[]byte("not-zstd"), []string{rawConflict}, http.StatusBadRequest},
 	} {
-		if got := post(t.Context(), url, tc.body, tc.claims...); got != tc.want {
-			t.Fatalf("pre-claim got %d, want %d", got, tc.want)
-		}
+		assertSync(url, tc.body, tc.want, tc.claims...)
 	}
 
 	bHits.Store(0)
 	resA, resB := make(chan int, 1), make(chan int, 1)
-	go func() { resA <- post(t.Context(), url, first, rawA) }()
+	go func() { resA <- post(t.Context(), url, bytes.NewReader(first), rawA) }()
 	<-entered
 	go func() {
 		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { close(sentB) }})
-		resB <- post(ctx, url, second, rawConflict)
+		resB <- post(ctx, url, bytes.NewReader(second), rawConflict)
 	}()
 	<-sentB
 	close(gate)
 	if stA, stB := <-resA, <-resB; stA != http.StatusOK || stB != http.StatusConflict || bHits.Load() != 0 || rogueHits.Load() != 0 {
 		t.Fatalf("concurrent: A=%d B=%d bHits=%d rogue=%d", stA, stB, bHits.Load(), rogueHits.Load())
 	}
-	if got := getBody(url); got != "first|demo-a|alpha|"+attrs {
+	if _, _, got := get(url); got != "first|demo-a|alpha|"+attrs {
 		t.Fatalf("app = %q", got)
 	}
 
 	hitsBefore := hits.Load()
-	if got := post(t.Context(), url, second); got != http.StatusOK || hits.Load() != hitsBefore {
-		t.Fatalf("claim-free sync = %d, delta hits = %d", got, hits.Load()-hitsBefore)
-	}
-	if got := getBody(url); got != "second|demo-a|alpha|"+attrs {
-		t.Fatalf("app after claim-free = %q", got)
+	assertSync(url, second, http.StatusOK)
+	if _, _, got := get(url); hits.Load() != hitsBefore || got != "second|demo-a|alpha|"+attrs {
+		t.Fatalf("claim-free hits delta=%d app=%q", hits.Load()-hitsBefore, got)
 	}
 	validToken.Store("pull-2")
-	if got := post(t.Context(), url, first, rawA); got != http.StatusUnauthorized {
-		t.Fatalf("expired renewal = %d, want 401", got)
-	}
-	if got := post(t.Context(), url, first, enc(renewedC)); got != http.StatusOK || sup.standby.latched.Load().Checkpoint.Token != "pull-2" {
-		t.Fatalf("renewed sync = %d, token = %q", got, sup.standby.latched.Load().Checkpoint.Token)
-	}
-	if got := post(t.Context(), url, second, rawConflict); got != http.StatusConflict {
-		t.Fatalf("post-claim conflict = %d, want 409", got)
+	assertSync(url, first, http.StatusUnauthorized, rawA)
+	assertSync(url, first, http.StatusOK, rawRenewed)
+	assertSync(url, second, http.StatusConflict, rawConflict)
+	if tok := sup.standby.latched.Load().Checkpoint.Token; tok != "pull-2" {
+		t.Fatalf("latched token = %q, want pull-2", tok)
 	}
 
 	t.Setenv(runtimecontract.SessionEnv, "demo-file")
@@ -227,73 +214,51 @@ func TestStandby(t *testing.T) {
 	fileRec.Tag, fileRec.Token = "session-file", "pull-2"
 	b, _ := json.Marshal(fileRec)
 	_ = os.WriteFile(cpFile, b, 0o600)
-	_, furl := startStandbyTestSup(t, Config{CheckpointFile: cpFile})
-	fileClaim := runtimecontract.CheckpointClaim{Checkpoint: fileRec, Env: map[string]string{runtimecontract.SessionEnv: "demo-file"}}
-	if got := post(t.Context(), furl, first, enc(fileClaim)); got != http.StatusOK {
-		t.Fatalf("file-backed matching claim = %d, want 200", got)
-	}
-	fileClaim.Env = map[string]string{runtimecontract.SessionEnv: "demo-other"}
-	if got := post(t.Context(), furl, first, enc(fileClaim)); got != http.StatusConflict {
-		t.Fatalf("file-backed conflict = %d, want 409", got)
-	}
-	_, surl := startStandbyTestSup(t, Config{})
-	if got := post(t.Context(), surl, first, rawA); got != http.StatusConflict {
-		t.Fatalf("standalone claim = %d, want 409", got)
-	}
+	_, furl := startSup(Config{CheckpointFile: cpFile})
+	_, surl := startSup(Config{})
+	assertSync(furl, first, http.StatusOK, claim("", "session-file", "pull-2", map[string]string{runtimecontract.SessionEnv: "demo-file"}))
+	assertSync(furl, first, http.StatusConflict, claim("", "session-file", "pull-2", map[string]string{runtimecontract.SessionEnv: "demo-other"}))
+	assertSync(surl, first, http.StatusConflict, rawA)
 
-	csup, curl := startStandbyTestSup(t, Config{CheckpointRegistry: reg.URL})
+	csup, curl := startSup(Config{CheckpointRegistry: reg.URL})
+	checkFailedClaim := func(label string, got, want int) {
+		t.Helper()
+		if left := readDir(csup.dir("gen")); got != want || csup.standby.latched.Load().Checkpoint.Registry != "" || len(left) != 0 {
+			t.Fatalf("%s = %d (want %d), rec = %+v, staged = %d", label, got, want, csup.standby.latched.Load().Checkpoint, len(left))
+		}
+	}
 	origVerify, origRead := claimVerifyTimeout, syncReadTimeout
 	claimVerifyTimeout, syncReadTimeout = 50*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { claimVerifyTimeout, syncReadTimeout = origVerify, origRead })
-	hangC := renewedC
-	hangC.Checkpoint.Tag = "session-hang"
-	if got := post(t.Context(), curl, first, enc(hangC)); got != http.StatusBadGateway {
-		t.Fatalf("hung verify = %d, want 502", got)
-	}
+	assertSync(curl, first, http.StatusBadGateway, claim("", "session-hang", "pull-2", nil))
 	pr, pw := io.Pipe()
-	stallReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, curl+runtimecontract.SyncPath, pr)
-	stallReq.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
-	stallReq.Header.Set(runtimecontract.CheckpointClaimHeader, enc(renewedC))
-	stallResp, err := http.DefaultClient.Do(stallReq)
+	go func() {
+		zw, _ := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
+		_ = tar.NewWriter(zw).WriteHeader(&tar.Header{Name: runtimecontract.SourcePlanPath, Typeflag: tar.TypeReg, Mode: 0o644, Size: 64})
+		_ = zw.Flush()
+	}()
+	stalled := post(t.Context(), curl, pr, rawRenewed)
 	_ = pw.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = stallResp.Body.Close()
-	if left := readDir(csup.dir("gen")); stallResp.StatusCode != http.StatusRequestTimeout || csup.standby.latched.Load().Checkpoint.Registry != "" || len(left) != 0 {
-		t.Fatalf("stalled body = %d, rec = %+v, staged = %d", stallResp.StatusCode, csup.standby.latched.Load().Checkpoint, len(left))
-	}
+	checkFailedClaim("stalled plan body", stalled, http.StatusRequestTimeout)
 	claimVerifyTimeout, syncReadTimeout = origVerify, origRead
 
 	ctx, cancel := context.WithCancel(t.Context())
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://pod"+runtimecontract.SyncPath, io.NopCloser(cancelOnEOF{bytes.NewReader(first), cancel}))
-	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
-	req.Header.Set(runtimecontract.CheckpointClaimHeader, enc(renewedC))
 	w := httptest.NewRecorder()
-	csup.HandleSync(w, req)
-	if left := readDir(csup.dir("gen")); w.Code != http.StatusServiceUnavailable || csup.standby.latched.Load().Checkpoint.Registry != "" || len(left) != 0 {
-		t.Fatalf("canceled sync = %d, rec = %+v, staged = %d", w.Code, csup.standby.latched.Load().Checkpoint, len(left))
-	}
+	csup.HandleSync(w, syncReq(ctx, "http://pod", io.NopCloser(io.MultiReader(bytes.NewReader(first), eofCancel(cancel))), rawRenewed))
+	checkFailedClaim("canceled sync", w.Code, http.StatusServiceUnavailable)
 
-	reqTok := func(tok string) *http.Request {
-		c := claimA
-		c.Checkpoint.Token = tok
-		r := httptest.NewRequest(http.MethodPost, runtimecontract.SyncPath, nil)
-		r.Header.Set(runtimecontract.CheckpointClaimHeader, enc(c))
-		return r
-	}
 	noop := func(runtimecontract.CheckpointRecord) error { return nil }
-	err1 := csup.standby.claim(reqTok("pull-1"), noop)
+	err1 := csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-1", nil)), noop)
 	t3InVerify, t2Done, t3Done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		t3Done <- csup.standby.claim(reqTok("pull-3"), func(runtimecontract.CheckpointRecord) error {
+		t3Done <- csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-3", nil)), func(runtimecontract.CheckpointRecord) error {
 			close(t3InVerify)
 			<-t2Done
 			return nil
 		})
 	}()
 	<-t3InVerify
-	err2 := csup.standby.claim(reqTok("pull-2"), noop)
+	err2 := csup.standby.claim(syncReq(t.Context(), "http://pod", nil, claim("", "", "pull-2", nil)), noop)
 	close(t2Done)
 	if err := errors.Join(err1, err2, <-t3Done); err != nil || csup.standby.latched.Load().Checkpoint.Token != "pull-3" {
 		t.Fatalf("concurrent renewal = %q (%v), want pull-3", csup.standby.latched.Load().Checkpoint.Token, err)

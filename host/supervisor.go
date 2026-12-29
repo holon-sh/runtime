@@ -355,12 +355,7 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	var stagedDir string
 	var meta treeMeta
-	keepStaged := false
-	defer func() {
-		if !keepStaged && stagedDir != "" {
-			_ = removeTree(stagedDir)
-		}
-	}()
+	defer func() { _ = removeTree(stagedDir) }()
 	if err := s.standby.claim(r, func(rec runtimecontract.CheckpointRecord) error {
 		if rec.Registry != "" {
 			if err := verifyCheckpointClaim(r.Context(), s.httpClient, rec); err != nil {
@@ -401,7 +396,7 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case s.requests <- req:
-		keepStaged = true
+		stagedDir = ""
 	case <-r.Context().Done():
 		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: r.Context().Err().Error()})
 		return
