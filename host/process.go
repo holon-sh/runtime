@@ -43,10 +43,23 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 		}
 		if err := s.finish(ctx, argv, output, output); err != nil {
 			s.held.torn = s.held.profile == recipe.Deployment || errors.Is(err, errCut)
-			return fmt.Errorf("the install or build failed: %w", err)
+			return fmt.Errorf("%s failed: %w", line(argv), err)
 		}
 	}
 	return nil
+}
+
+// line is argv as one line, to name the command by. An argument of several lines, such as the program that runs a hook,
+// shows as an ellipsis.
+func line(argv []string) string {
+	var words []string
+	for _, word := range argv {
+		if strings.Contains(word, "\n") {
+			word = "..."
+		}
+		words = append(words, word)
+	}
+	return strings.Join(words, " ")
 }
 
 // install runs commands in the project that is there, and notes what they open of it.

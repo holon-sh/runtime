@@ -690,7 +690,10 @@ func TestReload(t *testing.T) {
 	// A save that fails leaves the pod on the overlay it recorded, and a later one goes on from the working directory.
 	// Requests that are refused while it returns cost that return nothing.
 	for range 2 {
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+		reply := r.post(runtimecontract.ReloadPath, reload(save(held, overlay(source(unknown, app("uninstalled"), false))), false), http.StatusInternalServerError, "no such package\n")
+		if reply.Error != "uv sync failed: exit status 3" {
+			t.Fatalf("reply %+v", reply)
+		}
 	}
 	for range 20 {
 		r.post(runtimecontract.ReloadPath, reload("latest", false), http.StatusBadRequest, "")
@@ -1322,6 +1325,13 @@ func TestAHookRunsWhereAsked(t *testing.T) {
 	}
 	r.post(runtimecontract.ReloadPath, asked, http.StatusInternalServerError, "")
 	r.poll("hooked")
+	// The program that runs a hook in Python shows as an ellipsis, so that the error stays on one line.
+	delete(files, "hooks/pre-deploy")
+	files["hooks/pre-deploy.py"] = "def run(): raise SystemExit(1)\n"
+	asked, _ = json.Marshal(runtimecontract.Reload{Source: save(held, overlay(files)), Hook: true})
+	if reply := r.post(runtimecontract.ReloadPath, asked, http.StatusInternalServerError, ""); reply.Error != ".venv/bin/python -B -c ... hooks/pre-deploy.py failed: exit status 1" {
+		t.Fatalf("reply %+v", reply)
+	}
 }
 
 func TestARequestDuringThePodsReturn(t *testing.T) {
