@@ -110,3 +110,76 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	r.stop()
 	_ = r.exits(4 * time.Second)
 }
+
+// TestReplacingAnAppOverlapsItsShutdown checks that a reload starts the next app while the previous one finishes
+// handling SIGTERM, waits for the previous one to exit before answering, and stops an app and page server together.
+func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
+	waitOnTerm := func(stopping, release, clean string) string {
+		return "import os, signal, time\n" +
+			"def _term(*_):\n" +
+			"    open(" + strconv.Quote(stopping) + ", 'w').write('1')\n" +
+			"    while not os.path.exists(" + strconv.Quote(release) + "):\n" +
+			"        time.sleep(0.01)\n" +
+			"    open(" + strconv.Quote(clean) + ", 'w').write('clean')\n" +
+			"    os._exit(0)\n" +
+			"signal.signal(signal.SIGTERM, _term)\n"
+	}
+
+	t.Run("next app serves while the previous one stops", func(t *testing.T) {
+		dir := t.TempDir()
+		stopping, release, clean := filepath.Join(dir, "stopping"), filepath.Join(dir, "release"), filepath.Join(dir, "clean")
+		held := map[string][]byte{}
+		r := run(t, repository(t, held)("session"))
+		// Nothing stands between the pod and a Go app that it stops.
+		goApp := func(main string) (string, []byte) {
+			digest := save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main}))
+			return digest, reload(digest, false)
+		}
+		_, firstBody := goApp(waitOnTerm(stopping, release, clean) + app("first"))
+		r.post(runtimecontract.ReloadPath, firstBody, http.StatusOK, "go build\n")
+		first := r.pid()
+
+		second, secondBody := goApp(app("second"))
+		reloaded := make(chan string, 1)
+		go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, secondBody) }()
+		r.wait("the previous app receives SIGTERM", func() bool { return at(stopping) != "nothing" })
+		r.serves("second")
+		r.wait("the save is recorded", func() bool {
+			got, _, _ := recordedFor(held, "session")
+			return got == second
+		})
+		if !alive(first) {
+			t.Fatal("the next app did not serve until the previous one exited")
+		}
+		select {
+		case early := <-reloaded:
+			t.Fatalf("reload answered while the previous app was still stopping: %s", early)
+		default:
+		}
+		if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
+			t.Fatalf("reload: %s", reply)
+		}
+		if alive(first) || at(clean) != "clean" {
+			t.Fatalf("previous app alive=%v clean=%q", alive(first), at(clean))
+		}
+	})
+
+	t.Run("app and page server stop concurrently before an install", func(t *testing.T) {
+		dir := t.TempDir()
+		appStopping, pageStopping := filepath.Join(dir, "app.stopping"), filepath.Join(dir, "page.stopping")
+		appClean, pageClean := filepath.Join(dir, "app.clean"), filepath.Join(dir, "page.clean")
+		held := map[string][]byte{}
+		r := run(t, repository(t, held)("session"))
+		files := paged(waitOnTerm(pageStopping, appStopping, pageClean)+pageServer, waitOnTerm(appStopping, pageStopping, appClean)+app("first"))
+		r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+		// Trigger a reinstall that stops both children; each only exits once the other also received SIGTERM.
+		files["package-lock.json"] = "{}\n"
+		r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+		if at(appClean) != "clean" || at(pageClean) != "clean" {
+			t.Fatalf("app clean=%q, page clean=%q", at(appClean), at(pageClean))
+		}
+	})
+}

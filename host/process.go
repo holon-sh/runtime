@@ -261,7 +261,7 @@ func (c *child) accepts(ctx context.Context, network, address string) error {
 	if err == nil {
 		return nil
 	}
-	c.stop()
+	stop(c)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -297,11 +297,17 @@ func dial(ctx context.Context, network, address string, done <-chan struct{}) er
 	}
 }
 
-// stop asks the child's process group to end, kills what remains of it after five seconds, and waits for the child.
-func (c *child) stop() {
-	if c != nil {
-		c.cancel()
-		<-c.done
+// stop asks each child's process group to end, kills what remains of it after five seconds, and waits for all of them.
+func stop(children ...*child) {
+	for _, c := range children {
+		if c != nil {
+			c.cancel()
+		}
+	}
+	for _, c := range children {
+		if c != nil {
+			<-c.done
+		}
 	}
 }
 

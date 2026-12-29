@@ -50,9 +50,10 @@ type supervisor struct {
 	basing sync.RWMutex
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
 	// the children, and the fields below. waiting counts those that it has yet to take.
-	asked   chan *job
-	waiting atomic.Int32
-	held    tree
+	asked    chan *job
+	waiting  atomic.Int32
+	held     tree
+	stopping *child
 	// returning says that the pod is going back to its record by itself, and not doing what a request asks.
 	returning bool
 	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
@@ -159,8 +160,8 @@ func Run(ctx context.Context) error {
 
 // stop leaves no child running.
 func (s *supervisor) stop() {
-	s.app.Swap(nil).stop()
-	s.page.Swap(nil).stop()
+	stop(s.app.Swap(nil), s.page.Swap(nil), s.stopping)
+	s.stopping = nil
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -296,10 +297,13 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 		if err == nil {
 			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
+		var failed *child
 		if err != nil {
 			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			s.app.Swap(nil).stop()
+			failed = s.app.Swap(nil)
 		}
+		stop(failed, s.stopping)
+		s.stopping = nil
 		cancel()
 	}
 	if errors.Is(a.err, errUnusable) {
@@ -458,7 +462,8 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		})
 	}
 	if err != nil {
-		s.app.Swap(nil).stop()
+		stop(s.app.Swap(nil), s.stopping)
+		s.stopping = nil
 		reply.Output = output.String()
 	}
 	return err
@@ -500,12 +505,12 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	return nil
 }
 
-// prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
-// due: the install unless it would only repeat the last one, then the page's build where
-// asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
-// comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
-// seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
-// that starting there would only repeat the install before.
+// prepare begins stopping the app (or stops both children before an install, build, or hook), makes the source directory
+// hold next's overlay, and runs the steps of next's recipe that are due: the install unless it would only repeat the last
+// one, then the page's build where asked, the server's, and the hook where asked. An install sees the project alone, and
+// what the CLI generated beside it comes after. For reloads the directory is a working directory, which the app's tools
+// go on from. It starts from the seed again for the other profile, after a step that left nothing to go on from, and for
+// a build, unless resume finds that starting there would only repeat the install before.
 //
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
@@ -518,8 +523,12 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
 		s.stop()
-	} else if asked.Hook || !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		s.app.Swap(nil).stop()
+	} else if asked.Hook {
+		stop(s.app.Swap(nil))
+	} else if !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
+		if s.stopping = s.app.Swap(nil); s.stopping != nil {
+			s.stopping.cancel()
+		}
 	}
 	if !fresh && !resumed {
 		entries := next.entries
