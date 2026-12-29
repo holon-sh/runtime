@@ -75,15 +75,14 @@ func (s *supervisor) finish(ctx context.Context, argv []string, stdout, stderr i
 	command := s.command(ctx, argv)
 	passed, err := start(command, stdout, stderr)
 	if err != nil {
+		passed()
 		return err
 	}
 	err = command.Wait()
 	patience := time.Now().Add(stepGrace)
 	for left := remains(command.Process.Pid); left != ""; left = remains(command.Process.Pid) {
-		if time.Now().After(patience) {
+		if ctx.Err() != nil || time.Now().After(patience) {
 			err = fmt.Errorf("%w: it left %s running, which had not ended %s later", errCut, left, stepGrace)
-		}
-		if ctx.Err() != nil || errors.Is(err, errCut) {
 			_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -344,15 +343,15 @@ func dial(ctx context.Context, network, address string, done <-chan struct{}) er
 }
 
 func stop(children ...*child) {
+	var live []*child
 	for _, c := range children {
 		if c != nil {
 			c.cancel()
+			live = append(live, c)
 		}
 	}
-	for _, c := range children {
-		if c != nil {
-			<-c.done
-		}
+	for _, c := range live {
+		<-c.done
 	}
 }
 
