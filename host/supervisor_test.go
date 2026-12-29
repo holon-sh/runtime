@@ -605,7 +605,11 @@ func (a restartingApp) starts() int { return len(mustRead(filepath.Join(a.dir, "
 
 // get returns the status, the Retry-After header and the body of the app's reply.
 func (a restartingApp) get(path string) string {
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(a.url + path)
+	req, err := http.NewRequestWithContext(a.Context(), http.MethodGet, a.url+path, nil)
+	if err != nil {
+		return err.Error()
+	}
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
 		return err.Error()
 	}
@@ -692,9 +696,7 @@ func TestAppRestartsAfterExit(t *testing.T) {
 
 		// A save that fails during a restart leaves the page as it was, and the app starts again.
 		a.hangRestart(second)
-		a.set("fail")
-		a.save("v3", "", http.StatusUnprocessableEntity)
-		a.clear("fail")
+		a.save("v3", "process.exit(2);", http.StatusUnprocessableEntity)
 		a.clear("hang")
 		third := a.serves("v2", second)
 		if page := mustGETText(t, a.url+"/ui.txt"); page != "v2" {

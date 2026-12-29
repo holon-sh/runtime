@@ -337,7 +337,9 @@ func (s *Supervisor) runActor() {
 			restarts++
 			exited = s.settle()
 		case <-healthy:
-			restarts = 0
+			if s.actor.app != nil && s.actor.app.Alive() {
+				restarts = 0
+			}
 		case <-s.ctx.Done():
 		}
 	}
