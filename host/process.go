@@ -226,35 +226,28 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	return s.unasked(ctx, func(ctx context.Context) error {
 		g, ctx := errgroup.WithContext(ctx)
 		var app, page *child
-		var failErr error
-		var failSaid string
-		var once sync.Once
-		start := func(fn func(context.Context, io.Writer) (*child, error), target **child) {
+		var appErr error
+		var appSaid, pageSaid tail
+		if startApp {
 			g.Go(func() error {
-				var said tail
-				c, err := fn(ctx, &said)
-				if err != nil {
-					once.Do(func() { failErr, failSaid = err, said.String() })
-					return err
-				}
-				*target = c
-				return nil
+				app, appErr = s.spawn(ctx, "application", steps.Start, &appSaid)
+				return appErr
 			})
 		}
-		if startApp {
-			start(func(ctx context.Context, w io.Writer) (*child, error) {
-				return s.spawn(ctx, "application", steps.Start, w)
-			}, &app)
-		}
 		if startPage {
-			start(func(ctx context.Context, w io.Writer) (*child, error) {
-				return s.spawnPage(ctx, steps.Serve, running.Mount, w)
-			}, &page)
+			g.Go(func() (err error) {
+				page, err = s.spawnPage(ctx, steps.Serve, running.Mount, &pageSaid)
+				return err
+			})
 		}
-		if g.Wait() != nil {
+		if err := g.Wait(); err != nil {
 			stop(app, page)
-			_, _ = io.WriteString(output, failSaid)
-			return failErr
+			said := &pageSaid
+			if err == appErr {
+				said = &appSaid
+			}
+			_, _ = io.WriteString(output, said.String())
+			return err
 		}
 		if app != nil {
 			app.serve(&s.app, running, s.appHandler(&url.URL{Scheme: "http", Host: app.address}))
