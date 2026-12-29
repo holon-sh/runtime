@@ -501,7 +501,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	return nil
 }
 
-// prepare begins stopping the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
+// prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
 // due: the install unless it would only repeat the last one, then the page's build where
 // asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
 // comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the

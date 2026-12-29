@@ -203,7 +203,6 @@ type child struct {
 	done    chan struct{}
 }
 
-// discardLog silences ReverseProxy's own error logs, which the supervisor answers itself.
 var discardLog = log.New(io.Discard, "", 0)
 
 // launch starts the app and waits until it accepts connections.
@@ -228,8 +227,6 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	return nil
 }
 
-// spawn starts argv in the source directory with a loopback HOST and PORT of its own, and waits until it accepts
-// connections there. What it prints goes to the pod's log, and to output for whoever asked for it.
 func (s *supervisor) spawn(ctx context.Context, name string, argv []string, output io.Writer, env ...string) (*child, error) {
 	address, err := loopbackAddress()
 	if err != nil {
@@ -300,7 +297,6 @@ func dial(ctx context.Context, network, address string, done <-chan struct{}) er
 	}
 }
 
-// stop asks each child's process group to end, kills what remains of it after five seconds, and waits for all of them.
 func stop(children ...*child) {
 	for _, c := range children {
 		if c != nil {

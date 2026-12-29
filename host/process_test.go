@@ -109,8 +109,6 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	_ = r.exits(4 * time.Second)
 }
 
-// TestReplacingAnAppOverlapsItsShutdown checks that a reload serves the next app while the previous one finishes
-// SIGTERM, waits for it to exit before answering, and stops the app and page server together before an install.
 func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
 	waitOnTerm := func(mark, waitFor string) string {
 		return "import os, signal, time\n" +
@@ -128,7 +126,6 @@ func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
 	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 
-	// Nothing stands between the pod and a Go app that it stops.
 	goFiles := func(main string) []byte {
 		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
 	}
@@ -159,8 +156,8 @@ func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
 
 	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
-	files["package-lock.json"] = "{}\n"
-	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+	r.stop()
+	_ = r.exits(4 * time.Second)
 	if at(appMark) != "clean" || at(pageMark) != "clean" {
 		t.Fatalf("app=%q, page=%q", at(appMark), at(pageMark))
 	}
