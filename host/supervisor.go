@@ -46,7 +46,7 @@ type supervisor struct {
 	staging chan struct{}
 	// base is the last base that a save lay over, once there was one. Nothing changes it, but another can take its
 	// place, which basing guards.
-	base   unpacked
+	base   *unpacked
 	basing sync.RWMutex
 	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
 	// the children, and the fields below. waiting counts those that it has yet to take.
@@ -233,7 +233,7 @@ func (s *supervisor) restore(ctx context.Context) error {
 	}); err != nil || next == nil {
 		return err
 	}
-	defer func() { _ = remove(next.dir) }()
+	defer next.discard()
 	var reply runtimecontract.BuildReply
 	err := s.reload(ctx, next, *back, &reply)
 	if err != nil && !errors.Is(err, errGaveWay) {
@@ -428,7 +428,7 @@ func (s *supervisor) ask(r *http.Request) answer {
 	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
 		return answer{err: asked.why(err)}
 	}
-	defer func() { _ = remove(asked.next.dir) }()
+	defer asked.next.discard()
 	s.waiting.Add(1)
 	select {
 	case s.asked <- asked:
@@ -526,14 +526,14 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		if due {
 			entries = project
 		}
-		if err := s.apply(next.dir, entries, due); err != nil {
+		if err := s.apply(next, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
 			s.stop()
 			fresh, due = true, true
 		}
 	}
 	if fresh {
-		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
+		if err := errors.Join(s.empty(), s.bring(next, project, true)); err != nil {
 			s.held.torn = true
 			return fmt.Errorf("%w: %w", errUnusable, err)
 		}
@@ -555,13 +555,13 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 	}
 	if due || resumed {
-		if err := s.bring(next.dir, generated, true); err != nil {
+		if err := s.bring(next, generated, true); err != nil {
 			s.held.torn = true
 			return fmt.Errorf("add what the CLI generated: %w", err)
 		}
 	}
 	s.held.entries = next.entries
-	_ = remove(next.dir)
+	next.discard()
 	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
 		return err
 	}

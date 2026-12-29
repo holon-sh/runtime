@@ -729,34 +729,32 @@ func TestAFullVolumeIsNotTheSavesFault(t *testing.T) {
 
 func BenchmarkStageAndApplyDelta(b *testing.B) {
 	for _, tc := range []struct {
-		name      string
-		files     int
-		fileBytes int
+		name  string
+		files int
 	}{
-		{"250_files_2.5MB", 250, 10 << 10},
-		{"1000_files_10MB", 1000, 10 << 10},
+		{"250_files_2.5MB", 250},
+		{"1000_files_10MB", 1000},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			files := source("one", app("base"), true)
-			payload := strings.Repeat("x", tc.fileBytes)
+			payload := strings.Repeat("x", 10<<10)
 			for i := range tc.files {
 				files[fmt.Sprintf("pkg/mod%02d/file%04d.txt", i%20, i)] = payload
 			}
-			baseBlob := overlay(files)
-			baseDigest := digest.FromBytes(baseBlob).String()
+			blobs := map[string][]byte{}
+			put := func(data []byte) string {
+				d := digest.FromBytes(data).String()
+				blobs[d] = data
+				return d
+			}
+			base := put(overlay(files))
 			deltas := [2]struct {
 				digest string
 				bytes  []byte
 			}{}
 			for i := range deltas {
-				blob := overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
-				deltas[i].digest = digest.FromBytes(blob).String()
-				deltas[i].bytes = blob
-			}
-			blobs := map[string][]byte{
-				baseDigest:       baseBlob,
-				deltas[0].digest: deltas[0].bytes,
-				deltas[1].digest: deltas[1].bytes,
+				deltas[i].bytes = overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
+				deltas[i].digest = put(deltas[i].bytes)
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				d := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/blobs/")
@@ -771,45 +769,28 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 			}))
 			b.Cleanup(srv.Close)
 
-			s := &supervisor{
-				root:   filepath.Join(b.TempDir(), "source"),
-				client: srv.Client(),
-				held:   tree{opened: map[string]bool{}},
-			}
+			s := &supervisor{root: filepath.Join(b.TempDir(), "source"), client: srv.Client(), held: tree{opened: map[string]bool{}}}
 			if err := errors.Join(os.MkdirAll(s.beside(), 0o700), os.MkdirAll(s.root, 0o700)); err != nil {
 				b.Fatal(err)
 			}
 			record := runtimecontract.OverlayRecord{Registry: srv.URL, Repository: "holon/app", Tag: "session", Token: "pull"}
 			repo := s.repository(record, record.Repository, "pull")
-			ctx := b.Context()
-
-			// Warm s.base and s.root so the loop measures steady-state 1-file delta reloads over the kept base.
-			warm, err := s.stage(ctx, repo, runtimecontract.Reload{Source: deltas[1].digest, Base: baseDigest}, deltas[1].bytes, recipe.Development)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if err := s.apply(warm.dir, warm.entries, false); err != nil {
-				b.Fatal(err)
-			}
-			s.held.entries = warm.entries
-			if err := remove(warm.dir); err != nil {
-				b.Fatal(err)
-			}
-
-			b.ResetTimer()
-			for i := 0; b.Loop(); i++ {
+			step := func(i int) {
 				d := deltas[i&1]
-				next, err := s.stage(ctx, repo, runtimecontract.Reload{Source: d.digest, Base: baseDigest}, d.bytes, recipe.Development)
+				next, err := s.stage(b.Context(), repo, runtimecontract.Reload{Source: d.digest, Base: base}, d.bytes, recipe.Development)
 				if err != nil {
 					b.Fatal(err)
 				}
-				if err := s.apply(next.dir, next.entries, false); err != nil {
+				if err := s.apply(next, next.entries, false); err != nil {
 					b.Fatal(err)
 				}
 				s.held.entries = next.entries
-				if err := remove(next.dir); err != nil {
-					b.Fatal(err)
-				}
+				next.discard()
+			}
+			step(1)
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				step(i)
 			}
 		})
 	}
