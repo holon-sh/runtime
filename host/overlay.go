@@ -3,6 +3,7 @@ package host
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -225,25 +226,26 @@ func (u *unpacked) unpack(root *os.Root, overlay io.Reader, over bool) error {
 			u.removed[dir+removed] = true
 			continue
 		}
+		parent := filepath.Dir(name)
+		if header.Typeflag == tar.TypeDir {
+			parent = name
+		}
+		if err := u.mkdir(root, parent, name); err != nil {
+			return err
+		}
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if name != "." {
-				if err = u.mkdir(root, name, name); err == nil {
-					delete(u.implied, name)
-					u.entries[name] = entry{mode: fs.ModeDir | perm | 0o700}
-				}
+				delete(u.implied, name)
+				u.entries[name] = entry{mode: fs.ModeDir | perm | 0o700}
 			}
 		case tar.TypeReg:
-			if err = u.mkdir(root, filepath.Dir(name), name); err == nil {
-				sum := digest.SHA256.Digester()
-				err = writeFile(root.OpenFile, name, perm, io.TeeReader(archive, sum.Hash()))
-				u.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
-			}
+			sum := digest.SHA256.Digester()
+			err = writeFile(root.OpenFile, name, perm, io.TeeReader(archive, sum.Hash()))
+			u.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
 		case tar.TypeSymlink:
-			if err = u.mkdir(root, filepath.Dir(name), name); err == nil {
-				err = root.Symlink(header.Linkname, name)
-				u.entries[name] = entry{mode: fs.ModeSymlink, held: header.Linkname}
-			}
+			err = root.Symlink(header.Linkname, name)
+			u.entries[name] = entry{mode: fs.ModeSymlink, held: header.Linkname}
 		default:
 			err = fmt.Errorf("unsupported entry %q", header.Name)
 		}
@@ -291,8 +293,7 @@ type overlayFS struct {
 func (n *staged) fs() fs.FS {
 	children := map[string][]fs.DirEntry{}
 	for name, e := range n.entries {
-		dir := path.Dir(name)
-		children[dir] = append(children[dir], entryInfo{name: path.Base(name), mode: e.mode})
+		children[path.Dir(name)] = append(children[path.Dir(name)], &overlayEntry{name: path.Base(name), mode: e.mode})
 	}
 	return &overlayFS{staged: n, children: children}
 }
@@ -301,27 +302,19 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 	if !fs.ValidPath(name) {
 		return "", entry{}, fs.ErrInvalid
 	}
-	cur, e, parts := ".", entry{mode: fs.ModeDir | 0o755}, strings.Split(name, "/")
-	for hops := 0; len(parts) > 0; {
+	cur := "."
+	for parts, hops := strings.Split(name, "/"), 0; len(parts) > 0; {
 		next := path.Join(cur, parts[0])
 		parts = parts[1:]
-		if !filepath.IsLocal(next) {
+		switch e, ok := f.entries[next]; {
+		case !filepath.IsLocal(next):
 			return "", entry{}, fs.ErrInvalid
-		}
-		if next == "." {
-			cur, e = ".", entry{mode: fs.ModeDir | 0o755}
-			continue
-		}
-		var ok bool
-		if e, ok = f.entries[next]; !ok {
+		case next == ".":
+			cur = "."
+		case !ok:
 			return "", entry{}, fs.ErrNotExist
-		}
-		switch {
 		case e.mode.Type() == fs.ModeSymlink:
-			if hops++; hops > 40 {
-				return "", entry{}, syscall.ELOOP
-			}
-			if e.held == "" || path.IsAbs(e.held) {
+			if hops++; hops > 40 || e.held == "" || path.IsAbs(e.held) {
 				return "", entry{}, fs.ErrInvalid
 			}
 			parts = slices.Concat(strings.Split(e.held, "/"), parts)
@@ -331,7 +324,7 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 			cur = next
 		}
 	}
-	return cur, e, nil
+	return cur, cmp.Or(f.entries[cur], entry{mode: fs.ModeDir | 0o755}), nil
 }
 
 func (f *overlayFS) Open(name string) (fs.File, error) {
@@ -340,7 +333,7 @@ func (f *overlayFS) Open(name string) (fs.File, error) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
 	if e.mode.IsDir() {
-		return &overlayDir{entryInfo{name: path.Base(name), mode: e.mode}, f.children[resolved]}, nil
+		return &overlayEntry{name: path.Base(name), mode: e.mode, entries: f.children[resolved]}, nil
 	}
 	file, err := os.Open(filepath.Join(f.dir, resolved))
 	if errors.Is(err, fs.ErrNotExist) && f.base != nil {
@@ -349,38 +342,33 @@ func (f *overlayFS) Open(name string) (fs.File, error) {
 	return file, err
 }
 
-type overlayDir struct {
-	entryInfo
+type overlayEntry struct {
+	name    string
+	mode    fs.FileMode
 	entries []fs.DirEntry
 }
 
-func (d *overlayDir) Stat() (fs.FileInfo, error) { return d.entryInfo, nil }
-func (d *overlayDir) Read([]byte) (int, error)   { return 0, syscall.EISDIR }
-func (d *overlayDir) Close() error               { return nil }
-func (d *overlayDir) ReadDir(n int) ([]fs.DirEntry, error) {
+func (e *overlayEntry) Name() string               { return e.name }
+func (e *overlayEntry) Size() int64                { return 0 }
+func (e *overlayEntry) Mode() fs.FileMode          { return e.mode }
+func (e *overlayEntry) Type() fs.FileMode          { return e.mode.Type() }
+func (e *overlayEntry) ModTime() time.Time         { return time.Time{} }
+func (e *overlayEntry) IsDir() bool                { return e.mode.IsDir() }
+func (e *overlayEntry) Sys() any                   { return nil }
+func (e *overlayEntry) Info() (fs.FileInfo, error) { return e, nil }
+func (e *overlayEntry) Stat() (fs.FileInfo, error) { return e, nil }
+func (e *overlayEntry) Read([]byte) (int, error)   { return 0, syscall.EISDIR }
+func (e *overlayEntry) Close() error               { return nil }
+func (e *overlayEntry) ReadDir(n int) ([]fs.DirEntry, error) {
 	if n <= 0 {
-		n = len(d.entries)
-	} else if len(d.entries) == 0 {
+		n = len(e.entries)
+	} else if len(e.entries) == 0 {
 		return nil, io.EOF
 	}
-	take := d.entries[:min(n, len(d.entries))]
-	d.entries = d.entries[len(take):]
+	take := e.entries[:min(n, len(e.entries))]
+	e.entries = e.entries[len(take):]
 	return take, nil
 }
-
-type entryInfo struct {
-	name string
-	mode fs.FileMode
-}
-
-func (i entryInfo) Name() string               { return i.name }
-func (i entryInfo) Size() int64                { return 0 }
-func (i entryInfo) Mode() fs.FileMode          { return i.mode }
-func (i entryInfo) Type() fs.FileMode          { return i.mode.Type() }
-func (i entryInfo) ModTime() time.Time         { return time.Time{} }
-func (i entryInfo) IsDir() bool                { return i.mode.IsDir() }
-func (i entryInfo) Sys() any                   { return nil }
-func (i entryInfo) Info() (fs.FileInfo, error) { return i, nil }
 
 // hides reports whether u replaces or removes below, which the overlay under it holds at name. A directory that u only
 // has something in is still the one below.
@@ -697,9 +685,9 @@ func (s *supervisor) freeze(ctx context.Context, repository, base *remote.Reposi
 	}
 	var manifest ocispec.Manifest
 	var image ocispec.Image
-	var own oras.FetchBytesOptions
-	own.TargetPlatform = &ocispec.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}
-	described, document, err := oras.FetchBytes(ctx, base, pinned, own)
+	described, document, err := oras.FetchBytes(ctx, base, pinned, oras.FetchBytesOptions{
+		TargetPlatform: &ocispec.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH},
+	})
 	if err == nil {
 		err = json.Unmarshal(document, &manifest)
 	}

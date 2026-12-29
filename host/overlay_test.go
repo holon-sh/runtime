@@ -703,17 +703,13 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 		files int
 	}{{"250_files_2.5MB", 250}, {"1000_files_10MB", 1000}} {
 		b.Run(tc.name, func(b *testing.B) {
-			files := source("one", app("base"), true)
-			payload := strings.Repeat("x", 10<<10)
+			files, payload := source("one", app("base"), true), strings.Repeat("x", 10<<10)
 			for i := range tc.files {
 				files[fmt.Sprintf("pkg/mod%02d/file%04d.txt", i%20, i)] = payload
 			}
 			held := map[string][]byte{}
 			base := save(held, overlay(files))
-			deltas := [2][]byte{
-				overlay(map[string]string{"server.py": app("v0")}),
-				overlay(map[string]string{"server.py": app("v1")}),
-			}
+			deltas := [2][]byte{overlay(map[string]string{"server.py": app("v0")}), overlay(map[string]string{"server.py": app("v1")})}
 			digests := [2]string{save(held, deltas[0]), save(held, deltas[1])}
 			record := repository(b, held)("session")
 			s := &supervisor{root: filepath.Join(b.TempDir(), "source"), client: http.DefaultClient, held: tree{opened: map[string]bool{}}}
@@ -723,14 +719,14 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 			repo := s.repository(record, record.Repository, record.Token)
 			step := func(i int) {
 				next, err := s.stage(b.Context(), repo, runtimecontract.Reload{Source: digests[i&1], Base: base}, deltas[i&1], recipe.Development)
+				if err == nil {
+					err = s.apply(next, next.entries, false)
+					s.held.entries = next.entries
+					next.discard()
+				}
 				if err != nil {
 					b.Fatal(err)
 				}
-				if err := s.apply(next, next.entries, false); err != nil {
-					b.Fatal(err)
-				}
-				s.held.entries = next.entries
-				next.discard()
 			}
 			step(1)
 			b.ResetTimer()
