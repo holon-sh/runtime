@@ -321,7 +321,7 @@ func (s *Supervisor) runActor() {
 				restarts = 0
 			}
 			if restarts < restartLimit {
-				restart = time.After(s.cfg.RestartDelay * time.Duration(1<<restarts>>1))
+				restart = time.After(s.restartDelay(restarts))
 			}
 			s.setBusy(restarts == 0, restart != nil && restarts > 0)
 		case <-restart:
@@ -342,6 +342,10 @@ func (s *Supervisor) runActor() {
 		case <-s.ctx.Done():
 		}
 	}
+}
+
+func (s *Supervisor) restartDelay(restarts int) time.Duration {
+	return s.cfg.RestartDelay * time.Duration(1<<min(restarts, restartLimit)>>1)
 }
 
 func (s *Supervisor) setBusy(busy, restarting bool) {
@@ -397,29 +401,40 @@ func (s *Supervisor) untilSync(timeout time.Duration) (context.Context, func()) 
 }
 
 func (s *Supervisor) runBootRestore() {
-	restoreCtx, done := s.untilSync(restoreTimeout)
-	defer done()
-	if restoreCtx.Err() != nil {
-		return
+	for restarts := 0; ; restarts++ {
+		err := s.restoreCheckpoint(s.restartDelay(restarts))
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
+		s.setBusy(false, true)
 	}
+}
+
+func (s *Supervisor) restoreCheckpoint(delay time.Duration) error {
+	ctx, done := s.untilSync(delay + restoreTimeout)
+	defer done()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+	}
+	s.setBusy(true, false)
 	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "boot restore: %v\n", err)
-		return
+		return err
 	}
 	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
-	meta, page, mount, found, err := fetchCheckpoint(restoreCtx, s.httpClient, rec, stagedDir)
+	meta, page, mount, found, err := fetchCheckpoint(ctx, s.httpClient, rec, stagedDir)
 	if err != nil || !found {
 		_ = removeTree(stagedDir)
-		if err != nil && restoreCtx.Err() == nil && s.ctx.Err() == nil {
-			_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
-		}
-		return
+		return cmp.Or(ctx.Err(), err)
 	}
 	// Never re-run pre-deploy hooks on pod restart.
-	if out := s.applySync(restoreCtx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK && restoreCtx.Err() == nil && s.ctx.Err() == nil {
-		_, _ = fmt.Fprintf(os.Stderr, "boot restore apply failed (%d): %s\n", out.status, out.reply.Error)
+	if out := s.applySync(ctx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK {
+		return cmp.Or(ctx.Err(), fmt.Errorf("apply (%d): %s", out.status, out.reply.Error))
 	}
+	return nil
 }
 
 func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {

@@ -511,8 +511,10 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		}
 	})
 
-	t.Run("cold-start restore skips hook and never pushes", func(t *testing.T) {
-		installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
+	t.Run("cold-start restore repeats until it works, skips hook and never pushes", func(t *testing.T) {
+		failedOnce := filepath.Join(t.TempDir(), "failed-once")
+		installFakeToolchain(t, map[string]string{"npm": fmt.Sprintf("test -e %[1]q || { touch %[1]q; exit 1; }\n", failedOnce) +
+			fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
 		hookMarker := filepath.Join(t.TempDir(), "hook-ran")
 		arc, dig := makeArchive(t, map[string]tarEntry{
 			"package.json": {content: `{"name":"restored"}`}, "server.js": {content: "// entry\n"},
@@ -520,7 +522,8 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 			"hooks/pre-deploy": {content: fmt.Sprintf("#!/bin/sh\ntouch %q\n", hookMarker), mode: 0o755},
 		}, nil)
 
-		var pushes atomic.Int32
+		var pushes, fetches atomic.Int32
+		lastAttempt := make(chan struct{})
 		reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				pushes.Add(1)
@@ -529,6 +532,13 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 			}
 			switch r.URL.Path {
 			case "/v2/holon/upload/u/app/manifests/sess-1":
+				switch n := fetches.Add(1); {
+				case n <= 6:
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				case n == 8:
+					close(lastAttempt)
+				}
 				_, _ = fmt.Fprintf(w, `{"layers":[{"digest":%q}],"annotations":{"sh.holon.source.page":"false","sh.holon.source.mount":"/app/"}}`, dig)
 			case "/v2/holon/upload/u/app/blobs/" + dig:
 				_, _ = w.Write(arc)
@@ -542,7 +552,12 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		b, _ := json.Marshal(runtimecontract.CheckpointRecord{Registry: reg.URL, Repository: "holon/upload/u/app", Tag: "sess-1", Token: "ro-tok"})
 		_ = os.WriteFile(cpFile, b, 0o600)
 
-		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile})
+		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile, RestartDelay: time.Nanosecond})
+		select {
+		case <-lastAttempt:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the restore gave up after %d attempts", fetches.Load())
+		}
 		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != "restored-v1" {
 			t.Fatalf("got %q, want restored-v1", got.Version)
 		}
@@ -708,6 +723,15 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 		}
 		a.clear("hang")
 		a.serves("v4", fourth)
+	})
+
+	t.Run("a sync cuts short the backoff of a failed boot restore", func(t *testing.T) {
+		a := newRestartingApp(t, host.Config{CheckpointFile: filepath.Join(t.TempDir(), "missing"), RestartDelay: time.Hour}, "")
+		if reply := a.get("/"); reply != restarting {
+			t.Fatalf("between attempts: %s", reply)
+		}
+		a.save("v1", "", http.StatusOK)
+		a.serves("v1", "")
 	})
 
 	t.Run("staying up resets the backoff", func(t *testing.T) {
