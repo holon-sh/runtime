@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,11 +51,12 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 // line is argv as one line, to name the command by. An argument of several lines, such as the program that runs a hook,
 // shows as an ellipsis.
 func line(argv []string) string {
-	words := slices.Clone(argv)
-	for i, word := range words {
+	var words []string
+	for _, word := range argv {
 		if strings.Contains(word, "\n") {
-			words[i] = "..."
+			word = "..."
 		}
+		words = append(words, word)
 	}
 	return strings.Join(words, " ")
 }
