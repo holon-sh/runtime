@@ -448,11 +448,11 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 	defer stop(old)
 	asked.Hook = false
 	if err == nil {
-		app := s.app.Load()
-		if app != nil {
+		if app := s.app.Load(); app != nil {
 			app.running = asked
+		} else {
+			err = s.launch(ctx, asked, next.steps, true, &output)
 		}
-		err = s.launch(ctx, asked, next.steps, app == nil, &output)
 	}
 	if err != nil {
 		stop(s.app.Swap(nil))
@@ -565,9 +565,6 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	s.held.entries = next.entries
 	_ = remove(next.dir)
 	s.syncPage(ctx, next.steps.Serve, asked, changes)
-	if s.app.Load() != nil {
-		return old, nil
-	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
 		after = append(after, next.steps.Build...)
@@ -576,10 +573,13 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	if len(after) != 0 {
+	if s.app.Load() != nil || len(after) != 0 {
 		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
 			return old, err
 		}
+	}
+	if s.app.Load() != nil {
+		return old, nil
 	}
 	return old, s.run(ctx, after, output)
 }
