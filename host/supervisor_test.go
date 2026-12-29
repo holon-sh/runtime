@@ -594,22 +594,34 @@ func TestSecurityValidation(t *testing.T) {
 	}
 }
 
+func waitUntil(t *testing.T, msg string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatal(msg)
+}
+
+func waitPIDDead(t *testing.T, pid int) {
+	t.Helper()
+	waitUntil(t, fmt.Sprintf("leaked process pid %d", pid), func() bool { return pid > 0 && syscall.Kill(pid, 0) != nil })
+}
+
 func TestParallelAppAndPageStart(t *testing.T) {
 	const parallelBin = `#!/usr/bin/env node
 const http = require("node:http"), fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");
 const role = path.basename(process.argv[1]) === "holon-ui-dev" ? "page" : "app";
-const cfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "plan.json"), "utf8"))[role];
-const put = (p, s) => { if (!p) return; fs.writeFileSync(p + ".tmp", s); fs.renameSync(p + ".tmp", p); };
+const plan = JSON.parse(fs.readFileSync(path.join(process.cwd(), "plan.json"), "utf8"));
+const cfg = plan[role], at = f => f && path.join(plan.dir, f);
+const put = (f, s) => { const p = at(f); if (p) { fs.writeFileSync(p + ".tmp", s); fs.renameSync(p + ".tmp", p); } };
+const poll = (f, fn) => (!f || fs.existsSync(at(f))) ? fn() : setTimeout(() => poll(f, fn), 5);
 if (cfg.say) process.stderr.write(cfg.say + "\n");
 let pids = String(process.pid);
-if (cfg.grandchild) {
-  const child = cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" });
-  pids += " " + child.pid;
-}
-put(cfg.pidFile, pids);
-put(cfg.touch, "1");
-function run() {
-  if (cfg.wait && !fs.existsSync(cfg.wait)) { setTimeout(run, 5); return; }
+if (cfg.grandchild) pids += " " + cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" }).pid;
+put(cfg.pidFile, pids); put(cfg.touch, "1");
+poll(cfg.wait, () => {
   if (cfg.fail) process.exit(1);
   if (cfg.hang) { setInterval(() => {}, 60000); return; }
   if (role === "page") {
@@ -617,9 +629,7 @@ function run() {
     fs.writeFileSync(path.join(process.cwd(), "dist", "mcp", "index.html"), "<html>view</html>");
     const { HOST, PORT, HOLON_PAGE_BASE: base, HOLON_PAGE_SOCKET: sock } = process.env;
     const web = http.createServer((req, res) => {
-      if (req.url === base + "ui.txt" || req.url === "/ui.txt") {
-        res.writeHead(200); res.end(fs.readFileSync(path.join(process.cwd(), "ui", "ui.txt"), "utf8")); return;
-      }
+      if (req.url === base + "ui.txt" || req.url === "/ui.txt") { res.writeHead(200); res.end(fs.readFileSync(path.join(process.cwd(), "ui", "ui.txt"), "utf8")); return; }
       res.writeHead(404); res.end();
     });
     const ctrl = http.createServer((req, res) => { req.resume(); res.writeHead(204); res.end(); });
@@ -627,28 +637,15 @@ function run() {
     process.on("SIGTERM", () => { ctrl.close(); web.close(() => process.exit(0)); });
     return;
   }
-  const distMcp = path.join(process.cwd(), "dist", "mcp", "index.html");
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ pid: process.pid, distMcp: fs.existsSync(distMcp) }));
+    res.end(JSON.stringify({ pid: process.pid, distMcp: fs.existsSync(path.join(process.cwd(), "dist", "mcp", "index.html")) }));
   });
-  server.listen(Number(process.env.PORT), process.env.HOST, () => {
-    put(cfg.ready, "1");
-    if (cfg.exitAfter) {
-      const poll = () => fs.existsSync(cfg.exitAfter) ? process.exit(1) : setTimeout(poll, 5);
-      poll();
-    }
-  });
+  server.listen(Number(process.env.PORT), process.env.HOST, () => { put(cfg.ready, "1"); if (cfg.exitAfter) poll(cfg.exitAfter, () => process.exit(1)); });
   process.on("SIGTERM", () => server.close(() => process.exit(0)));
-}
-run();
+});
 `
-	installFakeToolchain(t, map[string]string{"npm": fmt.Sprintf(`mkdir -p node_modules/.bin
-cat <<'EOF' > node_modules/.bin/holon-serve
-%s
-EOF
-chmod +x node_modules/.bin/holon-serve
-ln -sf holon-serve node_modules/.bin/holon-ui-dev`, parallelBin)})
+	installFakeToolchain(t, map[string]string{"npm": fmt.Sprintf("mkdir -p node_modules/.bin\ncat <<'EOF' > node_modules/.bin/holon-serve\n%s\nEOF\nchmod +x node_modules/.bin/holon-serve\nln -sf holon-serve node_modules/.bin/holon-ui-dev", parallelBin)})
 
 	srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
 	type rolePlan struct {
@@ -662,113 +659,69 @@ ln -sf holon-serve node_modules/.bin/holon-ui-dev`, parallelBin)})
 		Fail       bool   `json:"fail,omitempty"`
 		Hang       bool   `json:"hang,omitempty"`
 	}
-	syncPlan := func(mount, ui string, app, page rolePlan) (int, runtimecontract.SyncReply) {
+	syncPlan := func(dir, mount, ui string, app, page rolePlan) (int, runtimecontract.SyncReply) {
 		t.Helper()
-		b, _ := json.Marshal(map[string]rolePlan{"app": app, "page": page})
+		b, _ := json.Marshal(map[string]any{"dir": dir, "app": app, "page": page})
 		arc, _ := makeArchive(t, map[string]tarEntry{
 			"package.json":   {content: `{"name":"ui","scripts":{"build":"vite build"}}`},
 			"vite.config.ts": {content: `import ui from "holon-ui/vite"; export default { plugins: [ui()] };`},
-			"server.js":      {content: "// entry\n"},
-			"ui/ui.txt":      {content: ui},
-			"plan.json":      {content: string(b)},
+			"server.js":      {content: "// entry\n"}, "ui/ui.txt": {content: ui}, "plan.json": {content: string(b)},
 		}, nil)
 		return postSync(t, srv.URL, "page=1&mount="+mount, arc)
 	}
 
-	barDir := t.TempDir()
-	appHit, pageHit := filepath.Join(barDir, "app"), filepath.Join(barDir, "page")
-	if code, reply := syncPlan("/app/", "UI_V1", rolePlan{Touch: appHit, Wait: pageHit}, rolePlan{Touch: pageHit, Wait: appHit}); code != http.StatusOK {
+	if code, reply := syncPlan(t.TempDir(), "/app/", "UI_V1", rolePlan{Touch: "a", Wait: "p"}, rolePlan{Touch: "p", Wait: "a"}); code != http.StatusOK {
 		t.Fatalf("parallel rendezvous sync: %d %+v", code, reply)
 	}
 	v1 := getJSON[struct {
 		PID     int
 		DistMcp bool
 	}](t, srv.URL+"/api/hello")
-	if !v1.DistMcp {
-		t.Fatalf("dist/mcp missing after parallel start: %+v", v1)
-	}
-	if got := mustGETText(t, srv.URL+"/ui.txt"); got != "UI_V1" {
-		t.Fatalf("initial page = %q, want UI_V1", got)
+	if !v1.DistMcp || mustGETText(t, srv.URL+"/ui.txt") != "UI_V1" {
+		t.Fatalf("initial parallel state invalid: %+v", v1)
 	}
 
 	for _, tc := range []struct {
-		name      string
-		build     func(dir string) (app, page rolePlan, pidFile string)
-		wantOut   string
-		forbidOut string
+		name, wantOut, forbidOut string
+		app, page                rolePlan
 	}{
 		{
-			name: "page fails after app ready",
-			build: func(dir string) (rolePlan, rolePlan, string) {
-				ready, pids := filepath.Join(dir, "app.ready"), filepath.Join(dir, "app.pids")
-				return rolePlan{Ready: ready, PIDFile: pids, Say: "app-chatter", Grandchild: true},
-					rolePlan{Wait: ready, Say: "page-boom", Fail: true},
-					pids
-			},
-			wantOut: "page-boom", forbidOut: "app-chatter",
+			name: "page fails after app ready", wantOut: "page-boom", forbidOut: "app-chatter",
+			app:  rolePlan{Ready: "r", PIDFile: "p", Say: "app-chatter", Grandchild: true},
+			page: rolePlan{Wait: "r", Say: "page-boom", Fail: true},
 		},
 		{
-			name: "app fails after page ready",
-			build: func(dir string) (rolePlan, rolePlan, string) {
-				ready, pids := filepath.Join(dir, "page.ready"), filepath.Join(dir, "page.pids")
-				return rolePlan{Wait: ready, Say: "app-boom", Fail: true},
-					rolePlan{Ready: ready, PIDFile: pids, Say: "page-chatter", Grandchild: true},
-					pids
-			},
-			wantOut: "app-boom", forbidOut: "page-chatter",
+			name: "app fails after page ready", wantOut: "app-boom", forbidOut: "page-chatter",
+			app:  rolePlan{Wait: "r", Say: "app-boom", Fail: true},
+			page: rolePlan{Ready: "r", PIDFile: "p", Say: "page-chatter", Grandchild: true},
 		},
 		{
-			name: "app fails while page starts",
-			build: func(dir string) (rolePlan, rolePlan, string) {
-				started, pids := filepath.Join(dir, "page.started"), filepath.Join(dir, "page.pids")
-				return rolePlan{Wait: started, Say: "app-fast-fail", Fail: true},
-					rolePlan{Touch: started, PIDFile: pids, Say: "page-chatter", Grandchild: true, Hang: true},
-					pids
-			},
-			wantOut: "app-fast-fail", forbidOut: "page-chatter",
+			name: "app fails while page starts", wantOut: "app-fast-fail", forbidOut: "page-chatter",
+			app:  rolePlan{Wait: "s", Say: "app-fast-fail", Fail: true},
+			page: rolePlan{Touch: "s", PIDFile: "p", Say: "page-chatter", Grandchild: true, Hang: true},
 		},
 		{
-			name: "app exits after ready while page starts",
-			build: func(dir string) (rolePlan, rolePlan, string) {
-				started, pids := filepath.Join(dir, "page.started"), filepath.Join(dir, "page.pids")
-				return rolePlan{ExitAfter: started},
-					rolePlan{Touch: started, PIDFile: pids, Say: "page-chatter", Grandchild: true, Hang: true},
-					pids
-			},
-			wantOut: "", forbidOut: "page-chatter",
+			name: "app exits after ready while page starts", forbidOut: "page-chatter",
+			app:  rolePlan{ExitAfter: "s"},
+			page: rolePlan{Touch: "s", PIDFile: "p", Say: "page-chatter", Grandchild: true, Hang: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			app, page, pidFile := tc.build(t.TempDir())
-			code, reply := syncPlan("/v2/", "UI_BROKEN", app, page)
-			if code != http.StatusUnprocessableEntity {
-				t.Fatalf("status = %d, want 422 (%+v)", code, reply)
+			dir := t.TempDir()
+			code, reply := syncPlan(dir, "/v2/", "UI_BROKEN", tc.app, tc.page)
+			if code != http.StatusUnprocessableEntity || !strings.Contains(reply.Output, tc.wantOut) || strings.Contains(reply.Output, tc.forbidOut) {
+				t.Fatalf("got %d %q, want 422 with %q and not %q", code, reply.Output, tc.wantOut, tc.forbidOut)
 			}
-			if !strings.Contains(reply.Output, tc.wantOut) || strings.Contains(reply.Output, tc.forbidOut) {
-				t.Fatalf("output = %q, want %q and not %q", reply.Output, tc.wantOut, tc.forbidOut)
-			}
-			fields := strings.Fields(mustRead(pidFile))
+			fields := strings.Fields(mustRead(filepath.Join(dir, "p")))
 			if len(fields) != 2 {
-				t.Fatalf("expected sibling + grandchild pids in %s, got %q", pidFile, fields)
+				t.Fatalf("expected sibling + grandchild pids, got %q", fields)
 			}
 			for _, f := range fields {
 				pid, _ := strconv.Atoi(f)
-				dead := false
-				for deadline := time.Now().Add(2 * time.Second); pid > 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-					if syscall.Kill(pid, 0) != nil {
-						dead = true
-						break
-					}
-				}
-				if !dead {
-					t.Fatalf("leaked process pid %d after failed parallel sync", pid)
-				}
+				waitPIDDead(t, pid)
 			}
-			if cur := getJSON[struct{ PID int }](t, srv.URL+"/api/hello"); cur.PID != v1.PID {
-				t.Fatalf("live app disturbed: got pid %d, want %d", cur.PID, v1.PID)
-			}
-			if got := mustGETText(t, srv.URL+"/ui.txt"); got != "UI_V1" {
-				t.Fatalf("live page disturbed: got %q, want UI_V1", got)
+			if cur := getJSON[struct{ PID int }](t, srv.URL+"/api/hello"); cur.PID != v1.PID || mustGETText(t, srv.URL+"/ui.txt") != "UI_V1" {
+				t.Fatalf("live v1 disturbed: %+v", cur)
 			}
 		})
 	}
