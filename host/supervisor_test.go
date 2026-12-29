@@ -632,7 +632,13 @@ function run() {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ pid: process.pid, distMcp: fs.existsSync(distMcp) }));
   });
-  server.listen(Number(process.env.PORT), process.env.HOST, () => put(cfg.ready, "1"));
+  server.listen(Number(process.env.PORT), process.env.HOST, () => {
+    put(cfg.ready, "1");
+    if (cfg.exitAfter) {
+      const poll = () => fs.existsSync(cfg.exitAfter) ? process.exit(1) : setTimeout(poll, 5);
+      poll();
+    }
+  });
   process.on("SIGTERM", () => server.close(() => process.exit(0)));
 }
 run();
@@ -649,6 +655,7 @@ ln -sf holon-serve node_modules/.bin/holon-ui-dev`, parallelBin)})
 		Touch      string `json:"touch,omitempty"`
 		Wait       string `json:"wait,omitempty"`
 		Ready      string `json:"ready,omitempty"`
+		ExitAfter  string `json:"exitAfter,omitempty"`
 		PIDFile    string `json:"pidFile,omitempty"`
 		Say        string `json:"say,omitempty"`
 		Grandchild bool   `json:"grandchild,omitempty"`
@@ -719,6 +726,16 @@ ln -sf holon-serve node_modules/.bin/holon-ui-dev`, parallelBin)})
 					pids
 			},
 			wantOut: "app-fast-fail", forbidOut: "page-chatter",
+		},
+		{
+			name: "app exits after ready while page starts",
+			build: func(dir string) (rolePlan, rolePlan, string) {
+				started, pids := filepath.Join(dir, "page.started"), filepath.Join(dir, "page.pids")
+				return rolePlan{ExitAfter: started},
+					rolePlan{Touch: started, PIDFile: pids, Say: "page-chatter", Grandchild: true, Hang: true},
+					pids
+			},
+			wantOut: "", forbidOut: "page-chatter",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
