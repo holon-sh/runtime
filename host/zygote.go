@@ -90,7 +90,7 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	addr, err := loopbackAddr()
+	addr, err := s.allocAddr()
 	if err != nil {
 		return nil, "", err
 	}

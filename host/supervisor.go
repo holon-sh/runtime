@@ -157,6 +157,8 @@ type Supervisor struct {
 
 	requests  chan *syncRequest
 	actor     actorState
+	addrMu    sync.Mutex
+	lastAddr  string
 	envMu     sync.Mutex
 	envRefs   map[string]int
 	closeOnce sync.Once
@@ -767,13 +769,24 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 	return nextPage, spawnedPage, newApp, nil
 }
 
-func loopbackAddr() (string, error) {
+func (s *Supervisor) allocAddr() (string, error) {
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", err
 	}
+	defer ln.Close()
 	addr := ln.Addr().String()
-	_ = ln.Close()
+	if addr == s.lastAddr {
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+		defer ln2.Close()
+		addr = ln2.Addr().String()
+	}
+	s.lastAddr = addr
 	return addr, nil
 }
 
@@ -796,7 +809,7 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	addr, err := loopbackAddr()
+	addr, err := s.allocAddr()
 	if err != nil {
 		return nil, "", err
 	}
