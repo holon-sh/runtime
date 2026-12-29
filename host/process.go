@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -145,13 +146,28 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 func runStep(ctx context.Context, dir string, argv, env []string, out io.Writer, grace time.Duration) error {
 	c, err := startProc(ctx, dir, argv, env, out, out, grace, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("%s failed: %w", commandLine(argv), err)
 	}
 	err = <-c.Done()
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		err = ctx.Err()
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("%s failed: %w", commandLine(argv), err)
+	}
+	return nil
+}
+
+// commandLine formats argv as one line, replacing multiline arguments with an ellipsis.
+func commandLine(argv []string) string {
+	words := make([]string, len(argv))
+	for i, w := range argv {
+		if strings.Contains(w, "\n") {
+			w = "..."
+		}
+		words[i] = w
+	}
+	return strings.Join(words, " ")
 }
 
 func drainPGID(pgid int) {

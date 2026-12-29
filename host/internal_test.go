@@ -62,4 +62,8 @@ func TestRunStepPipeNonDeadlock(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("runStep deadlocked on inherited pipe: elapsed=%v", elapsed)
 	}
+	err = runStep(context.Background(), t.TempDir(), []string{"sh", "-c", "echo a\nexit 7"}, os.Environ(), &out, 100*time.Millisecond)
+	if err == nil || !strings.HasPrefix(err.Error(), "sh -c ... failed:") {
+		t.Fatalf("expected failed command line with ellipsis, got %v", err)
+	}
 }
