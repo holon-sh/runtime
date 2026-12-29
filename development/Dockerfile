@@ -74,10 +74,8 @@ ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IM
     npm_config_cache=/app/.cache/npm npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false \
     PATH=/usr/local/go/bin:$PATH
 RUN --mount=type=tmpfs,target=/app \
-    mkdir -p /app/check $(dirname $GOMODCACHE) \
- && cp -a $HOLON_GO_SEED/mod $GOMODCACHE && cp -r $HOLON_GO_SEED/build $GOCACHE \
- && printf 'module check\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > /app/check/go.mod \
- && cd /app/check \
+    mkdir -p /app/check $(dirname $GOMODCACHE) && cp -a $HOLON_GO_SEED/mod $GOMODCACHE && cp -r $HOLON_GO_SEED/build $GOCACHE && cd /app/check \
+ && printf 'module check\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > go.mod \
  && if ! GOPROXY=off GOSUMDB=off go build -v -mod=mod -buildvcs=false -trimpath github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files >/app/check.out 2>&1 \
     || grep -qv '^go: ' /app/check.out; then cat /app/check.out >&2; exit 1; fi
 RUN --mount=type=tmpfs,target=/app cp -a $HOLON_SOURCE_SEED $HOLON_RELOAD_DIR && cd $HOLON_RELOAD_DIR && fnm use --install-if-missing \
