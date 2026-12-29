@@ -156,6 +156,8 @@ type Supervisor struct {
 
 	requests  chan *syncRequest
 	actor     actorState
+	addrMu    sync.Mutex
+	lastAddr  string
 	envMu     sync.Mutex
 	envRefs   map[string]int
 	closeOnce sync.Once
@@ -762,16 +764,35 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv no
 	return nextPage, spawnedPage, newApp, nil
 }
 
+func (s *Supervisor) allocAddr() (string, error) {
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	if addr == s.lastAddr {
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+		defer ln2.Close()
+		addr = ln2.Addr().String()
+	}
+	s.lastAddr = addr
+	return addr, nil
+}
+
 func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	addr, err := s.allocAddr()
 	if err != nil {
 		return nil, "", err
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
 	host, port, _ := net.SplitHostPort(addr)
 	fullEnv := setEnvMap(env, map[string]string{"HOST": host, "PORT": port, "PWD": workDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, nil)
 
