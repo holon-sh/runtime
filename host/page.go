@@ -3,172 +3,165 @@ package host
 import (
 	"bytes"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimecontract.Reload, changes change) {
-	serves := asked.Page && asked.Mount != "" && len(argv) != 0
-	if serves {
-		_, err := os.Stat(filepath.Join(s.root, argv[0]))
-		serves = err == nil
-	}
-	s.paged.Store(serves)
-	if !serves {
-		s.stop()
-		return
-	}
-	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {
-		stop(s.page.Swap(nil))
-	}
+const (
+	pageBaseEnv      = "HOLON_PAGE_BASE"
+	pageSocketEnv    = "HOLON_PAGE_SOCKET"
+	pageTellTimeout  = 2 * time.Second
+	maxViewBodyBytes = 4 << 20
+)
+
+var pagePreserve = map[string]bool{
+	"node_modules": true,
+	"dist":         true,
+	".gen":         true,
+	envReadyMarker: true,
+	envLocalMarker: true,
 }
 
-func (s *supervisor) spawnPage(ctx context.Context, argv []string, mount string, output io.Writer) (*child, error) {
-	control := socket(s.root)
-	_ = os.Remove(control)
-	page, err := s.spawn(ctx, "page server", argv, output, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
-	if err != nil {
-		return nil, err
-	}
-	return page, page.accepts(ctx, "unix", control)
-}
-
-var errNoSuchPage = errors.New("the page server found nothing")
-
-// pageHandler forwards requests to target, whose path is the one that the gateway takes off a request for the page. The
-// app answers those for which target finds nothing.
-func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		(&httputil.ReverseProxy{
-			Rewrite:   func(p *httputil.ProxyRequest) { p.SetURL(target) },
-			Transport: s.client.Transport, FlushInterval: -1, ErrorLog: discardLog,
-			ModifyResponse: func(response *http.Response) error {
-				if response.StatusCode == http.StatusNotFound {
-					return errNoSuchPage
-				}
-				return nil
+func newUnixClient(socketPath string) *http.Client {
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "unix", socketPath)
 			},
-			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-				if errors.Is(err, errNoSuchPage) {
-					s.forward(w, r, s.app.Load)
-					return
-				}
-				http.Error(w, "Page server unavailable", http.StatusBadGateway)
-			},
-		}).ServeHTTP(w, r)
-	}
-}
-
-// socket is the path at which the page server of the app in root listens for the supervisor alone.
-func socket(root string) string { return root + ".page.sock" }
-
-// controlClient sends every request to the page server that listens at socket. A server's successor listens at the same
-// path, so no connection outlives its request.
-func controlClient(socket string) *http.Client {
-	return &http.Client{Transport: &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return new(net.Dialer).DialContext(ctx, "unix", socket)
 		},
-	}}
+	}
 }
 
-// tell has the page server take changes, which it learns of from nothing else.
-func (s *supervisor) tell(ctx context.Context, changes change) error {
-	if len(changes.Changed)+len(changes.Removed) == 0 {
+func tellPage(baseCtx context.Context, client *http.Client, changed, removed []string) error {
+	if len(changed) == 0 && len(removed) == 0 {
 		return nil
 	}
-	body, _ := json.Marshal(changes)
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://page/changed", bytes.NewReader(body))
-	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	response, err := s.control.Do(request)
+	if changed == nil {
+		changed = []string{}
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	body, _ := json.Marshal(struct {
+		Changed []string `json:"changed"`
+		Removed []string `json:"removed"`
+	}{Changed: changed, Removed: removed})
+	ctx, cancel := context.WithTimeout(baseCtx, pageTellTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://page/changed", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		return errors.New(response.Status)
+	req.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("page /changed returned %s", resp.Status)
 	}
 	return nil
 }
 
-// viewURI begins the URI of each resource that the page's view reads to follow the page server. The rest is a query,
-// which means something only to those two.
-const viewURI = "ui://page?"
-
-// viewReadBytes bounds the request that readView holds in memory to tell whose it is. A view's read is far smaller, and
-// a longer request is the app's.
-const viewReadBytes = 64 << 10
-
-// readView answers r, an MCP [resources/read], if it reads such a resource and the page server runs. If not, it leaves
-// r as it came and returns false.
-//
-// [resources/read]: https://modelcontextprotocol.io/specification/2026-07-28/server/resources#reading-resources
-func (s *supervisor) readView(w http.ResponseWriter, r *http.Request) bool {
-	body, err := io.ReadAll(io.LimitReader(r.Body, viewReadBytes))
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-	var call struct {
-		ID     jsontext.Value `json:"id"`
-		Params struct {
-			URI string `json:"uri"`
-		} `json:"params"`
-	}
-	if err != nil || json.Unmarshal(body, &call) != nil || call.ID == nil {
+// readView intercepts MCP resources/read calls for ui://page?<query> and relays
+// them over holon-ui-dev's private Unix control socket.
+func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
+	if page == nil || !page.Alive() || page.PageClient == nil || r.Method != http.MethodPost || r.ContentLength > maxViewBodyBytes {
 		return false
 	}
-	query, found := strings.CutPrefix(call.Params.URI, viewURI)
-	if !found || s.await(r.Context(), s.page.Load) == nil {
+	if r.URL.Path != protocol.MCPPath && !strings.HasPrefix(r.URL.Path, protocol.MCPPathPrefix) {
 		return false
 	}
-	reply := viewReply{JSONRPC: "2.0", ID: call.ID}
-	request, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view", nil)
-	request.URL.RawQuery = query
-	response, err := s.control.Do(request)
-	var text []byte
-	if err == nil {
-		text, err = io.ReadAll(response.Body)
-		_ = response.Body.Close()
-		if err == nil && response.StatusCode/100 != 2 {
-			err = fmt.Errorf("the page server answered %s: %s", response.Status, text)
+	if ct := r.Header.Get(protocol.HeaderContentType); ct != protocol.MIMEApplicationJSON {
+		if mt, _, _ := mime.ParseMediaType(ct); mt != protocol.MIMEApplicationJSON {
+			return false
 		}
 	}
-	if err != nil {
-		reply.Error = &viewError{Code: internalError, Message: err.Error()}
-	} else {
-		contents := []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: string(text)}}
-		reply.Result = &viewResult{ResultType: "complete", CacheScope: "private", Contents: contents}
+	if vals := r.Header.Values("Mcp-Method"); len(vals) > 1 || (len(vals) == 1 && vals[0] != "resources/read") {
+		return false
 	}
-	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	_ = json.MarshalWrite(w, reply)
+
+	origBody := r.Body
+	body, err := io.ReadAll(io.LimitReader(origBody, maxViewBodyBytes+1))
+	if err != nil || len(body) > maxViewBodyBytes {
+		r.Body = bodyReadCloser{io.MultiReader(bytes.NewReader(body), origBody), origBody}
+		return false
+	}
+	var call struct {
+		ID     json.RawMessage      `json:"id"`
+		Method string               `json:"method"`
+		Params struct{ URI string } `json:"params"`
+	}
+	id := bytes.TrimSpace(call.ID)
+	if json.Unmarshal(body, &call) == nil {
+		id = bytes.TrimSpace(call.ID)
+	}
+	rawQuery, ok := strings.CutPrefix(call.Params.URI, "ui://page?")
+	if call.Method != "resources/read" || !ok || len(id) == 0 || bytes.Equal(id, []byte("null")) {
+		r.Body = bodyReadCloser{bytes.NewReader(body), origBody}
+		return false
+	}
+
+	qvals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32602, Message: "invalid view query"}})
+		return true
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view?"+qvals.Encode(), nil)
+	var resp *http.Response
+	if err == nil {
+		resp, err = page.PageClient.Do(req)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
+		return true
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != http.StatusOK || len(data) > maxViewBodyBytes {
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
+		return true
+	}
+	writeJSON(w, http.StatusOK, viewReply{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(id),
+		Result: &viewResult{
+			ResultType: "complete",
+			TTLMs:      0,
+			CacheScope: "private",
+			Contents:   []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: string(data)}},
+		},
+	})
 	return true
 }
 
-type viewReply struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      jsontext.Value `json:"id"`
-	Result  *viewResult    `json:"result,omitempty"`
-	Error   *viewError     `json:"error,omitempty"`
+type bodyReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
-// viewResult is a [ReadResourceResult], which must say how long who may cache it: nobody, for no time.
-//
-// [ReadResourceResult]: https://modelcontextprotocol.io/specification/2026-07-28/schema#readresourceresult
+type viewReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  *viewResult     `json:"result,omitempty"`
+	Error   *viewError      `json:"error,omitempty"`
+}
+
 type viewResult struct {
 	ResultType string         `json:"resultType"`
 	TTLMs      int            `json:"ttlMs"`
@@ -182,12 +175,60 @@ type viewContents struct {
 	Text     string `json:"text"`
 }
 
-// internalError is the [JSON-RPC error code] for a server that failed.
-//
-// [JSON-RPC error code]: https://www.jsonrpc.org/specification#error_object
-const internalError = -32603
-
 type viewError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, argv []string, mount string, baseEnv []string, output *outputTail) (*Service, error) {
+	_ = os.Remove(socketPath)
+	pageEnv := prependPath(setEnvMap(baseEnv, map[string]string{
+		pageBaseEnv: mount, pageSocketEnv: socketPath,
+	}, nil), filepath.Join(workDir, "node_modules", ".bin"))
+	proc, addr, err := s.spawnService(ctx, workDir, "", argv, pageEnv, socketPath, output)
+	if err != nil {
+		_ = os.Remove(socketPath)
+		return nil, fmt.Errorf("page server: %w", err)
+	}
+	svc := &Service{Name: "page", Addr: addr, Mount: mount, WorkDir: workDir, Socket: socketPath, PageClient: newUnixClient(socketPath), Proc: proc}
+	svc.alive.Store(true)
+	return svc, nil
+}
+
+// syncDistMCP copies regular files from <pageDir>/dist/mcp into <genDir>/dist/mcp
+// (never escaping symlinks) so Go //go:embed and sdk-go os.OpenRoot("dist") both work.
+func syncDistMCP(pageDir, genDir string) error {
+	if pageDir == "" || genDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(pageDir, "dist", "mcp"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dstDir := filepath.Join(genDir, "dist", "mcp")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if !ent.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(pageDir, "dist", "mcp", ent.Name()))
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, ent.Name())
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	return nil
 }
