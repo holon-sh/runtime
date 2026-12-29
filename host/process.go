@@ -206,7 +206,11 @@ type child struct {
 
 var discardLog = log.New(io.Discard, "", 0)
 
-func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, steps recipe.Recipe, startApp, startPage bool, output io.Writer) error {
+func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, steps recipe.Recipe, startApp bool, output io.Writer) error {
+	startPage := s.paged.Load() && s.page.Load() == nil
+	if !startApp && !startPage {
+		return nil
+	}
 	return s.unasked(ctx, func(ctx context.Context) error {
 		g, ctx := errgroup.WithContext(ctx)
 		var app, page *child

@@ -444,17 +444,18 @@ func (s *supervisor) ask(r *http.Request) answer {
 // only where asked, which the pod's own return never does.
 func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
 	var output tail
-	old, needPage, err := s.prepare(ctx, next, asked, &output)
+	old, err := s.prepare(ctx, next, asked, &output)
 	defer stop(old)
 	asked.Hook = false
-	app := s.app.Load()
-	if err == nil && (app == nil || needPage) {
-		err = s.launch(ctx, asked, next.steps, app == nil, needPage, &output)
+	if err == nil {
+		if app := s.app.Load(); app != nil {
+			app.running = asked
+		} else {
+			err = s.launch(ctx, asked, next.steps, true, &output)
+		}
 	}
 	if err != nil {
 		stop(s.app.Swap(nil), old)
-	} else if app != nil {
-		app.running = asked
 	}
 	reply.Output = output.String()
 	return err
@@ -464,7 +465,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 // an image and runs a command there. It leaves no app.
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
-	old, _, err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
+	old, err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
 	stop(old)
 	if err == nil && asked.Freeze != nil {
 		err = s.run(ctx, next.steps.Prune, &output)
@@ -506,7 +507,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 //
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
-func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) (old *child, needPage bool, err error) {
+func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) (old *child, err error) {
 	project, generated := split(next.entries)
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
@@ -536,7 +537,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if fresh {
 		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
 			s.held.torn = true
-			return old, false, fmt.Errorf("%w: %w", errUnusable, err)
+			return old, fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
 	if due {
@@ -548,7 +549,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 			}
 		}
 		if err := s.install(ctx, next.steps.Install, output); err != nil {
-			return old, false, err
+			return old, err
 		}
 		s.held.installed = fmt.Sprint(next.steps.Install)
 		if next.profile == recipe.Deployment {
@@ -558,14 +559,19 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if due || resumed {
 		if err := s.bring(next.dir, generated, true); err != nil {
 			s.held.torn = true
-			return old, false, fmt.Errorf("add what the CLI generated: %w", err)
+			return old, fmt.Errorf("add what the CLI generated: %w", err)
 		}
 	}
 	s.held.entries = next.entries
 	_ = remove(next.dir)
-	needPage = s.syncPage(ctx, next.steps.Serve, asked, changes)
+	s.syncPage(ctx, next.steps.Serve, asked, changes)
 	if s.app.Load() != nil {
-		return old, needPage, nil
+		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
+			return old, err
+		}
+		if s.app.Load() != nil {
+			return old, nil
+		}
 	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
@@ -575,13 +581,12 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	if needPage && len(after) != 0 {
-		if err := s.launch(ctx, asked, next.steps, false, true, output); err != nil {
-			return old, false, err
+	if len(after) != 0 {
+		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
+			return old, err
 		}
-		needPage = false
 	}
-	return old, needPage, s.run(ctx, after, output)
+	return old, s.run(ctx, after, output)
 }
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads

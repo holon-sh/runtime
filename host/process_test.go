@@ -243,11 +243,8 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 					t.Fatalf("sibling process %d leaked", pid)
 				}
 			}
-			r.wait("recorded app and page restored", func() bool {
-				ps, pb := r.send(http.MethodGet, "/", nil)
-				as, ab := r.send(http.MethodPost, "/mcp", nil)
-				return ps == http.StatusOK && pb == "page /chat/ at its own host" && as == http.StatusOK && strings.Contains(ab, `"first"`)
-			})
+			r.gets(http.MethodGet, "/", "page /chat/ at its own host")
+			r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)
 		})
 	}
 }

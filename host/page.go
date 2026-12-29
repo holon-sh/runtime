@@ -20,7 +20,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimecontract.Reload, changes change) bool {
+func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimecontract.Reload, changes change) {
 	serves := asked.Page && asked.Mount != "" && len(argv) != 0
 	if serves {
 		_, err := os.Stat(filepath.Join(s.root, argv[0]))
@@ -29,12 +29,11 @@ func (s *supervisor) syncPage(ctx context.Context, argv []string, asked runtimec
 	s.paged.Store(serves)
 	if !serves {
 		s.stop()
-		return false
+		return
 	}
 	if page := s.page.Load(); page != nil && (page.running.Mount != asked.Mount || s.tell(ctx, changes) != nil) {
 		stop(s.page.Swap(nil))
 	}
-	return s.page.Load() == nil
 }
 
 func (s *supervisor) spawnPage(ctx context.Context, argv []string, mount string, output io.Writer) (*child, error) {
