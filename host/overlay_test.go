@@ -92,31 +92,6 @@ func TestASaveMeetsWhatToolsDidToTheOneBefore(t *testing.T) {
 	}
 }
 
-// TestAnInstallStartsFromTheSavesFiles is of an install that writes to the lockfile, as npm's does.
-func TestAnInstallStartsFromTheSavesFiles(t *testing.T) {
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
-	files := source("one", app("first"), true)
-	files["package-lock.json"], files["link"] = "locked\n", "-> server.py"
-	first := files["package.json"]
-	for _, manifest := range []string{first, `{"dependencies":{"another":"1.0.0"}}`, first} {
-		files["package.json"] = manifest
-		r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "uv sync\nnpm install\n")
-		if lock := r.holds("package-lock.json"); lock != "locked\ninstalled\n" {
-			t.Fatalf("installed from another lockfile than the save's: %q", lock)
-		}
-		if link := r.holds("link"); link != "-> server.py" {
-			t.Fatalf("link %q", link)
-		}
-	}
-	// A save that installs nothing leaves the lockfile to the install before it.
-	files["server.py"] = app("second")
-	r.post(runtimecontract.ReloadPath, reload(save(held, overlay(files)), false), http.StatusOK, "")
-	if lock := r.holds("package-lock.json"); lock != "locked\ninstalled\n" {
-		t.Fatalf("a save without an install changed the lockfile: %q", lock)
-	}
-}
-
 // TestAnInstallIsForTheServersLanguage is of a server in another language where no install opened anything.
 func TestAnInstallIsForTheServersLanguage(t *testing.T) {
 	held := map[string][]byte{}
@@ -277,7 +252,7 @@ func TestAPodKeepsOneBase(t *testing.T) {
 		registry.ServeHTTP(w, r)
 	}))
 	files := source("one", app("base"), true)
-	files["package-lock.json"], files["data"] = "locked\n", "first"
+	files["package-lock.json"], files["data"], files["link"] = "locked\n", "first", "-> server.py"
 	first := save(held, overlay(files))
 	files["data"] = "second"
 	second := save(held, overlay(files))
@@ -320,8 +295,8 @@ func TestAPodKeepsOneBase(t *testing.T) {
 		}
 		mu.Unlock()
 		r.serves(says)
-		if data, lock := r.holds("data"), r.holds("package-lock.json"); data != step.data || lock != "locked\ninstalled\n" {
-			t.Errorf("%s: data %q, the lockfile %q", step.what, data, lock)
+		if data, lock, link := r.holds("data"), r.holds("package-lock.json"), r.holds("link"); data != step.data || lock != "locked\ninstalled\n" || link != "-> server.py" {
+			t.Errorf("%s: data %q, lockfile %q, link %q", step.what, data, lock, link)
 		}
 		if kept := r.staged(); len(kept) != 1 {
 			t.Errorf("%s: the pod keeps %q", step.what, kept)
@@ -433,11 +408,11 @@ func TestSavesOverDifferentBases(t *testing.T) {
 	if err := errors.Join(os.Remove(pipe), syscall.Mkfifo(pipe, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	unchangedCtx, cancelUnchanged := context.WithTimeout(t.Context(), 5*time.Second)
-	if reply := r.ask(unchangedCtx, runtimecontract.ReloadPath, saves("one", "unchanged")); !strings.HasPrefix(reply, "200 ") {
+	meanwhile, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if reply := r.ask(meanwhile, runtimecontract.ReloadPath, saves("one", "unchanged")); !strings.HasPrefix(reply, "200 ") {
 		t.Fatalf("save over kept base blocked on unchanged file: %q", reply)
 	}
-	cancelUnchanged()
 
 	// One that still copies from the kept base when another takes its place gets all of it. Removing the file from the
 	// source directory forces bring to copy it from the kept base, where the pipe makes it wait.
@@ -741,30 +716,25 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 			for i := range tc.files {
 				files[fmt.Sprintf("pkg/mod%02d/file%04d.txt", i%20, i)] = payload
 			}
-			blobs := map[string][]byte{}
-			put := func(data []byte) string {
-				d := digest.FromBytes(data).String()
-				blobs[d] = data
-				return d
-			}
-			base := put(overlay(files))
+			held := map[string][]byte{}
+			base := save(held, overlay(files))
 			deltas := [2]struct {
 				digest string
 				bytes  []byte
 			}{}
 			for i := range deltas {
 				deltas[i].bytes = overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
-				deltas[i].digest = put(deltas[i].bytes)
+				deltas[i].digest = save(held, deltas[i].bytes)
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				d := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/blobs/")
-				data, ok := blobs[d]
+				name := strings.TrimPrefix(r.URL.Path, "/v2/holon/app/")
+				data, ok := held[name]
 				if !ok {
 					http.NotFound(w, r)
 					return
 				}
 				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-				w.Header().Set("Docker-Content-Digest", d)
+				w.Header().Set("Docker-Content-Digest", strings.TrimPrefix(name, "blobs/"))
 				_, _ = w.Write(data)
 			}))
 			b.Cleanup(srv.Close)

@@ -342,17 +342,13 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 	if !fs.ValidPath(name) {
 		return "", entry{}, fs.ErrInvalid
 	}
-	if name == "." {
-		return ".", entry{mode: fs.ModeDir | 0o755}, nil
-	}
 	if e, ok := f.entries[name]; ok && e.mode.Type() != fs.ModeSymlink {
 		return name, e, nil
 	}
 	cur, parts := ".", strings.Split(name, "/")
 	for hops := 0; len(parts) > 0; {
-		part := parts[0]
+		next := path.Clean(path.Join(cur, parts[0]))
 		parts = parts[1:]
-		next := path.Clean(path.Join(cur, part))
 		if !filepath.IsLocal(next) {
 			return "", entry{}, fs.ErrInvalid
 		}
@@ -397,15 +393,28 @@ func (f *overlayFS) Open(name string) (fs.File, error) {
 	if errors.Is(err, fs.ErrNotExist) && f.under != nil {
 		file, err = os.Open(filepath.Join(f.under.dir, resolved))
 	}
+	if err == nil && path.Base(resolved) != path.Base(name) {
+		return namedFile{file, path.Base(name)}, nil
+	}
 	return file, err
 }
 
 func (f *overlayFS) Stat(name string) (fs.FileInfo, error) {
-	_, e, err := f.follow(name)
+	resolved, e, err := f.follow(name)
 	if err != nil {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
 	}
-	return entryInfo{name: path.Base(name), mode: e.mode}, nil
+	if e.mode.IsDir() {
+		return entryInfo{name: path.Base(name), mode: e.mode}, nil
+	}
+	info, err := os.Stat(filepath.Join(f.dir, resolved))
+	if errors.Is(err, fs.ErrNotExist) && f.under != nil {
+		info, err = os.Stat(filepath.Join(f.under.dir, resolved))
+	}
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	return namedInfo{info, path.Base(name)}, nil
 }
 
 func (f *overlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
@@ -423,6 +432,26 @@ func (f *overlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	}
 	return out, nil
 }
+
+type namedFile struct {
+	*os.File
+	name string
+}
+
+func (f namedFile) Stat() (fs.FileInfo, error) {
+	info, err := f.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return namedInfo{info, f.name}, nil
+}
+
+type namedInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (i namedInfo) Name() string { return i.name }
 
 type entryInfo struct {
 	name string
