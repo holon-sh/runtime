@@ -747,7 +747,9 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 			cancel()
 		}
 	}
+	pageDone := make(chan struct{})
 	wg.Go(func() {
+		defer close(pageDone)
 		var pErr error
 		nextPage, spawnedPage, pErr = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
 		fail(pErr, &pageOut)
@@ -755,9 +757,28 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 	wg.Go(func() {
 		var aErr error
 		newApp, aErr = s.startApp(startCtx, genDir, pyEnvDir, nEnv.dir, rec.Start, genEnv, &appOut)
+		if aErr == nil {
+			select {
+			case exitErr := <-newApp.Proc.Done():
+				aErr = fmt.Errorf("application: exited before page ready: %w", cmp.Or(exitErr, errors.New("exited")))
+			case <-pageDone:
+				select {
+				case exitErr := <-newApp.Proc.Done():
+					aErr = fmt.Errorf("application: exited before page ready: %w", cmp.Or(exitErr, errors.New("exited")))
+				default:
+				}
+			}
+		}
 		fail(aErr, &appOut)
 	})
 	wg.Wait()
+	if err == nil && spawnedPage != nil {
+		select {
+		case exitErr := <-spawnedPage.Proc.Done():
+			err, firstOut = fmt.Errorf("page server: exited before app ready: %w", cmp.Or(exitErr, errors.New("exited"))), &pageOut
+		default:
+		}
+	}
 	if err != nil {
 		_, _ = io.WriteString(output, firstOut.String())
 		return nextPage, spawnedPage, newApp, err

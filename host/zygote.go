@@ -133,7 +133,7 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 		_, _ = io.WriteString(output, startBuf.String())
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("exited before ready: %w", err))
 	}
-	if err != nil || pid <= 0 {
+	if err != nil || pid <= 1 {
 		_ = conn.Close()
 		s.stopZygote()
 		return fail(cmp.Or(err, errors.New("invalid pid")))
