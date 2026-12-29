@@ -172,19 +172,12 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 		delete(files, "go.mod")
 		return files
 	}
-	pidOf := func(path string) int {
-		data, _ := os.ReadFile(path)
-		id, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		return id
-	}
-	recordGroup := func(selfFile, childFile string) string {
-		return "import os, subprocess\n" +
-			"_child = subprocess.Popen(['sleep', '60'])\n" +
-			"open(" + strconv.Quote(childFile) + ", 'w').write(str(_child.pid))\n" +
-			"open(" + strconv.Quote(selfFile) + ", 'w').write(str(os.getpid()))\n"
-	}
 	waitFor := func(path string) string {
 		return "import os, time\nwhile not os.path.exists(" + strconv.Quote(path) + "):\n    time.sleep(0.01)\n"
+	}
+	writePids := func(path string) string {
+		q := strconv.Quote(path)
+		return "open(" + q + "+'.tmp', 'w').write(f'{os.getpid()} {_c.pid}')\nos.replace(" + q + "+'.tmp', " + q + ")\n"
 	}
 
 	dir := t.TempDir()
@@ -193,7 +186,7 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 	r := run(t, repository(t, held)("session"))
 
 	rendezvous := func(mark, other string) string {
-		return "import os, time\nopen(" + strconv.Quote(mark) + ", 'w').close()\n" + waitFor(other)
+		return "import os\nopen(" + strconv.Quote(mark) + ", 'w').close()\n" + waitFor(other)
 	}
 	first := save(held, overlay(pyPaged("one", rendezvous(pageUp, appUp)+pageServer, rendezvous(appUp, pageUp)+app("first"))))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -204,76 +197,57 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 	r.gets(http.MethodGet, "/", "page /chat/ at its own host")
 	r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)
 
-	restored := func() {
-		t.Helper()
-		r.wait("recorded app and page restored", func() bool {
-			pageStatus, pageBody := r.send(http.MethodGet, "/", nil)
-			appStatus, appBody := r.send(http.MethodPost, "/mcp", nil)
-			return pageStatus == http.StatusOK && pageBody == "page /chat/ at its own host" &&
-				appStatus == http.StatusOK && strings.Contains(appBody, `"first"`)
-		})
-	}
-
-	appBound, pageBound := filepath.Join(dir, "app.bound"), filepath.Join(dir, "page.bound")
-	appPid, appChild := filepath.Join(dir, "app.pid"), filepath.Join(dir, "app.child")
-	pagePid, pageChild := filepath.Join(dir, "page.pid"), filepath.Join(dir, "page.child")
-	stuckPid, stuckChild := filepath.Join(dir, "stuck.pid"), filepath.Join(dir, "stuck.child")
-
-	readyApp := recordGroup(appPid, appChild) + strings.Replace(
-		app("orphan"),
-		`HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler).serve_forever()`,
-		`_s = HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), Handler)`+"\n"+
-			`_s.handle_request()`+"\n"+
-			`open(`+strconv.Quote(appBound)+`, 'w').close()`+"\n"+
-			`_s.serve_forever()`,
-		1,
-	)
-	readyPage := recordGroup(pagePid, pageChild) + strings.Replace(
-		pageServer,
-		"control = ControlServer(os.environ[\"HOLON_PAGE_SOCKET\"], Control)\n"+
-			"threading.Thread(target=control.serve_forever, daemon=True).start()\n"+
-			"ThreadingHTTPServer((os.environ[\"HOST\"], int(os.environ[\"PORT\"])), Page).serve_forever()",
-		"control = ControlServer(os.environ[\"HOLON_PAGE_SOCKET\"], Control)\n"+
-			"_http = ThreadingHTTPServer((os.environ[\"HOST\"], int(os.environ[\"PORT\"])), Page)\n"+
-			"threading.Thread(target=_http.serve_forever, daemon=True).start()\n"+
-			"control.handle_request()\n"+
-			"open("+strconv.Quote(pageBound)+", 'w').close()\n"+
-			"control.serve_forever()",
-		1,
-	)
-
 	for _, tc := range []struct {
-		name, lock, pageScript, appScript, wantOutput, wantErr, pidFile, childFile string
+		name, lock, pageScript, appScript, wantOutput, wantErr string
 	}{
 		{
 			"page fails after app starts", "two",
-			waitFor(appBound) + "print('page boom', flush=True)\nraise SystemExit(3)\n", readyApp,
-			"uv sync\nnpm install\npage boom\n", "page server exited before ready", appPid, appChild,
+			waitFor("$PIDS") + "print('page boom', flush=True)\nraise SystemExit(3)\n",
+			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('serving', flush=True)\n" +
+				"_s = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n_s.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
+			"uv sync\nnpm install\npage boom\n", "page server exited before ready",
 		},
 		{
 			"app fails after page starts", "three",
-			readyPage, waitFor(pageBound) + "print('app boom', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp boom\n", "application exited before ready", pagePid, pageChild,
+			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('page ready', flush=True)\n" +
+				"_t = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n" +
+				"_u = socket.socket(socket.AF_UNIX)\n_u.bind(os.environ['HOLON_PAGE_SOCKET']); _u.listen(1)\n" +
+				"_t.accept()[0].close(); _u.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
+			waitFor("$PIDS") + "print('app boom', flush=True)\nraise SystemExit(1)\n",
+			"uv sync\nnpm install\napp boom\n", "application exited before ready",
 		},
 		{
 			"app fails while page starts", "four",
-			recordGroup(stuckPid, stuckChild) + "import time\ntime.sleep(60)\n",
-			waitFor(stuckPid) + "print('app early', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp early\n", "application exited before ready", stuckPid, stuckChild,
+			"import os, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\n$WRITE\ntime.sleep(60)\n",
+			waitFor("$PIDS") + "print('app early', flush=True)\nraise SystemExit(1)\n",
+			"uv sync\nnpm install\napp early\n", "application exited before ready",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pids := filepath.Join(t.TempDir(), "pids")
+			expand := strings.NewReplacer(strconv.Quote("$PIDS"), strconv.Quote(pids), "$WRITE", writePids(pids)).Replace
 			var reply runtimecontract.BuildReply
 			r.within(15*time.Second, func() {
-				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, tc.pageScript, tc.appScript))), "/chat/"), http.StatusInternalServerError, tc.wantOutput)
+				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, expand(tc.pageScript), expand(tc.appScript)))), "/chat/"), http.StatusInternalServerError, tc.wantOutput)
 			})
 			if !strings.Contains(reply.Error, tc.wantErr) {
 				t.Fatalf("reply %+v", reply)
 			}
-			if pid, child := pidOf(tc.pidFile), pidOf(tc.childFile); pid == 0 || child == 0 || alive(pid) || alive(child) {
-				t.Fatalf("sibling process group leaked: pid=%d alive=%v child=%d alive=%v", pid, alive(pid), child, alive(child))
+			data, _ := os.ReadFile(pids)
+			fields := strings.Fields(string(data))
+			if len(fields) != 2 {
+				t.Fatalf("missing sibling pids: %q", data)
 			}
-			restored()
+			for _, field := range fields {
+				if pid, _ := strconv.Atoi(field); pid == 0 || alive(pid) {
+					t.Fatalf("sibling process %d leaked", pid)
+				}
+			}
+			r.wait("recorded app and page restored", func() bool {
+				ps, pb := r.send(http.MethodGet, "/", nil)
+				as, ab := r.send(http.MethodPost, "/mcp", nil)
+				return ps == http.StatusOK && pb == "page /chat/ at its own host" && as == http.StatusOK && strings.Contains(ab, `"first"`)
+			})
 		})
 	}
 }
