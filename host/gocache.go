@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"errors"
 	"io/fs"
 	"os"
@@ -12,23 +13,19 @@ import (
 
 const goSeedEnv = "HOLON_GO_SEED"
 
-func seedGoCache() {
-	root := os.Getenv(goSeedEnv)
-	if root == "" {
+func seedGoCache(root string) {
+	seed := os.Getenv(goSeedEnv)
+	if !filepath.IsAbs(seed) {
 		return
 	}
-	seedTree(filepath.Join(root, "mod"), os.Getenv("GOMODCACHE"), func(rel string) bool {
-		return !strings.HasPrefix(rel, "cache/")
-	})
-	buildDst := os.Getenv("GOCACHE")
-	if seedTree(filepath.Join(root, "build"), buildDst, func(rel string) bool {
-		return strings.HasSuffix(rel, "-d")
-	}) {
+	seedTree(filepath.Join(seed, "mod"), cmp.Or(os.Getenv("GOMODCACHE"), filepath.Join(root, "cache", "go")), "")
+	buildDst := filepath.Join(root, "cache", "go-build")
+	if seedTree(filepath.Join(seed, "build"), buildDst, "-d") {
 		writeAtomic(filepath.Join(buildDst, "trim.txt"), strconv.AppendInt(nil, time.Now().Unix(), 10))
 	}
 }
 
-func seedTree(src, dst string, link func(rel string) bool) bool {
+func seedTree(src, dst, linkSuffix string) bool {
 	if !filepath.IsAbs(dst) {
 		return false
 	}
@@ -41,7 +38,7 @@ func seedTree(src, dst string, link func(rel string) bool) bool {
 		switch {
 		case entry.IsDir():
 			return os.MkdirAll(target, 0o755)
-		case link(rel):
+		case linkSuffix != "" && strings.HasSuffix(rel, linkSuffix):
 			_ = os.Symlink(path, target)
 		default:
 			if _, err := os.Lstat(target); err != nil {

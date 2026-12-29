@@ -222,7 +222,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		}
 	}
 	sweepStartup(filepath.Join(root, "gen"), filepath.Join(root, "envs"), filepath.Join(root, "run"), filepath.Join(root, "tmp"))
-	seedGoCache()
+	seedGoCache(root)
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
