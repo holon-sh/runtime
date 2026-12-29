@@ -390,12 +390,16 @@ func TestSavesOverDifferentBases(t *testing.T) {
 	defer cancel()
 	go r.ask(ctx, runtimecontract.ReloadPath, saves("late", ""))
 	r.wait("the fetch of the late base", func() bool { return len(r.staged()) == 3 })
-	for _, base := range []string{"two", "one"} {
-		meanwhile, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		if reply := r.ask(meanwhile, runtimecontract.ReloadPath, saves(base, "second")); !strings.HasPrefix(reply, "200 ") {
-			t.Errorf("over base %s: %q", base, reply)
+	askOK := func(base, n string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if reply := r.ask(ctx, runtimecontract.ReloadPath, saves(base, n)); !strings.HasPrefix(reply, "200 ") {
+			t.Fatalf("over base %s (%s): %q", base, n, reply)
 		}
-		cancel()
+	}
+	for _, base := range []string{"two", "one"} {
+		askOK(base, "second")
 	}
 	cancel()
 	r.wait("one base to be all that is there", func() bool { return len(r.staged()) == 1 })
@@ -404,11 +408,7 @@ func TestSavesOverDifferentBases(t *testing.T) {
 	if err := errors.Join(os.Remove(pipe), syscall.Mkfifo(pipe, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	meanwhile, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	if reply := r.ask(meanwhile, runtimecontract.ReloadPath, saves("one", "unchanged")); !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("save over kept base blocked on unchanged file: %q", reply)
-	}
+	askOK("one", "unchanged")
 
 	if err := os.RemoveAll(filepath.Join(r.root, "docs")); err != nil {
 		t.Fatal(err)
@@ -700,10 +700,7 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
 		files int
-	}{
-		{"250_files_2.5MB", 250},
-		{"1000_files_10MB", 1000},
-	} {
+	}{{"250_files_2.5MB", 250}, {"1000_files_10MB", 1000}} {
 		b.Run(tc.name, func(b *testing.B) {
 			files := source("one", app("base"), true)
 			payload := strings.Repeat("x", 10<<10)
@@ -712,14 +709,11 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 			}
 			held := map[string][]byte{}
 			base := save(held, overlay(files))
-			deltas := [2]struct {
-				digest string
-				bytes  []byte
-			}{}
-			for i := range deltas {
-				deltas[i].bytes = overlay(map[string]string{"server.py": app(fmt.Sprintf("v%d", i))})
-				deltas[i].digest = save(held, deltas[i].bytes)
+			deltas := [2][]byte{
+				overlay(map[string]string{"server.py": app("v0")}),
+				overlay(map[string]string{"server.py": app("v1")}),
 			}
+			digests := [2]string{save(held, deltas[0]), save(held, deltas[1])}
 			record := repository(b, held)("session")
 			s := &supervisor{root: filepath.Join(b.TempDir(), "source"), client: http.DefaultClient, held: tree{opened: map[string]bool{}}}
 			if err := errors.Join(os.MkdirAll(s.beside(), 0o700), os.MkdirAll(s.root, 0o700)); err != nil {
@@ -727,8 +721,7 @@ func BenchmarkStageAndApplyDelta(b *testing.B) {
 			}
 			repo := s.repository(record, record.Repository, record.Token)
 			step := func(i int) {
-				d := deltas[i&1]
-				next, err := s.stage(b.Context(), repo, runtimecontract.Reload{Source: d.digest, Base: base}, d.bytes, recipe.Development)
+				next, err := s.stage(b.Context(), repo, runtimecontract.Reload{Source: digests[i&1], Base: base}, deltas[i&1], recipe.Development)
 				if err != nil {
 					b.Fatal(err)
 				}

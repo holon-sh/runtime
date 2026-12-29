@@ -92,12 +92,11 @@ type staged struct {
 }
 
 func (n *staged) discard() {
-	if n.dir == "" {
-		return
+	if n.dir != "" {
+		_ = remove(n.dir)
+		n.dir = ""
+		n.base.release()
 	}
-	_ = remove(n.dir)
-	n.dir = ""
-	n.base.release()
 }
 
 // beside names the directory where the supervisor keeps its own files, on the source directory's volume.
@@ -229,15 +228,22 @@ func (u *unpacked) unpack(root *os.Root, overlay io.Reader, over bool) error {
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if name != "." {
-				err = u.put(root, name, entry{mode: fs.ModeDir | perm | 0o700}, nil)
+				if err = u.mkdir(root, name, name); err == nil {
+					delete(u.implied, name)
+					u.entries[name] = entry{mode: fs.ModeDir | perm | 0o700}
+				}
 			}
 		case tar.TypeReg:
-			sum := digest.SHA256.Digester()
-			err = u.put(root, name, entry{mode: perm}, io.TeeReader(archive, sum.Hash()))
-			// The digest is of what put has read by now.
-			u.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
+			if err = u.mkdir(root, filepath.Dir(name), name); err == nil {
+				sum := digest.SHA256.Digester()
+				err = writeFile(root.OpenFile, name, perm, io.TeeReader(archive, sum.Hash()))
+				u.entries[name] = entry{mode: perm, held: sum.Digest().Encoded()}
+			}
 		case tar.TypeSymlink:
-			err = u.put(root, name, entry{mode: fs.ModeSymlink, held: header.Linkname}, nil)
+			if err = u.mkdir(root, filepath.Dir(name), name); err == nil {
+				err = root.Symlink(header.Linkname, name)
+				u.entries[name] = entry{mode: fs.ModeSymlink, held: header.Linkname}
+			}
 		default:
 			err = fmt.Errorf("unsupported entry %q", header.Name)
 		}
@@ -247,13 +253,7 @@ func (u *unpacked) unpack(root *os.Root, overlay io.Reader, over bool) error {
 	}
 }
 
-// put has u hold brought at name, in its directory, which is root. The bytes of a file come from content.
-func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Reader) error {
-	// A path's directories come with it.
-	dir := filepath.Dir(name)
-	if brought.mode.IsDir() {
-		dir = name
-	}
+func (u *unpacked) mkdir(root *os.Root, dir, name string) error {
 	for at := dir; at != "."; at = filepath.Dir(at) {
 		there, held := u.entries[at]
 		if held && !there.mode.IsDir() {
@@ -263,28 +263,7 @@ func (u *unpacked) put(root *os.Root, name string, brought entry, content io.Rea
 			u.entries[at], u.implied[at] = entry{mode: fs.ModeDir | 0o755}, true
 		}
 	}
-	if err := root.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	switch brought.mode.Type() {
-	case fs.ModeDir:
-		delete(u.implied, name)
-	case fs.ModeSymlink:
-		if err := root.Symlink(brought.held, name); err != nil {
-			return err
-		}
-	default:
-		file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, brought.mode)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(file, content)
-		if err = errors.Join(err, file.Chmod(brought.mode), file.Close()); err != nil {
-			return err
-		}
-	}
-	u.entries[name] = brought
-	return nil
+	return root.MkdirAll(dir, 0o755)
 }
 
 func (u *unpacked) merge(base *unpacked) {
@@ -322,19 +301,22 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 	if !fs.ValidPath(name) {
 		return "", entry{}, fs.ErrInvalid
 	}
-	cur, parts := ".", strings.Split(name, "/")
+	cur, e, parts := ".", entry{mode: fs.ModeDir | 0o755}, strings.Split(name, "/")
 	for hops := 0; len(parts) > 0; {
 		next := path.Join(cur, parts[0])
 		parts = parts[1:]
 		if !filepath.IsLocal(next) {
 			return "", entry{}, fs.ErrInvalid
 		}
-		e, ok := f.entries[next]
-		switch {
-		case next == ".":
-			cur = "."
-		case !ok:
+		if next == "." {
+			cur, e = ".", entry{mode: fs.ModeDir | 0o755}
+			continue
+		}
+		var ok bool
+		if e, ok = f.entries[next]; !ok {
 			return "", entry{}, fs.ErrNotExist
+		}
+		switch {
 		case e.mode.Type() == fs.ModeSymlink:
 			if hops++; hops > 40 {
 				return "", entry{}, syscall.ELOOP
@@ -349,10 +331,7 @@ func (f *overlayFS) follow(name string) (string, entry, error) {
 			cur = next
 		}
 	}
-	if cur == "." {
-		return ".", entry{mode: fs.ModeDir | 0o755}, nil
-	}
-	return cur, f.entries[cur], nil
+	return cur, e, nil
 }
 
 func (f *overlayFS) Open(name string) (fs.File, error) {
@@ -380,11 +359,8 @@ func (d *overlayDir) Read([]byte) (int, error)   { return 0, syscall.EISDIR }
 func (d *overlayDir) Close() error               { return nil }
 func (d *overlayDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	if n <= 0 {
-		take := d.entries
-		d.entries = nil
-		return take, nil
-	}
-	if len(d.entries) == 0 {
+		n = len(d.entries)
+	} else if len(d.entries) == 0 {
 		return nil, io.EOF
 	}
 	take := d.entries[:min(n, len(d.entries))]
@@ -494,18 +470,22 @@ func (s *supervisor) bring(next *staged, entries map[string]entry, exactly bool)
 	return nil
 }
 
+func writeFile(open func(string, int, fs.FileMode) (*os.File, error), name string, mode fs.FileMode, content io.Reader) error {
+	file, err := open(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(file, content)
+	return errors.Join(err, file.Chmod(mode), file.Close())
+}
+
 func copyFile(src, dst string, mode fs.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Chmod(mode), out.Close())
+	return writeFile(os.OpenFile, dst, mode, in)
 }
 
 func traceOf(path string) (trace, error) {
