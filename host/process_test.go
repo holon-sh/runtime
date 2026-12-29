@@ -422,9 +422,15 @@ func TestPythonZygoteReloads(t *testing.T) {
 		t.Fatalf("zygote not reused after worker crash: z1=%d now=%d w2=%d w3=%d", z1, zygotePID(), w2, r.pid())
 	}
 
-	hangCtx, hangCancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	hangStarted := filepath.Join(dir, "hang.started")
+	hanging := savePy("v1", "import time\nopen("+strconv.Quote(hangStarted)+", 'w').close()\ntime.sleep(60)\n")
+	hangCtx, hangCancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer hangCancel()
-	if ans := r.ask(hangCtx, runtimecontract.ReloadPath, savePy("v1", "import time; time.sleep(60)")); !strings.Contains(ans, "deadline") {
+	canceled := make(chan string, 1)
+	go func() { canceled <- r.ask(hangCtx, runtimecontract.ReloadPath, hanging) }()
+	r.wait("hanging worker starts", func() bool { return at(hangStarted) != "nothing" })
+	hangCancel()
+	if ans := <-canceled; !strings.Contains(ans, "canceled") {
 		t.Fatalf("canceled reload: %s", ans)
 	}
 	r.poll("second")
