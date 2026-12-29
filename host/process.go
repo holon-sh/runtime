@@ -43,10 +43,23 @@ func (s *supervisor) run(ctx context.Context, commands [][]string, output io.Wri
 		}
 		if err := s.finish(ctx, argv, output, output); err != nil {
 			s.held.torn = s.held.profile == recipe.Deployment || errors.Is(err, errCut)
-			return fmt.Errorf("the install or build failed: %w", err)
+			return fmt.Errorf("%s failed: %w", line(argv), err)
 		}
 	}
 	return nil
+}
+
+// line is argv as one line, to name the command by. An argument of several lines, such as the program that runs a hook,
+// shows as an ellipsis.
+func line(argv []string) string {
+	var words []string
+	for _, word := range argv {
+		if strings.Contains(word, "\n") {
+			word = "..."
+		}
+		words = append(words, word)
+	}
+	return strings.Join(words, " ")
 }
 
 // install runs commands in the project that is there, and notes what they open of it.
@@ -225,35 +238,28 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	return s.unasked(ctx, func(ctx context.Context) error {
 		g, ctx := errgroup.WithContext(ctx)
 		var app, page *child
-		var failErr error
-		var failSaid string
-		var once sync.Once
-		start := func(fn func(context.Context, io.Writer) (*child, error), target **child) {
+		var appErr error
+		var appSaid, pageSaid tail
+		if startApp {
 			g.Go(func() error {
-				var said tail
-				c, err := fn(ctx, &said)
-				if err != nil {
-					once.Do(func() { failErr, failSaid = err, said.String() })
-					return err
-				}
-				*target = c
-				return nil
+				app, appErr = s.spawnApp(ctx, steps.Start, &appSaid)
+				return appErr
 			})
 		}
-		if startApp {
-			start(func(ctx context.Context, w io.Writer) (*child, error) {
-				return s.spawnApp(ctx, steps.Start, w)
-			}, &app)
-		}
 		if startPage {
-			start(func(ctx context.Context, w io.Writer) (*child, error) {
-				return s.spawnPage(ctx, steps.Serve, running.Mount, w)
-			}, &page)
+			g.Go(func() (err error) {
+				page, err = s.spawnPage(ctx, steps.Serve, running.Mount, &pageSaid)
+				return err
+			})
 		}
-		if g.Wait() != nil {
+		if err := g.Wait(); err != nil {
 			stop(app, page)
-			_, _ = io.WriteString(output, failSaid)
-			return failErr
+			said := &pageSaid
+			if err == appErr {
+				said = &appSaid
+			}
+			_, _ = io.WriteString(output, said.String())
+			return err
 		}
 		if app != nil {
 			app.serve(&s.app, running, s.appHandler(&url.URL{Scheme: "http", Host: app.address}))
