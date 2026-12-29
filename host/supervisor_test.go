@@ -484,33 +484,12 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 	})
 }
 
-func startCheckpointRegistry(t *testing.T, refuse func(*http.Request) bool) (arc []byte, cpFile, hookMarker string) {
+func writeCheckpointFile(t *testing.T, registry string) string {
 	t.Helper()
-	hookMarker = filepath.Join(t.TempDir(), "hook-ran")
-	arc, dig := makeArchive(t, map[string]tarEntry{
-		"package.json": {content: `{"name":"restored"}`}, "server.js": {content: "// entry\n"},
-		"version.json":     {content: `{"version":"restored-v1"}`},
-		"hooks/pre-deploy": {content: fmt.Sprintf("#!/bin/sh\ntouch %q\n", hookMarker), mode: 0o755},
-	}, nil)
-	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refuse(r) {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		switch r.URL.Path {
-		case "/v2/holon/upload/u/app/manifests/sess-1":
-			_, _ = fmt.Fprintf(w, `{"layers":[{"digest":%q}],"annotations":{"sh.holon.source.page":"false","sh.holon.source.mount":"/app/"}}`, dig)
-		case "/v2/holon/upload/u/app/blobs/" + dig:
-			_, _ = w.Write(arc)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(reg.Close)
-	cpFile = filepath.Join(t.TempDir(), "checkpoint.json")
-	b, _ := json.Marshal(runtimecontract.CheckpointRecord{Registry: reg.URL, Repository: "holon/upload/u/app", Tag: "sess-1", Token: "ro-tok"})
+	cpFile := filepath.Join(t.TempDir(), "checkpoint.json")
+	b, _ := json.Marshal(runtimecontract.CheckpointRecord{Registry: registry, Repository: "holon/upload/u/app", Tag: "sess-1", Token: "ro-tok"})
 	_ = os.WriteFile(cpFile, b, 0o600)
-	return arc, cpFile, hookMarker
+	return cpFile
 }
 
 func TestPythonEnvAndColdStartRestore(t *testing.T) {
@@ -540,18 +519,50 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		}
 	})
 
-	t.Run("cold-start restore skips hook and never pushes", func(t *testing.T) {
-		installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
-		var pushes atomic.Int32
-		arc, cpFile, hookMarker := startCheckpointRegistry(t, func(r *http.Request) bool {
-			push := r.Method != http.MethodGet && r.Method != http.MethodHead
-			if push {
-				pushes.Add(1)
-			}
-			return push
-		})
+	t.Run("cold-start restore repeats until it works, skips hook and never pushes", func(t *testing.T) {
+		failedOnce := filepath.Join(t.TempDir(), "failed-once")
+		installFakeToolchain(t, map[string]string{"npm": fmt.Sprintf("test -e %[1]q || { touch %[1]q; exit 1; }\n", failedOnce) +
+			fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
+		hookMarker := filepath.Join(t.TempDir(), "hook-ran")
+		arc, dig := makeArchive(t, map[string]tarEntry{
+			"package.json": {content: `{"name":"restored"}`}, "server.js": {content: "// entry\n"},
+			"version.json":     {content: `{"version":"restored-v1"}`},
+			"hooks/pre-deploy": {content: fmt.Sprintf("#!/bin/sh\ntouch %q\n", hookMarker), mode: 0o755},
+		}, nil)
 
-		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile})
+		const failedFetches = 6
+		var pushes, fetches atomic.Int32
+		lastAttempt := make(chan struct{})
+		reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				pushes.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			switch r.URL.Path {
+			case "/v2/holon/upload/u/app/manifests/sess-1":
+				switch n := fetches.Add(1); {
+				case n <= failedFetches:
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				case n == failedFetches+2:
+					close(lastAttempt)
+				}
+				_, _ = fmt.Fprintf(w, `{"layers":[{"digest":%q}],"annotations":{"sh.holon.source.page":"false","sh.holon.source.mount":"/app/"}}`, dig)
+			case "/v2/holon/upload/u/app/blobs/" + dig:
+				_, _ = w.Write(arc)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer reg.Close()
+
+		srv := startSupervisor(t, host.Config{CheckpointFile: writeCheckpointFile(t, reg.URL), RestartDelay: time.Nanosecond})
+		select {
+		case <-lastAttempt:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the restore gave up after %d attempts", fetches.Load())
+		}
 		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != "restored-v1" {
 			t.Fatalf("got %q, want restored-v1", got.Version)
 		}
@@ -566,42 +577,11 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		}
 	})
 
-	t.Run("cold-start restore repeats failed fetches and a failed install without the hook", func(t *testing.T) {
-		failedOnce := filepath.Join(t.TempDir(), "failed-once")
-		installFakeToolchain(t, map[string]string{"npm": fmt.Sprintf("test -e %[1]q || { touch %[1]q; exit 1; }\n", failedOnce) +
-			fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
-		const failedFetches = 6
-		var fetches atomic.Int32
-		lastAttempt := make(chan struct{})
-		_, cpFile, hookMarker := startCheckpointRegistry(t, func(r *http.Request) bool {
-			if !strings.Contains(r.URL.Path, "/manifests/") {
-				return false
-			}
-			n := fetches.Add(1)
-			if n == failedFetches+2 {
-				close(lastAttempt)
-			}
-			return n <= failedFetches
-		})
-
-		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile, RestartDelay: time.Nanosecond})
-		select {
-		case <-lastAttempt:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("the restore gave up after %d attempts", fetches.Load())
-		}
-		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != "restored-v1" {
-			t.Fatalf("got %q, want restored-v1", got.Version)
-		}
-		if _, err := os.Stat(hookMarker); !os.IsNotExist(err) {
-			t.Fatalf("hook ran on a repeated restore: %v", err)
-		}
-	})
-
 	t.Run("sync replaces a cold-start restore that waits to try again", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "n"), false)})
-		arc, cpFile, _ := startCheckpointRegistry(t, func(*http.Request) bool { return true })
-		srv := startSupervisor(t, host.Config{CheckpointFile: cpFile, RestartDelay: time.Hour})
+		reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+		defer reg.Close()
+		srv := startSupervisor(t, host.Config{CheckpointFile: writeCheckpointFile(t, reg.URL), RestartDelay: time.Hour})
 		resp, err := http.Get(srv.URL + "/")
 		if err != nil {
 			t.Fatal(err)
@@ -610,8 +590,15 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
 			t.Fatalf("between attempts: %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
 		}
+		arc, _ := makeArchive(t, map[string]tarEntry{
+			"package.json": {content: `{"name":"synced"}`}, "server.js": {content: "// entry\n"},
+			"version.json": {content: `{"version":"synced-v1"}`},
+		}, nil)
 		if code, reply := postSync(t, srv.URL, "", arc); code != http.StatusOK {
 			t.Fatalf("sync between attempts: %d %+v", code, reply)
+		}
+		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != "synced-v1" {
+			t.Fatalf("got %q, want synced-v1", got.Version)
 		}
 	})
 }

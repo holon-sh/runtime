@@ -400,41 +400,40 @@ func (s *Supervisor) untilSync(timeout time.Duration) (context.Context, func()) 
 }
 
 func (s *Supervisor) runBootRestore() {
-	for restarts := 0; !s.restoreCheckpoint(s.restartDelay(restarts)); restarts++ {
+	for restarts := 0; ; restarts++ {
+		err := s.restoreCheckpoint(s.restartDelay(restarts))
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
 		s.setBusy(false, true)
 	}
 }
 
-func (s *Supervisor) restoreCheckpoint(delay time.Duration) (settled bool) {
-	restoreCtx, done := s.untilSync(delay + restoreTimeout)
+func (s *Supervisor) restoreCheckpoint(delay time.Duration) error {
+	ctx, done := s.untilSync(delay + restoreTimeout)
 	defer done()
 	select {
-	case <-restoreCtx.Done():
-		return true
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(delay):
 	}
 	s.setBusy(true, false)
 	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "boot restore: %v\n", err)
-		return true
+		return err
 	}
 	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
-	meta, page, mount, found, err := fetchCheckpoint(restoreCtx, s.httpClient, rec, stagedDir)
+	meta, page, mount, found, err := fetchCheckpoint(ctx, s.httpClient, rec, stagedDir)
 	if err != nil || !found {
 		_ = removeTree(stagedDir)
-		if err != nil && !errors.Is(restoreCtx.Err(), context.Canceled) && s.ctx.Err() == nil {
-			_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
-			return false
-		}
-		return true
+		return cmp.Or(ctx.Err(), err)
 	}
 	// Never re-run pre-deploy hooks on pod restart.
-	if out := s.applySync(restoreCtx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK && !errors.Is(restoreCtx.Err(), context.Canceled) && s.ctx.Err() == nil {
-		_, _ = fmt.Fprintf(os.Stderr, "boot restore apply failed (%d): %s\n", out.status, out.reply.Error)
-		return false
+	if out := s.applySync(ctx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK {
+		return cmp.Or(ctx.Err(), fmt.Errorf("apply (%d): %s", out.status, out.reply.Error))
 	}
-	return true
+	return nil
 }
 
 func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
