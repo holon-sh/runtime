@@ -93,31 +93,33 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 		}
 		if cur, claimed = b.current(); !claimed {
 			defer func() { <-b.claiming }()
-		} else {
-			<-b.claiming
+			if incoming == nil {
+				return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
+			}
+			if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
+				return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
+			}
+			return incoming.Overlay, b.commit(*incoming, verify)
 		}
+		<-b.claiming
 	}
-	switch {
-	case !claimed && incoming == nil:
-		return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
-	case !claimed && *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry:
-		return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
-	case claimed && incoming == nil:
+	if incoming == nil {
 		return cur.Overlay, verify(cur.Overlay)
-	case claimed && !cur.SameBinding(*incoming):
+	}
+	if !cur.SameBinding(*incoming) {
 		return place, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	}
-	if err := verify(incoming.Overlay); err != nil {
-		return place, err
+	return incoming.Overlay, b.commit(*incoming, verify)
+}
+
+func (b *standby) commit(claim runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
+	if err := verify(claim.Overlay); err != nil {
+		return err
 	}
 	b.mu.Lock()
-	if !claimed {
-		b.latched = *incoming
-	} else {
-		b.latched.Overlay.Token = incoming.Overlay.Token
-	}
+	b.latched = claim
 	b.mu.Unlock()
-	return incoming.Overlay, nil
+	return nil
 }
 
 func parseClaimHeader(header http.Header) (*runtimecontract.OverlayClaim, error) {
