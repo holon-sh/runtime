@@ -11,6 +11,15 @@ ADD --checksum=sha256:7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae4
 RUN unzip -q /fnm-$TARGETARCH.zip -d /out && chmod 0755 /out/fnm
 # The standard library, compiled as for a Go app. Of the flags of that build, only -trimpath matters to the compiler.
 RUN GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go install -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH std
+ARG SDK_GO_VERSION=v0.0.1-dev.32
+RUN mkdir -p /tmp/warm /out/go/mod /out/go/build \
+ && printf 'module warm\ngo 1.27.0\n' > /tmp/warm/go.mod \
+ && (cd /tmp/warm \
+     && GOMODCACHE=/out/go/mod GOCACHE=/tmp/warm-cache GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go get github.com/holon-sh/sdk-go@$SDK_GO_VERSION \
+     && GOMODCACHE=/out/go/mod GOCACHE=/out/go/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go build -buildvcs=false -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files) \
+ && find /out/go/mod/cache/download -type f ! \( -name '*.info' -o -name '*.mod' -o -name '*.ziphash' \) -delete \
+ && rm -rf /tmp/warm /tmp/warm-cache /out/go/mod/cache/download/sumdb /out/go/build/trim.txt \
+ && chmod -R a+rX /out/go
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -50,6 +59,7 @@ COPY --from=build /out/pkg /usr/local/go/pkg
 COPY --from=uv /uv /uvx /usr/local/bin/
 COPY --from=build /out/fnm /usr/local/bin/
 RUN npm install -g pnpm@10.34.9 && rm -rf /tmp/node-compile-cache /tmp/.npm
+COPY --from=build /out/go /opt/holon/go
 RUN node=/opt/holon/seed/.toolchain/node && version=node-versions/$(node --version)/installation \
  && mkdir -p $node/$version $node/aliases && ln -s /usr/local/bin $node/$version/bin && ln -s ../$version $node/aliases/default
 ENV HOLON_RELOAD_DIR=/app/source HOLON_SOURCE_SEED=/opt/holon/seed HOLON_BASE_IMAGE=$RUNTIME_IMAGE \
@@ -64,6 +74,13 @@ RUN --mount=type=tmpfs,target=/app cp -a $HOLON_SOURCE_SEED $HOLON_RELOAD_DIR &&
  && test "$(command -v node)" = $FNM_MULTISHELL_PATH/bin/node && test "$(command -v go)" = /usr/local/go/bin/go \
  && test "$(go list -trimpath -f '{{.Stale}}' std | sort -u)" = false
 COPY --from=build /out/holon-mcp-runtime /
+ENV HOLON_GO_MOD_SEED=/opt/holon/go/mod GOCACHEPROG="/holon-mcp-runtime go-cache /opt/holon/go/build"
+RUN --mount=type=tmpfs,target=/app \
+    ver=$(basename /opt/holon/go/mod/github.com/holon-sh/sdk-go@* | cut -d@ -f2) \
+ && mkdir -p /app/check && printf 'module check\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$ver" > /app/check/go.mod \
+ && cd /app/check \
+ && if ! GOMODCACHE=$HOLON_GO_MOD_SEED GOPROXY=off GOSUMDB=off go build -v -mod=mod -buildvcs=false -trimpath github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files >/app/check.out 2>&1 \
+    || grep -qv '^go: ' /app/check.out; then cat /app/check.out >&2; exit 1; fi
 USER 10001:10001
 # tini is the pod's init: it reaps what an app or an install leaves behind when its process group is killed.
 ENTRYPOINT ["tini", "--", "/holon-mcp-runtime"]
