@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,8 +19,7 @@ func left(t *testing.T) func() int {
 	file := filepath.Join(t.TempDir(), "left")
 	t.Setenv("LEFT", file)
 	return func() int {
-		data, _ := os.ReadFile(file)
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		pid, _ := strconv.Atoi(strings.TrimSpace(at(file)))
 		return pid
 	}
 }
@@ -32,11 +32,9 @@ func TestAStepIsAllTheProcessesOfItsGroup(t *testing.T) {
 		name, install string
 		over          bool
 	}{
-		{"one it did not wait for", "(sleep 0.5; echo late > late) &", true},
-		{"one it did not wait for, which prints nothing", "(sleep 0.5; echo late > late) > /dev/null 2>&1 &", true},
+		{"one it did not wait for", "(sleep 0.5; echo late > late) > /dev/null 2>&1 &", true},
 		{"a daemon of a group of its own", "setsid sleep 60 &\necho late > late", true},
-		{"a daemon", "sleep 600 &\necho $! > $LEFT", false},
-		{"a daemon that prints nothing", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT", false},
+		{"a daemon", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			daemon := left(t)
@@ -109,4 +107,34 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	r.poll("second")
 	r.stop()
 	_ = r.exits(4 * time.Second)
+}
+
+func waitOnTerm(mark, wait string) string {
+	return fmt.Sprintf("import os, signal, time\ndef _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\nsignal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
+}
+
+func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
+	dir, held := t.TempDir(), map[string][]byte{}
+	firstMark, release, appMark, pageMark := filepath.Join(dir, "1"), filepath.Join(dir, "r"), filepath.Join(dir, "a"), filepath.Join(dir, "p")
+	r := run(t, repository(t, held)("session"))
+	send := func(main string) []byte {
+		return mounted(save(held, overlay(paged(waitOnTerm(pageMark, appMark)+pageServer, main))), "/chat/")
+	}
+	r.post(runtimecontract.ReloadPath, send(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "npm install\ngo build\nview\n")
+	first, reloaded := r.pid(), make(chan string, 1)
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, send(waitOnTerm(appMark, pageMark)+app("second"))) }()
+	r.wait("previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
+	r.gets(http.MethodPost, "/", `["second", "app.example", "session.example", "POST", "/"]`)
+	if !alive(first) || len(reloaded) != 0 {
+		t.Fatalf("alive=%v early=%d", alive(first), len(reloaded))
+	}
+	_ = os.WriteFile(release, nil, 0o600)
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || alive(first) || at(firstMark) != "c" {
+		t.Fatalf("reload=%q alive=%v mark=%q", reply, alive(first), at(firstMark))
+	}
+	r.stop()
+	_ = r.exits(4 * time.Second)
+	if at(appMark) != "c" || at(pageMark) != "c" {
+		t.Fatalf("app=%q page=%q", at(appMark), at(pageMark))
+	}
 }

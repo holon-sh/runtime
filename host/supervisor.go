@@ -158,9 +158,8 @@ func Run(ctx context.Context) error {
 }
 
 // stop leaves no child running.
-func (s *supervisor) stop() {
-	s.app.Swap(nil).stop()
-	s.page.Swap(nil).stop()
+func (s *supervisor) stop(extra ...*child) {
+	stop(append(extra, s.app.Swap(nil), s.page.Swap(nil))...)
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -284,21 +283,28 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	case app != nil && app.running == asked.reload && s.front() != nil:
 		runs = true
 	default:
-		pushed := make(chan error, 1)
-		go func() { pushed <- asked.push(ctx, repository) }()
+		var pushErr error
+		var pushing sync.WaitGroup
+		if asked.overlay != nil {
+			pushing.Go(func() {
+				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				pushErr = repository.Blobs().Push(ctx, asked.next.overlay, bytes.NewReader(asked.overlay))
+			})
+		}
 		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
 			break
 		}
 		runs = true
 		// The app runs, whether or not who asked for it is still there.
+		pushing.Wait()
 		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := <-pushed
-		if err == nil {
-			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
+		if pushErr == nil {
+			pushErr = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
 		}
-		if err != nil {
-			a.err, runs = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}, false
-			s.app.Swap(nil).stop()
+		if pushErr != nil {
+			a.err, runs = fault{fmt.Errorf("record the save: %w", pushErr), http.StatusBadGateway}, false
+			stop(s.app.Swap(nil))
 		}
 		cancel()
 	}
@@ -310,36 +316,29 @@ func (s *supervisor) do(ctx context.Context, asked *job) (runs bool, err error) 
 	return runs, err
 }
 
-// push gives the registry the overlay that the request brought, if any.
-func (j *job) push(ctx context.Context, repository *remote.Repository) error {
-	if j.overlay == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return repository.Blobs().Push(ctx, j.next.overlay, bytes.NewReader(j.overlay))
-}
-
 func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
+	mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
+	switch {
+	case r.Method != http.MethodPost:
 		find := s.app.Load
-		mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
 		if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			find = s.front
 		}
-		if !mcp || r.Method != http.MethodPost || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
-			s.forward(w, r, find)
+		s.forward(w, r, find)
+	case r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath:
+		if !mcp || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
+			s.forward(w, r, s.app.Load)
 		}
-		return
+	default:
+		a := s.ask(r)
+		if a.err != nil {
+			a.reply.Error = a.err.Error()
+		}
+		data, _ := json.Marshal(a.reply)
+		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+		w.WriteHeader(status(a.err))
+		_, _ = w.Write(data)
 	}
-	a := s.ask(r)
-	if a.err != nil {
-		a.reply.Error = a.err.Error()
-	}
-	data, _ := json.Marshal(a.reply)
-	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.WriteHeader(status(a.err))
-	_, _ = w.Write(data)
 }
 
 // front returns the running child that serves the page.
@@ -445,7 +444,8 @@ func (s *supervisor) ask(r *http.Request) answer {
 // only where asked, which the pod's own return never does.
 func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, asked, &output)
+	old, err := s.prepare(ctx, next, asked, &output)
+	defer stop(old)
 	asked.Hook = false
 	if err == nil {
 		reply.Output = output.String()
@@ -458,7 +458,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		})
 	}
 	if err != nil {
-		s.app.Swap(nil).stop()
+		stop(s.app.Swap(nil))
 		reply.Output = output.String()
 	}
 	return err
@@ -468,15 +468,17 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 // an image and runs a command there. It leaves no app.
 func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
 	var output tail
-	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
-	if err == nil && asked.Freeze != nil {
-		err = s.run(ctx, next.steps.Prune, &output)
-	}
+	old, err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
+	stop(old)
 	if err != nil {
 		reply.Output = output.String()
 		return err
 	}
 	if asked.Freeze != nil {
+		if err := s.run(ctx, next.steps.Prune, &output); err != nil {
+			reply.Output = output.String()
+			return err
+		}
 		image, err := s.freeze(ctx, repository, base, next, asked)
 		if err != nil {
 			return fault{fmt.Errorf("freeze the app: %w", err), http.StatusBadGateway}
@@ -487,14 +489,13 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 		var stdout bytes.Buffer
 		var stderr tail
 		err := s.finish(ctx, asked.Run, &stdout, &stderr)
-		failed, exited := errors.AsType[*exec.ExitError](err)
-		if err != nil && !exited {
+		if failed, exited := errors.AsType[*exec.ExitError](err); exited {
+			reply.Ran = &runtimecontract.Ran{ExitCode: failed.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
+		} else if err != nil {
 			s.held.torn = true
 			return fmt.Errorf("the run command: %w", err)
-		}
-		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
-		if exited {
-			reply.Ran.ExitCode = failed.ExitCode()
+		} else {
+			reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
 		}
 	}
 	return nil
@@ -509,7 +510,7 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 //
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
-func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) error {
+func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) (old *child, err error) {
 	project, generated := split(next.entries)
 	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
 	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
@@ -518,8 +519,12 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	// A build that resumes finds no child running, since what it goes on from is a build too.
 	if due {
 		s.stop()
-	} else if asked.Hook || !s.paged.Load() || app == nil || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		s.app.Swap(nil).stop()
+	} else if asked.Hook {
+		stop(s.app.Swap(nil))
+	} else if app != nil && (!s.paged.Load() || app.running.Mount != asked.Mount || !changes.within(next.steps.Page)) {
+		old = app
+		s.app.Store(nil)
+		old.cancel()
 	}
 	if !fresh && !resumed {
 		entries := next.entries
@@ -528,14 +533,14 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			s.stop()
+			s.stop(old)
 			fresh, due = true, true
 		}
 	}
 	if fresh {
 		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
 			s.held.torn = true
-			return fmt.Errorf("%w: %w", errUnusable, err)
+			return old, fmt.Errorf("%w: %w", errUnusable, err)
 		}
 	}
 	if due {
@@ -547,7 +552,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 			}
 		}
 		if err := s.install(ctx, next.steps.Install, output); err != nil {
-			return err
+			return old, err
 		}
 		s.held.installed = fmt.Sprint(next.steps.Install)
 		if next.profile == recipe.Deployment {
@@ -557,16 +562,16 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if due || resumed {
 		if err := s.bring(next.dir, generated, true); err != nil {
 			s.held.torn = true
-			return fmt.Errorf("add what the CLI generated: %w", err)
+			return old, fmt.Errorf("add what the CLI generated: %w", err)
 		}
 	}
 	s.held.entries = next.entries
 	_ = remove(next.dir)
 	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
-		return err
+		return old, err
 	}
 	if s.app.Load() != nil {
-		return nil
+		return old, nil
 	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
@@ -576,7 +581,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	return s.run(ctx, after, output)
+	return old, s.run(ctx, after, output)
 }
 
 // where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads

@@ -87,15 +87,14 @@ func (s *supervisor) finish(ctx context.Context, argv []string, stdout, stderr i
 	command := s.command(ctx, argv)
 	passed, err := start(command, stdout, stderr)
 	if err != nil {
+		passed()
 		return err
 	}
 	err = command.Wait()
 	patience := time.Now().Add(stepGrace)
 	for left := remains(command.Process.Pid); left != ""; left = remains(command.Process.Pid) {
-		if time.Now().After(patience) {
+		if ctx.Err() != nil || time.Now().After(patience) {
 			err = fmt.Errorf("%w: it left %s running, which had not ended %s later", errCut, left, stepGrace)
-		}
-		if ctx.Err() != nil || errors.Is(err, errCut) {
 			_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -216,12 +215,11 @@ type child struct {
 	done    chan struct{}
 }
 
+var discardLog = log.New(io.Discard, "", 0)
+
 // launch starts the app and waits until it accepts connections.
 func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, argv []string, output io.Writer) error {
-	app, err := s.spawn("application", argv, output)
-	if err == nil {
-		err = app.accepts(ctx, "tcp", app.address)
-	}
+	app, err := s.spawn(ctx, "application", argv, output)
 	if err != nil {
 		return err
 	}
@@ -233,7 +231,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
 			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
 		},
-		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
+		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: discardLog,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
@@ -241,9 +239,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	return nil
 }
 
-// spawn starts argv in the source directory, with a loopback HOST and PORT of its own. What it prints goes to the pod's
-// log, and to output for whoever asked for it.
-func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...string) (*child, error) {
+func (s *supervisor) spawn(ctx context.Context, name string, argv []string, output io.Writer, env ...string) (*child, error) {
 	address, err := loopbackAddress()
 	if err != nil {
 		return nil, err
@@ -265,16 +261,18 @@ func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...
 		passed()
 		close(c.done)
 	}()
+	if err := c.accepts(ctx, "tcp", address); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
 // accepts waits until the child accepts connections at address, and stops one that does not.
 func (c *child) accepts(ctx context.Context, network, address string) error {
-	err := dial(ctx, network, address, c.done)
-	if err == nil {
+	if dial(ctx, network, address, c.done) == nil {
 		return nil
 	}
-	c.stop()
+	stop(c)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -310,10 +308,15 @@ func dial(ctx context.Context, network, address string, done <-chan struct{}) er
 	}
 }
 
-// stop asks the child's process group to end, kills what remains of it after five seconds, and waits for the child.
-func (c *child) stop() {
-	if c != nil {
-		c.cancel()
+func stop(children ...*child) {
+	var live []*child
+	for _, c := range children {
+		if c != nil {
+			c.cancel()
+			live = append(live, c)
+		}
+	}
+	for _, c := range live {
 		<-c.done
 	}
 }
