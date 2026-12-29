@@ -421,6 +421,7 @@ func TestSavesOverDifferentBases(t *testing.T) {
 		writer, err = os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 		return err == nil
 	})
+	defer func() { _ = writer.Close() }()
 	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("two", "third")) }()
 	r.post(runtimecontract.ReloadPath, over(save(held, overlay(map[string]string{".toolchain/mine": ""})), bases["two"]), http.StatusBadRequest, "")
 	_, _ = writer.WriteString("text")
