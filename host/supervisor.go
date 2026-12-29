@@ -462,21 +462,22 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
 	}
 
-	var pyEnvDir, nodeTargetDir string
+	var pyTargetDir, nodeTargetDir string
 	if len(pyInstall) > 0 {
-		pyEnvDir = filepath.Join(s.dir("envs"), "py-"+pyKey)
+		pyTargetDir = filepath.Join(s.dir("envs"), "py-"+pyKey)
 	}
 	if len(nodeInstall) > 0 {
 		nodeTargetDir = filepath.Join(s.dir("envs"), "node-"+nodeKey)
 	}
-	s.retainEnvs(pyEnvDir, nodeTargetDir)
+	s.retainEnvs(pyTargetDir, nodeTargetDir)
 	committedEnvs := false
 	defer func() {
 		if !committedEnvs {
-			s.releaseAndPruneEnvs(pyEnvDir, nodeTargetDir)
+			s.releaseAndPruneEnvs(pyTargetDir, nodeTargetDir)
 		}
 	}()
 
+	var pyEnvDir string
 	var nEnv nodeEnv
 	if len(pyInstall) > 0 {
 		if pyEnvDir, err = ensurePython(stepCtx, s.dir("envs"), pyKey, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
