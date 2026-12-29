@@ -422,7 +422,7 @@ func TestSavesOverDifferentBases(t *testing.T) {
 		return err == nil
 	})
 	go func() { replies <- r.ask(t.Context(), runtimecontract.ReloadPath, saves("two", "third")) }()
-	r.wait("the second save to stage over the other base", func() bool { return len(r.staged()) == 4 })
+	r.post(runtimecontract.ReloadPath, over(save(held, overlay(map[string]string{".toolchain/mine": ""})), bases["two"]), http.StatusBadRequest, "")
 	_, _ = writer.WriteString("text")
 	_ = writer.Close()
 	for range 2 {
