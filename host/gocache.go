@@ -33,12 +33,11 @@ func seedTree(src, dst, linkSuffix string) bool {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(src, path)
-		target := filepath.Join(dst, rel)
+		target := filepath.Join(dst, path[len(src):])
 		switch {
 		case entry.IsDir():
 			return os.MkdirAll(target, 0o755)
-		case linkSuffix != "" && strings.HasSuffix(rel, linkSuffix):
+		case linkSuffix != "" && strings.HasSuffix(path, linkSuffix):
 			_ = os.Symlink(path, target)
 		default:
 			if _, err := os.Lstat(target); err != nil {
