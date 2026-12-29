@@ -122,7 +122,7 @@ func (s *supervisor) reloadZygote(ctx context.Context, entry string, output io.W
 	}
 	if err := json.UnmarshalRead(response.Body, &reply); err == nil {
 		if response.StatusCode == http.StatusOK && reply.PID > 0 && reply.Port > 0 {
-			return watchWorker(reply.PID, net.JoinHostPort(cmp.Or(reply.Host, "127.0.0.1"), strconv.Itoa(reply.Port))), nil
+			return watchWorker(reply.PID, net.JoinHostPort(cmp.Or(reply.Host, "127.0.0.1"), strconv.Itoa(reply.Port)))
 		}
 		if response.StatusCode == http.StatusInternalServerError {
 			time.Sleep(20 * time.Millisecond)
@@ -133,14 +133,13 @@ func (s *supervisor) reloadZygote(ctx context.Context, entry string, output io.W
 	return nil, fmt.Errorf("application exited before ready: %s", response.Status)
 }
 
-func watchWorker(pid int, address string) *child {
-	done := make(chan struct{})
+func watchWorker(pid int, address string) (*child, error) {
 	fd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		close(done)
-		return &child{name: "application", address: address, exited: "exited", cancel: func() {}, done: done}
+		return nil, fmt.Errorf("application exited before ready: %w", err)
 	}
+	done := make(chan struct{})
 	f := os.NewFile(uintptr(fd), "pidfd")
 	alive, cancel := context.WithCancel(context.Background())
 	c := &child{name: "application", address: address, exited: "exited", cancel: cancel, done: done}
@@ -166,5 +165,5 @@ func watchWorker(pid int, address string) *child {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		close(done)
 	}()
-	return c
+	return c, nil
 }

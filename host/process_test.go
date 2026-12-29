@@ -281,6 +281,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
         host, port = req.get("host") or "127.0.0.1", req.get("port") or 0
+        if "# gone" in open(req["entry"]).read():
+            dead = os.fork()
+            if dead == 0: os._exit(0)
+            while True:
+                try: os.kill(dead, 0)
+                except ProcessLookupError: break
+                time.sleep(0.005)
+            self.reply(200, {"pid": dead, "host": host, "port": 1})
+            return
         if port == 0:
             with socket.socket() as s:
                 s.bind((host, 0))
@@ -389,6 +398,14 @@ func TestPythonZygoteReloads(t *testing.T) {
 	r.poll("second")
 	if zygotePID() != z1 || !alive(z1) {
 		t.Fatalf("zygote was not reused across failed reload and restore: z1=%d alive=%v now=%d", z1, alive(z1), zygotePID())
+	}
+
+	if gone := r.post(runtimecontract.ReloadPath, savePy("v1", "# gone\n"), http.StatusInternalServerError, ""); !strings.Contains(gone.Error, "application exited before ready") {
+		t.Fatalf("untrackable worker reply %+v", gone)
+	}
+	r.poll("second")
+	if zygotePID() != z1 || !alive(z1) {
+		t.Fatalf("zygote not reused after untrackable worker: z1=%d alive=%v now=%d", z1, alive(z1), zygotePID())
 	}
 
 	w2 = r.pid()
