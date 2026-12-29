@@ -146,7 +146,7 @@ type actorState struct {
 	nodeNeedsLocal                   bool
 	pageFlag, servesPage             bool
 	app, page                        *Service
-	startApp                         func(context.Context) (*Service, error)
+	startApp                         func(context.Context, *outputTail) (*Service, error)
 	genDir                           string
 }
 
@@ -272,7 +272,7 @@ func (s *Supervisor) Close() {
 			if s.restoreCancel != nil {
 				s.restoreCancel()
 			}
-			next.App, next.Page, s.actorBusy = nil, nil, false
+			next.App, next.Page, next.Restarting, s.actorBusy = nil, nil, false, false
 			return true
 		})
 		<-s.actorDone
@@ -319,14 +319,16 @@ func (s *Supervisor) runActor() {
 			if restarts < restartLimit {
 				restart = time.After(s.cfg.RestartDelay * time.Duration(1<<restarts>>1))
 			}
-			s.setBusy(restarts == 0, restart != nil)
+			s.setBusy(restarts == 0, restart != nil && restarts > 0)
 		case <-restart:
 			restart = nil
 			s.setBusy(true, false)
 			err := s.restartApp()
 			if errors.Is(err, context.Canceled) {
 				// The sync it gave way to may yet be refused.
-				restart = time.After(20 * time.Millisecond)
+				if s.ctx.Err() == nil {
+					restart = time.After(20 * time.Millisecond)
+				}
 				continue
 			}
 			if err != nil {
@@ -337,7 +339,7 @@ func (s *Supervisor) runActor() {
 			restarts++
 			exited = s.settle()
 		case <-healthy:
-			if s.actor.app != nil && s.actor.app.Alive() {
+			if s.actor.app.Alive() {
 				restarts = 0
 			}
 		case <-s.ctx.Done():
@@ -356,7 +358,7 @@ func (s *Supervisor) setBusy(busy, restarting bool) {
 // settle ends the actor's turn and returns what closes when the app exits. If it already has, requests go on waiting.
 func (s *Supervisor) settle() <-chan struct{} {
 	app := s.actor.app
-	s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = app != nil && !app.Alive(); return false })
+	s.setBusy(app != nil && !app.Alive(), false)
 	if app == nil {
 		return nil
 	}
@@ -370,7 +372,7 @@ func (s *Supervisor) restartApp() error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	app, err := s.actor.startApp(ctx)
+	app, err := s.actor.startApp(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -669,7 +671,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 	if flags.hook && len(rec.Hook) > 0 {
 		oldApp, oldGen := s.actor.app, s.actor.genDir
-		s.actor.app, s.actor.genDir = nil, ""
+		s.actor.app, s.actor.genDir, s.actor.startApp = nil, "", nil
 		s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
 		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
 		_ = removeTree(oldGen)
@@ -678,10 +680,10 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 
-	startApp := func(ctx context.Context) (*Service, error) {
-		return s.startApp(ctx, genDir, nEnv.dir, rec.Start, genEnv, &output)
+	startApp := func(ctx context.Context, out *outputTail) (*Service, error) {
+		return s.startApp(ctx, genDir, nEnv.dir, rec.Start, genEnv, out)
 	}
-	newApp, err = startApp(stepCtx)
+	newApp, err = startApp(stepCtx, &output)
 	if err != nil {
 		return stepFailure(meta.Digest, err, output.String())
 	}
@@ -813,9 +815,11 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	host, port, _ := net.SplitHostPort(addr)
 	fullEnv := setEnvMap(env, map[string]string{"HOST": host, "PORT": port, "PWD": workDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, nil)
 
-	var startBuf outputTail
-	outCap := newDetachWriter(&startBuf, os.Stdout)
-	errCap := newDetachWriter(&startBuf, os.Stderr)
+	var startBuf *outputTail
+	if output != nil {
+		startBuf = new(outputTail)
+	}
+	outCap, errCap := newDetachWriter(startBuf, os.Stdout), newDetachWriter(startBuf, os.Stderr)
 	proc, err := startChild(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace)
 	if err != nil {
 		return nil, "", err
@@ -828,7 +832,9 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	errCap.cap.Store(nil)
 	if readyErr != nil {
 		proc.Stop()
-		_, _ = io.WriteString(output, startBuf.String())
+		if startBuf != nil {
+			_, _ = io.WriteString(output, startBuf.String())
+		}
 		return nil, "", fmt.Errorf("exited before ready: %w", readyErr)
 	}
 	return proc, addr, nil

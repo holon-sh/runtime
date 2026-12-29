@@ -155,6 +155,7 @@ const web = http.createServer((req, res) => {
     return;
   }
   const until = new URL(req.url, "http://page").searchParams.get("until");
+  if (until) fs.writeFileSync(until + ".in", "");
   const missing = () => until && !fs.existsSync(until) ? setTimeout(missing, 10) : (res.writeHead(404), res.end());
   missing();
 });
@@ -557,18 +558,17 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 	})
 }
 
-// restartingApp is an app under a supervisor. It notes each start in dir, where a file named hang or fail makes a start
-// hang or fail.
 type restartingApp struct {
 	*testing.T
-	url, dir string
+	srv        *httptest.Server
+	dir, query string
 }
 
-func startRestartingApp(t *testing.T, delay, reset time.Duration) restartingApp {
+func newRestartingApp(t *testing.T, delay, reset time.Duration, query string) restartingApp {
 	t.Helper()
-	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
-printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
-	return restartingApp{t, startSupervisor(t, host.Config{RestartDelay: delay, RestartReset: reset}).URL, t.TempDir()}
+	srv := startSupervisor(t, host.Config{RestartDelay: delay, RestartReset: reset})
+	srv.Client().Timeout = 10 * time.Second
+	return restartingApp{t, srv, t.TempDir(), query}
 }
 
 func (a restartingApp) save(version, script string, want int) {
@@ -587,7 +587,7 @@ start();
 		"server.js":      {content: server},
 		"ui/ui.txt":      {content: version},
 	}, nil)
-	if code, reply := postSync(a.T, a.url, "page=1&mount=/app/", archive); code != want {
+	if code, reply := postSync(a.T, a.srv.URL, a.query, archive); code != want {
 		a.Fatalf("save %s: %d %+v, want %d", version, code, reply, want)
 	}
 }
@@ -600,16 +600,14 @@ func (a restartingApp) set(name string) {
 }
 
 func (a restartingApp) clear(name string) { _ = os.Remove(filepath.Join(a.dir, name)) }
+func (a restartingApp) starts() int       { return len(mustRead(filepath.Join(a.dir, "starts"))) }
 
-func (a restartingApp) starts() int { return len(mustRead(filepath.Join(a.dir, "starts"))) }
-
-// get returns the status, the Retry-After header and the body of the app's reply.
 func (a restartingApp) get(path string) string {
-	req, err := http.NewRequestWithContext(a.Context(), http.MethodGet, a.url+path, nil)
+	req, err := http.NewRequestWithContext(a.Context(), http.MethodGet, a.srv.URL+path, nil)
 	if err != nil {
 		return err.Error()
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := a.srv.Client().Do(req)
 	if err != nil {
 		return err.Error()
 	}
@@ -628,7 +626,6 @@ func (a restartingApp) eventually(what string, met func() bool) {
 	a.Fatalf("%s: %d starts, reply %s", what, a.starts(), a.get("/"))
 }
 
-// serves returns the reply of a process of version other than the one that sent previous. No request may get a 503 first.
 func (a restartingApp) serves(version, previous string) (reply string) {
 	a.Helper()
 	a.eventually(version+" serves", func() bool {
@@ -661,26 +658,28 @@ func (a restartingApp) hangRestart(serving string) {
 
 func TestAppRestartsAfterExit(t *testing.T) {
 	const restarting, down = `503 "1" Application restarting`, `503 "" Not running until the next save`
+	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
+printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 
 	t.Run("requests wait for a restart, and a sync cuts short a hanging one or its backoff", func(t *testing.T) {
-		a := startRestartingApp(t, time.Minute, time.Minute)
+		a := newRestartingApp(t, time.Minute, time.Minute, "page=1&mount=/app/")
 		if reply := a.get("/"); reply != down {
 			t.Fatalf("before the first save: %s", reply)
 		}
 		a.save("v1", "", http.StatusOK)
 		first := a.serves("v1", "")
 
-		// One request is with the page server when the app exits, and one comes during the restart.
+		gone := filepath.Join(a.dir, "gone")
 		waited := make(chan string, 2)
-		go func() { waited <- a.get("/?until=" + filepath.Join(a.dir, "gone")) }()
-		time.Sleep(100 * time.Millisecond)
+		go func() { waited <- a.get("/?until=" + gone) }()
+		a.eventually("request at page server", func() bool { _, err := os.Stat(gone + ".in"); return err == nil })
 		a.hangRestart(first)
 		a.set("gone")
 		go func() { waited <- a.get("/") }()
 		select {
 		case reply := <-waited:
 			t.Fatalf("a request did not wait for the restart: %s", reply)
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(40 * time.Millisecond):
 		}
 		a.clear("hang")
 		restarted := <-waited
@@ -688,26 +687,23 @@ func TestAppRestartsAfterExit(t *testing.T) {
 			t.Fatalf("the requests that waited got %s and %s", restarted, other)
 		}
 
-		// The second exit in a row waits a minute, which a save does not.
 		a.kill(restarted)
 		a.eventually("the restart is scheduled", func() bool { return a.get("/") == restarting })
 		a.save("v2", "", http.StatusOK)
 		second := a.serves("v2", "")
 
-		// A save that fails during a restart leaves the page as it was, and the app starts again.
 		a.hangRestart(second)
 		a.save("v3", "process.exit(2);", http.StatusUnprocessableEntity)
 		a.clear("hang")
 		third := a.serves("v2", second)
-		if page := mustGETText(t, a.url+"/ui.txt"); page != "v2" {
+		if page := a.get("/ui.txt"); page != `200 "" v2` {
 			t.Fatalf("the page is %q after a failed save", page)
 		}
 
-		// The app also starts again after a save that is refused before it is applied.
 		a.save("v4", "", http.StatusOK)
 		fourth := a.serves("v4", third)
 		a.hangRestart(fourth)
-		if code, _ := postSync(t, a.url, "", []byte("not an archive")); code != http.StatusBadRequest {
+		if code, _ := postSync(t, a.srv.URL, "", []byte("not an archive")); code != http.StatusBadRequest {
 			t.Fatalf("the refused save got %d", code)
 		}
 		a.clear("hang")
@@ -715,14 +711,14 @@ func TestAppRestartsAfterExit(t *testing.T) {
 	})
 
 	t.Run("staying up resets the backoff", func(t *testing.T) {
-		a := startRestartingApp(t, time.Minute, 50*time.Millisecond)
+		a := newRestartingApp(t, time.Minute, 40*time.Millisecond, "")
 		a.save("v1", "", http.StatusOK)
 		serving := a.serves("v1", "")
-		for range 2 {
-			a.kill(serving)
-			serving = a.serves("v1", serving)
-			time.Sleep(500 * time.Millisecond)
-		}
+		a.kill(serving)
+		serving = a.serves("v1", serving)
+		time.Sleep(140 * time.Millisecond)
+		a.kill(serving)
+		a.serves("v1", serving)
 	})
 
 	for name, script := range map[string]string{
@@ -730,7 +726,7 @@ func TestAppRestartsAfterExit(t *testing.T) {
 		"exits before it runs": "",
 	} {
 		t.Run("an app that "+name+" stays down after five restarts until a save", func(t *testing.T) {
-			a := startRestartingApp(t, 10*time.Millisecond, time.Minute)
+			a := newRestartingApp(t, 5*time.Millisecond, time.Minute, "")
 			a.save("v1", script, http.StatusOK)
 			if script == "" {
 				serving := a.serves("v1", "")
@@ -738,7 +734,7 @@ func TestAppRestartsAfterExit(t *testing.T) {
 				a.kill(serving)
 			}
 			a.eventually("the app is down", func() bool { return a.get("/") == down })
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 			if starts := a.starts(); starts != 6 {
 				t.Fatalf("%d starts, want the first and five restarts", starts)
 			}
