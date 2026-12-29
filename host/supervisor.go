@@ -158,8 +158,8 @@ func Run(ctx context.Context) error {
 }
 
 // stop leaves no child running.
-func (s *supervisor) stop() {
-	stop(s.app.Swap(nil), s.page.Swap(nil))
+func (s *supervisor) stop(extra ...*child) {
+	stop(append(extra, s.app.Swap(nil), s.page.Swap(nil))...)
 }
 
 // loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
@@ -455,7 +455,7 @@ func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecont
 		}
 	}
 	if err != nil {
-		stop(s.app.Swap(nil), old)
+		stop(s.app.Swap(nil))
 	}
 	reply.Output = output.String()
 	return err
@@ -530,7 +530,7 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 		}
 		if err := s.apply(next.dir, entries, due); err != nil {
 			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			stop(s.app.Swap(nil), s.page.Swap(nil), old)
+			s.stop(old)
 			fresh, due = true, true
 		}
 	}
@@ -565,14 +565,6 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	s.held.entries = next.entries
 	_ = remove(next.dir)
 	s.syncPage(ctx, next.steps.Serve, asked, changes)
-	if s.app.Load() != nil {
-		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
-			return old, err
-		}
-		if s.app.Load() != nil {
-			return old, nil
-		}
-	}
 	var after [][]string
 	if asked.Page && !s.paged.Load() {
 		after = append(after, next.steps.Build...)
@@ -581,10 +573,13 @@ func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecon
 	if asked.Hook && next.steps.Hook != nil {
 		after = append(after, next.steps.Hook)
 	}
-	if len(after) != 0 {
+	if s.app.Load() != nil || len(after) != 0 {
 		if err := s.launch(ctx, asked, next.steps, false, output); err != nil {
 			return old, err
 		}
+	}
+	if s.app.Load() != nil {
+		return old, nil
 	}
 	return old, s.run(ctx, after, output)
 }

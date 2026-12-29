@@ -2,7 +2,7 @@ package host
 
 import (
 	"context"
-	"maps"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -110,84 +110,71 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	_ = r.exits(4 * time.Second)
 }
 
-func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
-	waitOnTerm := func(mark, waitFor string) string {
-		return "import os, signal, time\n" +
-			"def _term(*_):\n" +
-			"    open(" + strconv.Quote(mark) + ", 'w').write('stopping')\n" +
-			"    while not os.path.exists(" + strconv.Quote(waitFor) + "):\n" +
-			"        time.sleep(0.01)\n" +
-			"    open(" + strconv.Quote(mark) + ", 'w').write('clean')\n" +
-			"    os._exit(0)\n" +
-			"signal.signal(signal.SIGTERM, _term)\n"
-	}
-	dir := t.TempDir()
-	firstMark, release := filepath.Join(dir, "first"), filepath.Join(dir, "release")
-	appMark, pageMark := filepath.Join(dir, "app"), filepath.Join(dir, "page")
-	held := map[string][]byte{}
-	r := run(t, repository(t, held)("session"))
+func waitOnTerm(mark, wait string) string {
+	return fmt.Sprintf("import os, signal, time\n"+
+		"def _t(*_):\n open(%q,'w').write('s')\n while not os.path.exists(%q): time.sleep(0.01)\n open(%q,'w').write('c'); os._exit(0)\n"+
+		"signal.signal(signal.SIGTERM, _t)\n", mark, wait, mark)
+}
 
-	goFiles := func(main string) []byte {
+func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
+	dir, held := t.TempDir(), map[string][]byte{}
+	firstMark, release, appMark, pageMark := filepath.Join(dir, "1"), filepath.Join(dir, "r"), filepath.Join(dir, "a"), filepath.Join(dir, "p")
+	r := run(t, repository(t, held)("session"))
+	goApp := func(main string) []byte {
 		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
 	}
-	r.post(runtimecontract.ReloadPath, goFiles(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
+	r.post(runtimecontract.ReloadPath, goApp(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
 	first := r.pid()
 
 	reloaded := make(chan string, 1)
-	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goFiles(app("second"))) }()
-	r.wait("the previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goApp(app("second"))) }()
+	r.wait("previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
 	r.serves("second")
 	if !alive(first) {
-		t.Fatal("the next app did not serve until the previous one exited")
+		t.Fatal("next app waited for previous app to exit")
 	}
 	select {
 	case early := <-reloaded:
-		t.Fatalf("reload answered while the previous app was still stopping: %s", early)
+		t.Fatalf("reload answered early: %s", early)
 	default:
 	}
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
-		t.Fatalf("reload: %s", reply)
-	}
-	if alive(first) || at(firstMark) != "clean" {
-		t.Fatalf("previous app alive=%v state=%q", alive(first), at(firstMark))
+	_ = os.WriteFile(release, nil, 0o600)
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") || alive(first) || at(firstMark) != "c" {
+		t.Fatalf("reload=%q alive=%v mark=%q", reply, alive(first), at(firstMark))
 	}
 
 	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
 	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
 	r.stop()
 	_ = r.exits(4 * time.Second)
-	if at(appMark) != "clean" || at(pageMark) != "clean" {
-		t.Fatalf("app=%q, page=%q", at(appMark), at(pageMark))
+	if at(appMark) != "c" || at(pageMark) != "c" {
+		t.Fatalf("app=%q page=%q", at(appMark), at(pageMark))
 	}
 }
 
 func TestAppAndPageServerStartInParallel(t *testing.T) {
 	pyPaged := func(lock, server, main string) map[string]string {
-		files := paged(server, "")
-		maps.Copy(files, source(lock, main, true))
-		delete(files, "server.go")
-		delete(files, "go.mod")
+		files := source(lock, main, true)
+		files["vite.config.ts"], files["page.py"] = `import { holon } from "holon-ui/vite";`, server
 		return files
 	}
-	waitFor := func(path string) string {
-		return "import os, time\nwhile not os.path.exists(" + strconv.Quote(path) + "):\n    time.sleep(0.01)\n"
+	rendezvous := func(mark, other string) string {
+		return fmt.Sprintf("import os, time\nopen(%q,'w').close()\nwhile not os.path.exists(%q): time.sleep(0.01)\n", mark, other)
 	}
-	writePids := func(path string) string {
-		q := strconv.Quote(path)
-		return "open(" + q + "+'.tmp', 'w').write(f'{os.getpid()} {_c.pid}')\nos.replace(" + q + "+'.tmp', " + q + ")\n"
+	sibling := func(pids, ready string) string {
+		return fmt.Sprintf("import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep','60'])\nprint('sibling',flush=True)\n%s"+
+			"open(%q+'.t','w').write(f'{os.getpid()} {_c.pid}')\nos.replace(%q+'.t',%q)\ntime.sleep(60)\n", ready, pids, pids, pids)
 	}
+	fail := func(pids, msg string) string {
+		return fmt.Sprintf("import os, time\nwhile not os.path.exists(%q): time.sleep(0.01)\nprint(%q,flush=True)\nraise SystemExit(1)\n", pids, msg)
+	}
+	tcpReady := "socket.create_server((os.environ['HOST'],int(os.environ['PORT']))).accept()[0].close()\n"
+	unixReady := "u=socket.socket(socket.AF_UNIX); u.bind(os.environ['HOLON_PAGE_SOCKET']); u.listen(1); u.accept()[0].close()\n"
 
-	dir := t.TempDir()
+	dir, held := t.TempDir(), map[string][]byte{}
 	appUp, pageUp := filepath.Join(dir, "app.up"), filepath.Join(dir, "page.up")
-	held := map[string][]byte{}
 	r := run(t, repository(t, held)("session"))
 
-	rendezvous := func(mark, other string) string {
-		return "import os\nopen(" + strconv.Quote(mark) + ", 'w').close()\n" + waitFor(other)
-	}
 	first := save(held, overlay(pyPaged("one", rendezvous(pageUp, appUp)+pageServer, rendezvous(appUp, pageUp)+app("first"))))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -198,39 +185,26 @@ func TestAppAndPageServerStartInParallel(t *testing.T) {
 	r.gets(http.MethodPost, "/mcp", `["first", "app.example", "session.example", "POST", "/mcp"]`)
 
 	for _, tc := range []struct {
-		name, lock, pageScript, appScript, wantOutput, wantErr string
+		name, lock string
+		pageFails  bool
+		ready      string
+		msg, err   string
 	}{
-		{
-			"page fails after app starts", "two",
-			waitFor("$PIDS") + "print('page boom', flush=True)\nraise SystemExit(3)\n",
-			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('serving', flush=True)\n" +
-				"_s = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n_s.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
-			"uv sync\nnpm install\npage boom\n", "page server exited before ready",
-		},
-		{
-			"app fails after page starts", "three",
-			"import os, socket, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\nprint('page ready', flush=True)\n" +
-				"_t = socket.create_server((os.environ['HOST'], int(os.environ['PORT'])))\n" +
-				"_u = socket.socket(socket.AF_UNIX)\n_u.bind(os.environ['HOLON_PAGE_SOCKET']); _u.listen(1)\n" +
-				"_t.accept()[0].close(); _u.accept()[0].close()\n$WRITE\ntime.sleep(60)\n",
-			waitFor("$PIDS") + "print('app boom', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp boom\n", "application exited before ready",
-		},
-		{
-			"app fails while page starts", "four",
-			"import os, subprocess, time\n_c = subprocess.Popen(['sleep', '60'])\n$WRITE\ntime.sleep(60)\n",
-			waitFor("$PIDS") + "print('app early', flush=True)\nraise SystemExit(1)\n",
-			"uv sync\nnpm install\napp early\n", "application exited before ready",
-		},
+		{"page fails after app starts", "two", true, tcpReady, "page boom", "page server exited before ready"},
+		{"app fails after page starts", "three", false, tcpReady + unixReady, "app boom", "application exited before ready"},
+		{"app fails while page starts", "four", false, "", "app early", "application exited before ready"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pids := filepath.Join(t.TempDir(), "pids")
-			expand := strings.NewReplacer(strconv.Quote("$PIDS"), strconv.Quote(pids), "$WRITE", writePids(pids)).Replace
+			pageScript, appScript := sibling(pids, tc.ready), fail(pids, tc.msg)
+			if tc.pageFails {
+				pageScript, appScript = appScript, pageScript
+			}
 			var reply runtimecontract.BuildReply
 			r.within(15*time.Second, func() {
-				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, expand(tc.pageScript), expand(tc.appScript)))), "/chat/"), http.StatusInternalServerError, tc.wantOutput)
+				reply = r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(pyPaged(tc.lock, pageScript, appScript))), "/chat/"), http.StatusInternalServerError, "uv sync\nnpm install\n"+tc.msg+"\n")
 			})
-			if !strings.Contains(reply.Error, tc.wantErr) {
+			if !strings.Contains(reply.Error, tc.err) {
 				t.Fatalf("reply %+v", reply)
 			}
 			data, _ := os.ReadFile(pids)
