@@ -396,12 +396,7 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta treeMeta, flags syncFlags) syncOutcome {
-	keepStaged := false
-	defer func() {
-		if !keepStaged {
-			_ = removeTree(stagedDir)
-		}
-	}()
+	defer func() { _ = removeTree(stagedDir) }()
 
 	if s.actor.app.Alive() && s.actor.meta.Digest == meta.Digest &&
 		s.actor.pageFlag == flags.page && s.actor.mount == flags.mount && !flags.hook &&
@@ -475,12 +470,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		nodeTargetDir = filepath.Join(s.dir("envs"), "node-"+nodeKey)
 	}
 	s.retainEnvs(pyTargetDir, nodeTargetDir)
-	committedEnvs := false
-	defer func() {
-		if !committedEnvs {
-			s.releaseAndPruneEnvs(pyTargetDir, nodeTargetDir)
-		}
-	}()
+	defer func() { s.releaseAndPruneEnvs(pyTargetDir, nodeTargetDir) }()
 
 	var pyEnvDir string
 	var nEnv nodeEnv
@@ -507,7 +497,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	if err := os.Rename(stagedDir, genDir); err != nil {
 		return stepFailure(meta.Digest, err, output.String())
 	}
-	keepStaged = true
+	stagedDir = ""
 	keepGenDir := false
 	defer func() {
 		if !keepGenDir {
@@ -615,7 +605,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 
 	keepGenDir = true
-	committedEnvs = true
+	pyTargetDir, nodeTargetDir = "", ""
 	oldApp, oldPage, oldGenDir := s.actor.app, s.actor.page, s.actor.genDir
 	oldPyEnv, oldNodeEnv := s.actor.pyEnvDir, s.actor.nodeEnvDir
 	cleanOldPageFiles := s.actor.pageMeta != nil && !servesPage && s.actor.pageEnvDir == nEnv.dir && nEnv.dir != ""
@@ -744,8 +734,8 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv no
 			cancel()
 		}
 	}
-	watch := func(svc *Service, startErr error, sibling <-chan struct{}, label string, out *outputTail) {
-		if startErr != nil || svc == nil {
+	watch := func(svc *Service, sibling <-chan struct{}, label string, out *outputTail) {
+		if svc == nil {
 			return
 		}
 		report := func(e error) { fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out) }
@@ -766,18 +756,21 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv no
 		nextPage, spawnedPage, pErr = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
 		fail(pErr, &pageOut)
 		close(pageDone)
-		watch(spawnedPage, pErr, appDone, "page server", &pageOut)
+		watch(spawnedPage, appDone, "page server", &pageOut)
 	})
 	wg.Go(func() {
 		var aErr error
 		newApp, aErr = s.startApp(startCtx, genDir, nEnv.dir, rec.Start, genEnv, &appOut)
 		fail(aErr, &appOut)
 		close(appDone)
-		watch(newApp, aErr, pageDone, "application", &appOut)
+		watch(newApp, pageDone, "application", &appOut)
 	})
 	wg.Wait()
 	if err != nil {
 		_, _ = io.WriteString(output, firstOut.String())
+		return nextPage, spawnedPage, newApp, err
+	}
+	if err = ctx.Err(); err != nil {
 		return nextPage, spawnedPage, newApp, err
 	}
 	_, _ = io.WriteString(output, pageOut.String()+appOut.String())

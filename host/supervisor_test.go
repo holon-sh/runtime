@@ -95,7 +95,9 @@ func postSync(t *testing.T, baseURL, query string, body []byte) (int, runtimecon
 	if query != "" {
 		u += "?" + query
 	}
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -617,13 +619,13 @@ const plan = JSON.parse(fs.readFileSync(path.join(process.cwd(), "plan.json"), "
 const cfg = plan[role], at = f => f && path.join(plan.dir, f);
 const put = (f, s) => { const p = at(f); if (p) { fs.writeFileSync(p + ".tmp", s); fs.renameSync(p + ".tmp", p); } };
 const poll = (f, fn) => (!f || fs.existsSync(at(f))) ? fn() : setTimeout(() => poll(f, fn), 5);
-if (cfg.say) process.stderr.write(cfg.say + "\n");
+if (cfg.Say) process.stderr.write(cfg.Say + "\n");
 let pids = String(process.pid);
-if (cfg.grandchild) pids += " " + cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" }).pid;
-put(cfg.pidFile, pids); put(cfg.touch, "1");
-poll(cfg.wait, () => {
-  if (cfg.fail) process.exit(1);
-  if (cfg.hang) { setInterval(() => {}, 60000); return; }
+if (cfg.Grandchild) pids += " " + cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" }).pid;
+put(cfg.PIDFile, pids); put(cfg.Touch, "1");
+poll(cfg.Wait, () => {
+  if (cfg.Fail) process.exit(1);
+  if (cfg.Hang) { setInterval(() => {}, 60000); return; }
   if (role === "page") {
     fs.mkdirSync(path.join(process.cwd(), "dist", "mcp"), { recursive: true });
     fs.writeFileSync(path.join(process.cwd(), "dist", "mcp", "index.html"), "<html>view</html>");
@@ -633,7 +635,7 @@ poll(cfg.wait, () => {
       res.writeHead(404); res.end();
     });
     const ctrl = http.createServer((req, res) => { req.resume(); res.writeHead(204); res.end(); });
-    web.listen(Number(PORT), HOST, () => { try { fs.unlinkSync(sock); } catch {} ctrl.listen(sock, () => put(cfg.ready, "1")); });
+    web.listen(Number(PORT), HOST, () => { try { fs.unlinkSync(sock); } catch {} ctrl.listen(sock, () => put(cfg.Ready, "1")); });
     process.on("SIGTERM", () => { ctrl.close(); web.close(() => process.exit(0)); });
     return;
   }
@@ -641,7 +643,7 @@ poll(cfg.wait, () => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ pid: process.pid, distMcp: fs.existsSync(path.join(process.cwd(), "dist", "mcp", "index.html")) }));
   });
-  server.listen(Number(process.env.PORT), process.env.HOST, () => { put(cfg.ready, "1"); if (cfg.exitAfter) poll(cfg.exitAfter, () => process.exit(1)); });
+  server.listen(Number(process.env.PORT), process.env.HOST, () => { put(cfg.Ready, "1"); if (cfg.ExitAfter) poll(cfg.ExitAfter, () => process.exit(1)); });
   process.on("SIGTERM", () => server.close(() => process.exit(0)));
 });
 `
@@ -649,15 +651,8 @@ poll(cfg.wait, () => {
 
 	srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
 	type rolePlan struct {
-		Touch      string `json:"touch,omitempty"`
-		Wait       string `json:"wait,omitempty"`
-		Ready      string `json:"ready,omitempty"`
-		ExitAfter  string `json:"exitAfter,omitempty"`
-		PIDFile    string `json:"pidFile,omitempty"`
-		Say        string `json:"say,omitempty"`
-		Grandchild bool   `json:"grandchild,omitempty"`
-		Fail       bool   `json:"fail,omitempty"`
-		Hang       bool   `json:"hang,omitempty"`
+		Touch, Wait, Ready, ExitAfter, PIDFile, Say string
+		Grandchild, Fail, Hang                      bool
 	}
 	syncPlan := func(dir, mount, ui string, app, page rolePlan) (int, runtimecontract.SyncReply) {
 		t.Helper()
