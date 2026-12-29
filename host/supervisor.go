@@ -305,17 +305,21 @@ func (s *Supervisor) runActor() {
 		s.runBootRestore()
 	}
 	var restarts int
-	var restart, healthy <-chan time.Time
+	var started time.Time
+	var restart <-chan time.Time
 	exited := s.settle()
 	for s.ctx.Err() == nil {
 		select {
 		case req := <-s.requests:
 			s.setBusy(true, false)
 			out := s.applySync(req.ctx, req.stagedDir, req.meta, req.flags)
-			restarts, restart, healthy, exited = 0, nil, nil, s.settle()
+			restarts, restart, exited = 0, nil, s.settle()
 			req.done <- out
 		case <-exited:
-			exited, healthy = nil, nil
+			exited = nil
+			if time.Since(started) >= s.cfg.RestartReset {
+				restarts = 0
+			}
 			if restarts < restartLimit {
 				restart = time.After(s.restartDelay(restarts))
 			}
@@ -333,15 +337,10 @@ func (s *Supervisor) runActor() {
 			}
 			if err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "restart: %v\n", err)
-			} else {
-				healthy = time.After(s.cfg.RestartReset)
 			}
+			started = time.Now()
 			restarts++
 			exited = s.settle()
-		case <-healthy:
-			if s.actor.app.Alive() {
-				restarts = 0
-			}
 		case <-s.ctx.Done():
 		}
 	}
@@ -362,7 +361,11 @@ func (s *Supervisor) setBusy(busy, restarting bool) {
 // settle ends the actor's turn and returns what closes when the app exits. If it already has, requests go on waiting.
 func (s *Supervisor) settle() <-chan struct{} {
 	app := s.actor.app
-	s.setBusy(app != nil && !app.Alive(), false)
+	s.updateSnapshot(func(next *RouterSnapshot) bool {
+		changed := next.Restarting
+		s.actorBusy, next.Restarting = app != nil && !app.Alive(), false
+		return changed
+	})
 	if app == nil {
 		return nil
 	}
@@ -376,7 +379,7 @@ func (s *Supervisor) restartApp() error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	app, err := s.actor.startApp(ctx, nil)
+	app, err := s.actor.startApp(ctx, new(outputTail))
 	if err != nil {
 		return err
 	}
@@ -830,11 +833,9 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	host, port, _ := net.SplitHostPort(addr)
 	fullEnv := setEnvMap(env, map[string]string{"HOST": host, "PORT": port, "PWD": workDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, nil)
 
-	var startBuf *outputTail
-	if output != nil {
-		startBuf = new(outputTail)
-	}
-	outCap, errCap := newDetachWriter(startBuf, os.Stdout), newDetachWriter(startBuf, os.Stderr)
+	var startBuf outputTail
+	outCap := newDetachWriter(&startBuf, os.Stdout)
+	errCap := newDetachWriter(&startBuf, os.Stderr)
 	proc, err := startChild(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace)
 	if err != nil {
 		return nil, "", err
@@ -847,9 +848,7 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	errCap.cap.Store(nil)
 	if readyErr != nil {
 		proc.Stop()
-		if startBuf != nil {
-			_, _ = io.WriteString(output, startBuf.String())
-		}
+		_, _ = io.WriteString(output, startBuf.String())
 		return nil, "", fmt.Errorf("exited before ready: %w", readyErr)
 	}
 	return proc, addr, nil
