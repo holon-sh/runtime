@@ -352,10 +352,12 @@ func TestPageHMRAndReadViewGates(t *testing.T) {
 	if code, reply := postSync(t, srv.URL, "", arc2); code != http.StatusOK {
 		t.Fatalf("disable page: %d %+v", code, reply)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(root, "envs")); len(entries) == 1 {
-		if _, err := os.Stat(filepath.Join(root, "envs", entries[0].Name(), "ui")); !os.IsNotExist(err) {
-			t.Fatal("expected synced ui/ cleaned when servesPage became false")
-		}
+	entries, err := os.ReadDir(filepath.Join(root, "envs"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 env dir, got %d (err=%v)", len(entries), err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "envs", entries[0].Name(), "ui")); !os.IsNotExist(err) {
+		t.Fatal("expected synced ui/ cleaned when servesPage became false")
 	}
 }
 
@@ -374,13 +376,14 @@ chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"`})
 		root := shortTempDir(t)
 		srv := startSupervisor(t, host.Config{RootDir: root})
 		arc, _ := makeArchive(t, map[string]tarEntry{
-			"pyproject.toml": {content: "[project]\nname='pyapp'\n"}, "uv.lock": {content: "version = 1\n"}, "server.py": {content: "# entry\n"},
+			"pyproject.toml": {content: "[project]\nname='pyapp'\n"}, "uv.lock": {content: "version = 1\n"},
+			"src/pkg.py": {content: "VALUE = 1\n"}, "server.py": {content: "# entry\n"},
 		}, nil)
 		if code, reply := postSync(t, srv.URL, "", arc); code != http.StatusOK {
 			t.Fatalf("python save: %d %+v", code, reply)
 		}
 		got := getJSON[struct{ Venv, PyPath string }](t, srv.URL+"/")
-		if !strings.Contains(got.Venv, filepath.Join(root, "envs", "py-")) || got.PyPath == "" {
+		if !strings.Contains(got.Venv, filepath.Join(root, "envs", "py-")) || !strings.Contains(got.PyPath, string(filepath.Separator)+"src") {
 			t.Fatalf("unexpected python env: %+v", got)
 		}
 	})

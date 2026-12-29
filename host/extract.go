@@ -70,7 +70,8 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	defer root.Close()
 
 	archiveHash := sha256.New()
-	dec, err := zstd.NewReader(io.TeeReader(r, archiveHash), zstd.WithDecoderConcurrency(1))
+	tee := io.TeeReader(r, archiveHash)
+	dec, err := zstd.NewReader(tee, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
 		return treeMeta{}, fmt.Errorf("zstd init: %w", err)
 	}
@@ -164,7 +165,7 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 		}
 	}
 
-	if _, err := io.Copy(io.Discard, r); err != nil {
+	if _, err := io.Copy(io.Discard, tee); err != nil {
 		return treeMeta{}, err
 	}
 	for _, rel := range syms {
@@ -230,7 +231,7 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 	}
 	slices.SortFunc(delDirs, func(a, b string) int { return strings.Count(b, "/") - strings.Count(a, "/") })
 	for _, rel := range delDirs {
-		_ = root.RemoveAll(rel)
+		_ = root.Remove(rel)
 	}
 	for rel, ne := range next.Entries {
 		if _, ok := prevEntries[rel]; !ok && !isTopPreserved(rel, preserve) {

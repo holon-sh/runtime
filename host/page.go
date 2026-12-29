@@ -117,7 +117,7 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 
 	qvals, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32602, "message": "invalid view query"}})
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32602, Message: "invalid view query"}})
 		return true
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view?"+qvals.Encode(), nil)
@@ -126,26 +126,51 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 		resp, err = page.PageClient.Do(req)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32603, "message": "page view unavailable"}})
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
 		return true
 	}
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes+1))
 	_ = resp.Body.Close()
-	if readErr != nil || resp.StatusCode != http.StatusOK {
-		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "error": map[string]any{"code": -32603, "message": "page view unavailable"}})
+	if readErr != nil || resp.StatusCode != http.StatusOK || len(data) > maxViewBodyBytes {
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
 		return true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      json.RawMessage(id),
-		"result": map[string]any{
-			"resultType": "complete",
-			"ttlMs":      0,
-			"cacheScope": "private",
-			"contents":   []map[string]string{{"uri": call.Params.URI, "mimeType": protocol.MIMEApplicationJSON, "text": string(data)}},
+	writeJSON(w, http.StatusOK, viewReply{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(id),
+		Result: &viewResult{
+			ResultType: "complete",
+			TTLMs:      0,
+			CacheScope: "private",
+			Contents:   []viewContents{{URI: call.Params.URI, MIMEType: protocol.MIMEApplicationJSON, Text: string(data)}},
 		},
 	})
 	return true
+}
+
+type viewReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  *viewResult     `json:"result,omitempty"`
+	Error   *viewError      `json:"error,omitempty"`
+}
+
+type viewResult struct {
+	ResultType string         `json:"resultType"`
+	TTLMs      int            `json:"ttlMs"`
+	CacheScope string         `json:"cacheScope"`
+	Contents   []viewContents `json:"contents"`
+}
+
+type viewContents struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType"`
+	Text     string `json:"text"`
+}
+
+type viewError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, argv []string, mount string, baseEnv []string, output *outputTail) (*Service, error) {

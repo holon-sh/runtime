@@ -36,6 +36,10 @@ func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontra
 	if loc == nil {
 		return treeMeta{}, false, "", false, errors.New("invalid checkpoint location")
 	}
+	checkpointClient := &http.Client{
+		Transport:     client.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	doGET := func(u, accept string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -45,7 +49,7 @@ func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontra
 			req.Header.Set("Accept", accept)
 		}
 		req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+rec.Token)
-		return client.Do(req)
+		return checkpointClient.Do(req)
 	}
 
 	resp, err := doGET(loc.JoinPath("manifests", rec.Tag).String(), "application/vnd.oci.image.manifest.v1+json")

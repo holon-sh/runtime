@@ -35,17 +35,64 @@ func (c *child) Stop() {
 }
 
 func startChild(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration) (*child, error) {
+	return startProc(ctx, dir, argv, env, stdout, stderr, grace, false)
+}
+
+func startProc(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration, waitGroup bool) (*child, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("empty command")
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	var errR, errW *os.File
+	if stderr != nil && stderr != stdout {
+		errR, errW, err = os.Pipe()
+		if err != nil {
+			_ = outR.Close()
+			_ = outW.Close()
+			return nil, err
+		}
+	} else {
+		errW = outW
+	}
+
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, stdout, stderr
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, outW, errW
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		if errR != nil {
+			_ = errR.Close()
+			_ = errW.Close()
+		}
 		return nil, err
+	}
+	_ = outW.Close()
+	if errR != nil {
+		_ = errW.Close()
+	}
+
+	var ioWG sync.WaitGroup
+	pump := func(r *os.File, w io.Writer) {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			defer r.Close()
+			if w == nil {
+				w = io.Discard
+			}
+			_, _ = io.Copy(w, r)
+		}()
+	}
+	pump(outR, stdout)
+	if errR != nil {
+		pump(errR, stderr)
 	}
 
 	pgid, waited := cmd.Process.Pid, make(chan struct{})
@@ -71,8 +118,21 @@ func startChild(ctx context.Context, dir string, argv, env []string, stdout, std
 	go func() {
 		err := cmd.Wait()
 		close(waited)
+		if waitGroup && grace > 0 && (ctx == nil || ctx.Err() == nil) {
+			deadline := time.Now().Add(grace)
+			for pgidAlive(pgid) && time.Now().Before(deadline) {
+				if ctx != nil && ctx.Err() != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err == nil && pgidAlive(pgid) {
+				err = errors.New("step left descendant processes running past grace period")
+			}
+		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		drainPGID(pgid)
+		ioWG.Wait()
 		if err != nil {
 			c.done <- err
 		}
@@ -83,29 +143,30 @@ func startChild(ctx context.Context, dir string, argv, env []string, stdout, std
 }
 
 func runStep(ctx context.Context, dir string, argv, env []string, out io.Writer, grace time.Duration) error {
-	c, err := startChild(ctx, dir, argv, env, out, out, grace)
+	c, err := startProc(ctx, dir, argv, env, out, out, grace, true)
 	if err != nil {
 		return err
 	}
 	err = <-c.Done()
-	if ctx != nil && ctx.Err() != nil && err != nil {
+	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
 }
 
 func drainPGID(pgid int) {
-	if runtime.GOOS != "linux" {
-		return
-	}
 	for deadline := time.Now().Add(2 * time.Second); pgidAlive(pgid) && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
 }
 
-// pgidAlive scans /proc/[0-9]*/stat using the last ')' so empty comm "()" or
+// pgidAlive reports whether any non-zombie process remains in pgid.
+// On Linux it scans /proc/[0-9]*/stat using the last ')' so empty comm "()" or
 // comms containing spaces/parentheses never misalign the integer pgrp field.
 func pgidAlive(pgid int) bool {
+	if runtime.GOOS != "linux" {
+		return syscall.Kill(-pgid, 0) == nil
+	}
 	entries, _ := os.ReadDir("/proc")
 	for _, e := range entries {
 		if _, err := strconv.Atoi(e.Name()); err != nil {

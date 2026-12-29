@@ -106,6 +106,9 @@ func attachPython(genDir, pyEnvDir string, meta treeMeta, baseEnv []string) ([]s
 		return nil, err
 	}
 	pyPaths := []string{genDir}
+	if isDir(filepath.Join(genDir, "src")) {
+		pyPaths = append(pyPaths, filepath.Join(genDir, "src"))
+	}
 	for _, rel := range slices.Sorted(maps.Keys(meta.Entries)) {
 		if !meta.Generated[rel] && path.Base(rel) == "pyproject.toml" && path.Dir(rel) != "." {
 			abs := filepath.Join(genDir, filepath.FromSlash(path.Dir(rel)))
@@ -215,15 +218,6 @@ func cleanNonPreserved(dir string, preserve map[string]bool) {
 	for _, e := range readDir(dir) {
 		if !preserve[e.Name()] {
 			_ = removeTree(filepath.Join(dir, e.Name()))
-		}
-	}
-}
-
-func pruneUnusedEnvs(envsDir, keepPy, keepNode string) {
-	for _, e := range readDir(envsDir) {
-		full := filepath.Join(envsDir, e.Name())
-		if full != keepPy && full != keepNode && !strings.HasPrefix(e.Name(), ".stage-") {
-			_ = removeTree(full)
 		}
 	}
 }
