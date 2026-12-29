@@ -429,11 +429,7 @@ type running struct {
 // run starts the supervisor from record and returns once it listens.
 func run(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Helper()
-	return startSupervisor(t, setup(t, record))
-}
-
-func startSupervisor(t *testing.T, r *running) *running {
-	t.Helper()
+	r := setup(t, record)
 	ctx, stop := context.WithCancel(t.Context())
 	r.stop, r.exited = stop, make(chan struct{})
 	go func() {
@@ -526,8 +522,13 @@ func setup(t *testing.T, record runtimecontract.OverlayRecord) *running {
 	t.Setenv("HOLON_SOURCE_SEED", seed)
 	t.Setenv("PORT", port)
 	t.Setenv(reloadDirEnv, root)
-	t.Setenv(runtimecontract.OverlayFileEnv, file)
-	t.Setenv(runtimecontract.OverlayRegistryEnv, "")
+	if record.Repository == "" && record.Registry != "" {
+		t.Setenv(runtimecontract.OverlayFileEnv, "")
+		t.Setenv(runtimecontract.OverlayRegistryEnv, record.Registry)
+	} else {
+		t.Setenv(runtimecontract.OverlayFileEnv, file)
+		t.Setenv(runtimecontract.OverlayRegistryEnv, "")
+	}
 	return &running{t: t, address: address, root: root, seed: seed}
 }
 
@@ -548,9 +549,7 @@ func (r *running) doHeaders(ctx context.Context, method, path string, body []byt
 	request, _ := http.NewRequestWithContext(ctx, method, "http://"+r.address+path, bytes.NewReader(body))
 	request.Host = "app.example"
 	request.Header.Set("X-Forwarded-Host", "session.example")
-	for k, vals := range headers {
-		request.Header[k] = append([]string(nil), vals...)
-	}
+	maps.Copy(request.Header, headers)
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return 0, "", err

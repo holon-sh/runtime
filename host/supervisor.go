@@ -222,11 +222,11 @@ func (s *supervisor) restore(ctx context.Context) error {
 	var next *staged
 	var back *runtimecontract.Reload
 	if err := s.unasked(ctx, func(ctx context.Context) error {
-		place, ok, err := s.standby.restorePlace()
+		place, err := s.standby.restorePlace()
 		if err != nil {
 			return fault{err, http.StatusBadGateway}
 		}
-		if !ok {
+		if place.Registry == "" {
 			return nil
 		}
 		repository := s.repository(place, place.Repository, place.Token)
@@ -423,31 +423,23 @@ func (s *supervisor) ask(r *http.Request) answer {
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}
 	}
-	var stagedSlot bool
+	select {
+	case s.staging <- struct{}{}:
+		defer func() { <-s.staging }()
+	case <-asked.ctx.Done():
+		return answer{err: errEnded}
+	}
 	defer func() {
-		if stagedSlot {
-			<-s.staging
+		if asked.next != nil {
+			_ = remove(asked.next.dir)
 		}
 	}()
 	if asked.place, err = s.standby.claim(r, func(place runtimecontract.OverlayRecord) error {
-		select {
-		case s.staging <- struct{}{}:
-			stagedSlot = true
-		case <-asked.ctx.Done():
-			return errEnded
-		}
-		if asked.next, err = s.stage(asked.ctx, s.repository(place, place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
-			return err
-		}
-		if asked.ctx.Err() != nil {
-			_ = remove(asked.next.dir)
-			return errEnded
-		}
-		return nil
+		asked.next, err = s.stage(asked.ctx, s.repository(place, place.Repository, asked.token), asked.reload, asked.overlay, profile)
+		return cmp.Or(err, asked.ctx.Err())
 	}); err != nil {
 		return answer{err: asked.why(err)}
 	}
-	defer func() { _ = remove(asked.next.dir) }()
 	s.waiting.Add(1)
 	select {
 	case s.asked <- asked:

@@ -2,12 +2,10 @@ package host
 
 import (
 	"errors"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
-	"sync"
+	"sync/atomic"
 
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -17,11 +15,11 @@ type standby struct {
 	registry *url.URL
 
 	claiming chan struct{}
-	mu       sync.RWMutex
-	latched  runtimecontract.OverlayClaim
+	latched  atomic.Pointer[runtimecontract.OverlayClaim]
 }
 
 func (b *standby) configure() error {
+	b.latched.Store(&runtimecontract.OverlayClaim{})
 	file, rawRegistry := os.Getenv(runtimecontract.OverlayFileEnv), os.Getenv(runtimecontract.OverlayRegistryEnv)
 	if (file == "") == (rawRegistry == "") {
 		return errors.New("exactly one of " + runtimecontract.OverlayFileEnv + " or " + runtimecontract.OverlayRegistryEnv + " must be set")
@@ -38,31 +36,17 @@ func (b *standby) configure() error {
 	return nil
 }
 
-func (b *standby) current() (runtimecontract.OverlayClaim, bool) {
-	b.mu.RLock()
-	latched := b.latched
-	b.mu.RUnlock()
-	return latched, latched.Overlay.Registry != ""
-}
-
-func (b *standby) restorePlace() (runtimecontract.OverlayRecord, bool, error) {
+func (b *standby) restorePlace() (runtimecontract.OverlayRecord, error) {
 	if b.registry == nil {
-		record, err := where(b.file)
-		return record, err == nil, err
+		return where(b.file)
 	}
-	latched, ok := b.current()
-	return latched.Overlay, ok, nil
+	return b.latched.Load().Overlay, nil
 }
 
 func (b *standby) childEnv(root string, extra []string) []string {
-	base := os.Environ()
-	b.mu.RLock()
-	latched := b.latched.Env
-	b.mu.RUnlock()
-	env := make([]string, len(base), len(base)+len(latched)+1+len(extra))
-	copy(env, base)
-	for _, name := range slices.Sorted(maps.Keys(latched)) {
-		env = append(env, name+"="+latched[name])
+	env := os.Environ()
+	for name, value := range b.latched.Load().Env {
+		env = append(env, name+"="+value)
 	}
 	return append(append(env, "PWD="+root), extra...)
 }
@@ -84,14 +68,14 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 	if r.Header.Get(runtimecontract.RegistryTokenHeader) == "" {
 		return place, fault{errors.New("missing " + runtimecontract.RegistryTokenHeader), http.StatusUnauthorized}
 	}
-	cur, claimed := b.current()
-	if !claimed {
+	cur := b.latched.Load()
+	if cur.Overlay.Registry == "" {
 		select {
 		case b.claiming <- struct{}{}:
 		case <-r.Context().Done():
 			return place, errEnded
 		}
-		if cur, claimed = b.current(); !claimed {
+		if cur = b.latched.Load(); cur.Overlay.Registry == "" {
 			defer func() { <-b.claiming }()
 			if incoming == nil {
 				return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
@@ -99,7 +83,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 			if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
 				return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
 			}
-			return incoming.Overlay, b.commit(*incoming, verify)
+			return incoming.Overlay, b.commit(incoming, verify)
 		}
 		<-b.claiming
 	}
@@ -109,16 +93,14 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 	if !cur.SameBinding(*incoming) {
 		return place, fault{errors.New("standby pod is already claimed for another session"), http.StatusConflict}
 	}
-	return incoming.Overlay, b.commit(*incoming, verify)
+	return incoming.Overlay, b.commit(incoming, verify)
 }
 
-func (b *standby) commit(claim runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
+func (b *standby) commit(claim *runtimecontract.OverlayClaim, verify func(runtimecontract.OverlayRecord) error) error {
 	if err := verify(claim.Overlay); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	b.latched = claim
-	b.mu.Unlock()
+	b.latched.Store(claim)
 	return nil
 }
 
