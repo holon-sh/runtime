@@ -726,8 +726,7 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 	})
 
 	t.Run("a sync cuts short the backoff of a failed boot restore", func(t *testing.T) {
-		srv := startSupervisor(t, host.Config{CheckpointFile: filepath.Join(t.TempDir(), "missing"), RestartDelay: time.Hour})
-		a := restartingApp{t, srv, t.TempDir(), ""}
+		a := newRestartingApp(t, host.Config{CheckpointFile: filepath.Join(t.TempDir(), "missing"), RestartDelay: time.Hour}, "")
 		if reply := a.get("/"); reply != restarting {
 			t.Fatalf("between attempts: %s", reply)
 		}
