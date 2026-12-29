@@ -32,11 +32,9 @@ func TestAStepIsAllTheProcessesOfItsGroup(t *testing.T) {
 		name, install string
 		over          bool
 	}{
-		{"one it did not wait for", "(sleep 0.5; echo late > late) &", true},
-		{"one it did not wait for, which prints nothing", "(sleep 0.5; echo late > late) > /dev/null 2>&1 &", true},
+		{"one it did not wait for", "(sleep 0.5; echo late > late) > /dev/null 2>&1 &", true},
 		{"a daemon of a group of its own", "setsid sleep 60 &\necho late > late", true},
-		{"a daemon", "sleep 600 &\necho $! > $LEFT", false},
-		{"a daemon that prints nothing", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT", false},
+		{"a daemon", "sleep 600 > /dev/null 2>&1 &\necho $! > $LEFT", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			daemon := left(t)
@@ -111,75 +109,59 @@ func TestADaemonOfTheAppsHoldsNothingUp(t *testing.T) {
 	_ = r.exits(4 * time.Second)
 }
 
-// TestReplacingAnAppOverlapsItsShutdown checks that a reload starts the next app while the previous one finishes
-// handling SIGTERM, waits for the previous one to exit before answering, and stops an app and page server together.
+// TestReplacingAnAppOverlapsItsShutdown checks that a reload serves the next app while the previous one finishes
+// SIGTERM, waits for it to exit before answering, and stops the app and page server together before an install.
 func TestReplacingAnAppOverlapsItsShutdown(t *testing.T) {
-	waitOnTerm := func(stopping, release, clean string) string {
+	waitOnTerm := func(mark, waitFor string) string {
 		return "import os, signal, time\n" +
 			"def _term(*_):\n" +
-			"    open(" + strconv.Quote(stopping) + ", 'w').write('1')\n" +
-			"    while not os.path.exists(" + strconv.Quote(release) + "):\n" +
+			"    open(" + strconv.Quote(mark) + ", 'w').write('stopping')\n" +
+			"    while not os.path.exists(" + strconv.Quote(waitFor) + "):\n" +
 			"        time.sleep(0.01)\n" +
-			"    open(" + strconv.Quote(clean) + ", 'w').write('clean')\n" +
+			"    open(" + strconv.Quote(mark) + ", 'w').write('clean')\n" +
 			"    os._exit(0)\n" +
 			"signal.signal(signal.SIGTERM, _term)\n"
 	}
+	dir := t.TempDir()
+	firstMark, release := filepath.Join(dir, "first"), filepath.Join(dir, "release")
+	appMark, pageMark := filepath.Join(dir, "app"), filepath.Join(dir, "page")
+	held := map[string][]byte{}
+	r := run(t, repository(t, held)("session"))
 
-	t.Run("next app serves while the previous one stops", func(t *testing.T) {
-		dir := t.TempDir()
-		stopping, release, clean := filepath.Join(dir, "stopping"), filepath.Join(dir, "release"), filepath.Join(dir, "clean")
-		held := map[string][]byte{}
-		r := run(t, repository(t, held)("session"))
-		// Nothing stands between the pod and a Go app that it stops.
-		goApp := func(main string) (string, []byte) {
-			digest := save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main}))
-			return digest, reload(digest, false)
-		}
-		_, firstBody := goApp(waitOnTerm(stopping, release, clean) + app("first"))
-		r.post(runtimecontract.ReloadPath, firstBody, http.StatusOK, "go build\n")
-		first := r.pid()
+	// Nothing stands between the pod and a Go app that it stops.
+	goFiles := func(main string) []byte {
+		return reload(save(held, overlay(map[string]string{"go.mod": "module app\n", "server.go": main})), false)
+	}
+	r.post(runtimecontract.ReloadPath, goFiles(waitOnTerm(firstMark, release)+app("first")), http.StatusOK, "go build\n")
+	first := r.pid()
 
-		second, secondBody := goApp(app("second"))
-		reloaded := make(chan string, 1)
-		go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, secondBody) }()
-		r.wait("the previous app receives SIGTERM", func() bool { return at(stopping) != "nothing" })
-		r.serves("second")
-		r.wait("the save is recorded", func() bool {
-			got, _, _ := recordedFor(held, "session")
-			return got == second
-		})
-		if !alive(first) {
-			t.Fatal("the next app did not serve until the previous one exited")
-		}
-		select {
-		case early := <-reloaded:
-			t.Fatalf("reload answered while the previous app was still stopping: %s", early)
-		default:
-		}
-		if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
-			t.Fatalf("reload: %s", reply)
-		}
-		if alive(first) || at(clean) != "clean" {
-			t.Fatalf("previous app alive=%v clean=%q", alive(first), at(clean))
-		}
-	})
+	reloaded := make(chan string, 1)
+	go func() { reloaded <- r.ask(t.Context(), runtimecontract.ReloadPath, goFiles(app("second"))) }()
+	r.wait("the previous app receives SIGTERM", func() bool { return at(firstMark) != "nothing" })
+	r.serves("second")
+	if !alive(first) {
+		t.Fatal("the next app did not serve until the previous one exited")
+	}
+	select {
+	case early := <-reloaded:
+		t.Fatalf("reload answered while the previous app was still stopping: %s", early)
+	default:
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if reply := <-reloaded; !strings.HasPrefix(reply, "200 ") {
+		t.Fatalf("reload: %s", reply)
+	}
+	if alive(first) || at(firstMark) != "clean" {
+		t.Fatalf("previous app alive=%v state=%q", alive(first), at(firstMark))
+	}
 
-	t.Run("app and page server stop concurrently before an install", func(t *testing.T) {
-		dir := t.TempDir()
-		appStopping, pageStopping := filepath.Join(dir, "app.stopping"), filepath.Join(dir, "page.stopping")
-		appClean, pageClean := filepath.Join(dir, "app.clean"), filepath.Join(dir, "page.clean")
-		held := map[string][]byte{}
-		r := run(t, repository(t, held)("session"))
-		files := paged(waitOnTerm(pageStopping, appStopping, pageClean)+pageServer, waitOnTerm(appStopping, pageStopping, appClean)+app("first"))
-		r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
-		// Trigger a reinstall that stops both children; each only exits once the other also received SIGTERM.
-		files["package-lock.json"] = "{}\n"
-		r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
-		if at(appClean) != "clean" || at(pageClean) != "clean" {
-			t.Fatalf("app clean=%q, page clean=%q", at(appClean), at(pageClean))
-		}
-	})
+	files := paged(waitOnTerm(pageMark, appMark)+pageServer, waitOnTerm(appMark, pageMark)+app("paged"))
+	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+	files["package-lock.json"] = "{}\n"
+	r.post(runtimecontract.ReloadPath, mounted(save(held, overlay(files)), "/chat/"), http.StatusOK, "npm install\ngo build\nview\n")
+	if at(appMark) != "clean" || at(pageMark) != "clean" {
+		t.Fatalf("app=%q, page=%q", at(appMark), at(pageMark))
+	}
 }

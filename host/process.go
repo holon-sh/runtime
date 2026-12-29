@@ -203,12 +203,12 @@ type child struct {
 	done    chan struct{}
 }
 
+// discardLog silences ReverseProxy's own error logs, which the supervisor answers itself.
+var discardLog = log.New(io.Discard, "", 0)
+
 // launch starts the app and waits until it accepts connections.
 func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload, argv []string, output io.Writer) error {
-	app, err := s.spawn("application", argv, output)
-	if err == nil {
-		err = app.accepts(ctx, "tcp", app.address)
-	}
+	app, err := s.spawn(ctx, "application", argv, output)
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
 			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
 		},
-		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
+		Transport: s.client.Transport, FlushInterval: -1, ErrorLog: discardLog,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
@@ -228,9 +228,9 @@ func (s *supervisor) launch(ctx context.Context, running runtimecontract.Reload,
 	return nil
 }
 
-// spawn starts argv in the source directory, with a loopback HOST and PORT of its own. What it prints goes to the pod's
-// log, and to output for whoever asked for it.
-func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...string) (*child, error) {
+// spawn starts argv in the source directory with a loopback HOST and PORT of its own, and waits until it accepts
+// connections there. What it prints goes to the pod's log, and to output for whoever asked for it.
+func (s *supervisor) spawn(ctx context.Context, name string, argv []string, output io.Writer, env ...string) (*child, error) {
 	address, err := loopbackAddress()
 	if err != nil {
 		return nil, err
@@ -252,6 +252,9 @@ func (s *supervisor) spawn(name string, argv []string, output io.Writer, env ...
 		passed()
 		close(c.done)
 	}()
+	if err := c.accepts(ctx, "tcp", address); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 

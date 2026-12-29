@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -50,10 +49,7 @@ func (s *supervisor) startPage(ctx context.Context, argv []string, mount string,
 	var said tail
 	control := socket(s.root)
 	_ = os.Remove(control)
-	page, err := s.spawn("page server", argv, &said, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
-	if err == nil {
-		err = page.accepts(ctx, "tcp", page.address)
-	}
+	page, err := s.spawn(ctx, "page server", argv, &said, "HOLON_PAGE_BASE="+mount, "HOLON_PAGE_SOCKET="+control)
 	if err == nil {
 		err = page.accepts(ctx, "unix", control)
 	}
@@ -73,7 +69,7 @@ func (s *supervisor) pageHandler(target *url.URL) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		proxy := httputil.ReverseProxy{
 			Rewrite:   func(p *httputil.ProxyRequest) { p.SetURL(target) },
-			Transport: s.client.Transport, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
+			Transport: s.client.Transport, FlushInterval: -1, ErrorLog: discardLog,
 			ModifyResponse: func(response *http.Response) error {
 				if response.StatusCode == http.StatusNotFound {
 					return errNoSuchPage

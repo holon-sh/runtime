@@ -505,12 +505,12 @@ func (s *supervisor) build(ctx context.Context, repository, base *remote.Reposit
 	return nil
 }
 
-// prepare begins stopping the app (or stops both children before an install, build, or hook), makes the source directory
-// hold next's overlay, and runs the steps of next's recipe that are due: the install unless it would only repeat the last
-// one, then the page's build where asked, the server's, and the hook where asked. An install sees the project alone, and
-// what the CLI generated beside it comes after. For reloads the directory is a working directory, which the app's tools
-// go on from. It starts from the seed again for the other profile, after a step that left nothing to go on from, and for
-// a build, unless resume finds that starting there would only repeat the install before.
+// prepare begins stopping the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
+// due: the install unless it would only repeat the last one, then the page's build where
+// asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
+// comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
+// seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
+// that starting there would only repeat the install before.
 //
 // Where the page has a development server, that takes the place of the page's build, and runs on until an install
 // replaces it. The app then runs on too, and no step is due, if the page is all that changed.
