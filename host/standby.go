@@ -26,6 +26,9 @@ var (
 )
 
 func claimStatus(ctx context.Context, err error) int {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return http.StatusRequestTimeout
+	}
 	if ctx.Err() != nil {
 		return http.StatusServiceUnavailable
 	}

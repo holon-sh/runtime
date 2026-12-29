@@ -116,6 +116,8 @@ func TestStandby(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		case strings.HasSuffix(r.URL.Path, "/manifests/session-302"):
 			http.Redirect(w, r, rogue.URL, http.StatusFound)
+		case strings.HasSuffix(r.URL.Path, "/manifests/session-hang"):
+			<-r.Context().Done()
 		default:
 			if strings.HasSuffix(r.URL.Path, "/manifests/session-a") {
 				firstHead.Do(func() { close(entered); <-gate })
@@ -239,7 +241,30 @@ func TestStandby(t *testing.T) {
 		t.Fatalf("standalone claim = %d, want 409", got)
 	}
 
-	csup, _ := startStandbyTestSup(t, Config{CheckpointRegistry: reg.URL})
+	csup, curl := startStandbyTestSup(t, Config{CheckpointRegistry: reg.URL})
+	origVerify, origRead := claimVerifyTimeout, syncReadTimeout
+	claimVerifyTimeout, syncReadTimeout = 50*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { claimVerifyTimeout, syncReadTimeout = origVerify, origRead })
+	hangC := renewedC
+	hangC.Checkpoint.Tag = "session-hang"
+	if got := post(t.Context(), curl, first, enc(hangC)); got != http.StatusBadGateway {
+		t.Fatalf("hung verify = %d, want 502", got)
+	}
+	pr, pw := io.Pipe()
+	stallReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, curl+runtimecontract.SyncPath, pr)
+	stallReq.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
+	stallReq.Header.Set(runtimecontract.CheckpointClaimHeader, enc(renewedC))
+	stallResp, err := http.DefaultClient.Do(stallReq)
+	_ = pw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stallResp.Body.Close()
+	if left := readDir(csup.dir("gen")); stallResp.StatusCode != http.StatusRequestTimeout || csup.standby.latched.Load().Checkpoint.Registry != "" || len(left) != 0 {
+		t.Fatalf("stalled body = %d, rec = %+v, staged = %d", stallResp.StatusCode, csup.standby.latched.Load().Checkpoint, len(left))
+	}
+	claimVerifyTimeout, syncReadTimeout = origVerify, origRead
+
 	ctx, cancel := context.WithCancel(t.Context())
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://pod"+runtimecontract.SyncPath, io.NopCloser(cancelOnEOF{bytes.NewReader(first), cancel}))
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -31,6 +32,8 @@ func readCheckpointRecord(filePath string) (runtimecontract.CheckpointRecord, er
 
 const ociManifestAccept = "application/vnd.oci.image.manifest.v1+json"
 
+var claimVerifyTimeout = 30 * time.Second
+
 func doCheckpointRequest(ctx context.Context, client *http.Client, method, rawURL, accept, token string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
@@ -51,6 +54,8 @@ func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtime
 	if loc == nil {
 		return fault{errors.New("invalid checkpoint location"), http.StatusBadRequest}
 	}
+	ctx, cancel := context.WithTimeout(ctx, claimVerifyTimeout)
+	defer cancel()
 	resp, err := doCheckpointRequest(ctx, client, http.MethodHead, loc.JoinPath("manifests", rec.Tag).String(), ociManifestAccept, rec.Token)
 	if err != nil {
 		return fault{fmt.Errorf("verify checkpoint claim: %w", err), http.StatusBadGateway}

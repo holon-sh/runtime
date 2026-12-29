@@ -39,6 +39,8 @@ const (
 	restoreTimeout   = 10 * time.Minute
 )
 
+var syncReadTimeout = 5 * time.Minute
+
 type Config struct {
 	RootDir, ListenAddr, CheckpointFile, CheckpointRegistry string
 	HTTPTransport                                           http.RoundTripper
@@ -365,6 +367,9 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(syncReadTimeout))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 		stagedDir = s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
 		var err error
 		if meta, err = extractTarZstd(r.Body, stagedDir); err != nil {
