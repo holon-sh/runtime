@@ -579,9 +579,9 @@ type restartingApp struct {
 	dir, query string
 }
 
-func newRestartingApp(t *testing.T, delay, reset time.Duration, query string) restartingApp {
+func newRestartingApp(t *testing.T, cfg host.Config, query string) restartingApp {
 	t.Helper()
-	srv := startSupervisor(t, host.Config{RestartDelay: delay, RestartReset: reset})
+	srv := startSupervisor(t, cfg)
 	srv.Client().Timeout = 10 * time.Second
 	return restartingApp{t, srv, t.TempDir(), query}
 }
@@ -677,7 +677,7 @@ func TestAppRestartsAfterExit(t *testing.T) {
 printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 
 	t.Run("requests wait for a restart, and a sync cuts short a hanging one or its backoff", func(t *testing.T) {
-		a := newRestartingApp(t, time.Minute, time.Minute, "page=1&mount=/app/")
+		a := newRestartingApp(t, host.Config{RestartDelay: time.Minute, RestartReset: time.Minute}, "page=1&mount=/app/")
 		if reply := a.get("/"); reply != down {
 			t.Fatalf("before the first save: %s", reply)
 		}
@@ -736,12 +736,11 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 	})
 
 	t.Run("staying up resets the backoff", func(t *testing.T) {
-		a := newRestartingApp(t, time.Minute, 40*time.Millisecond, "")
+		a := newRestartingApp(t, host.Config{RestartDelay: time.Minute, RestartReset: time.Nanosecond}, "")
 		a.save("v1", "", http.StatusOK)
 		serving := a.serves("v1", "")
 		a.kill(serving)
 		serving = a.serves("v1", serving)
-		time.Sleep(140 * time.Millisecond)
 		a.kill(serving)
 		a.serves("v1", serving)
 	})
@@ -751,7 +750,7 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 		"exits before it runs": "",
 	} {
 		t.Run("an app that "+name+" stays down after five restarts until a save", func(t *testing.T) {
-			a := newRestartingApp(t, 5*time.Millisecond, time.Minute, "")
+			a := newRestartingApp(t, host.Config{RestartDelay: 5 * time.Millisecond, RestartReset: time.Minute}, "")
 			a.save("v1", script, http.StatusOK)
 			if script == "" {
 				serving := a.serves("v1", "")

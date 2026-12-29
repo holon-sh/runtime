@@ -59,6 +59,7 @@ type Service struct {
 	Proc                               *child
 	Handler                            http.Handler
 
+	restart func(context.Context) (*Service, error)
 	alive   atomic.Bool
 	exited  chan struct{} // Closed once the router snapshot shows the exit.
 	mu      sync.Mutex
@@ -146,7 +147,6 @@ type actorState struct {
 	nodeNeedsLocal                   bool
 	pageFlag, servesPage             bool
 	app, page                        *Service
-	startApp                         func(context.Context, *outputTail) (*Service, error)
 	genDir                           string
 }
 
@@ -330,9 +330,7 @@ func (s *Supervisor) runActor() {
 			err := s.restartApp()
 			if errors.Is(err, context.Canceled) {
 				// The sync it gave way to may yet be refused.
-				if s.ctx.Err() == nil {
-					restart = time.After(20 * time.Millisecond)
-				}
+				restart = time.After(20 * time.Millisecond)
 				continue
 			}
 			if err != nil {
@@ -379,7 +377,7 @@ func (s *Supervisor) restartApp() error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	app, err := s.actor.startApp(ctx, new(outputTail))
+	app, err := s.actor.app.restart(ctx)
 	if err != nil {
 		return err
 	}
@@ -689,7 +687,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 	if flags.hook && len(rec.Hook) > 0 {
 		oldApp, oldGen := s.actor.app, s.actor.genDir
-		s.actor.app, s.actor.genDir, s.actor.startApp = nil, "", nil
+		s.actor.app, s.actor.genDir = nil, ""
 		s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
 		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
 		_ = removeTree(oldGen)
@@ -698,10 +696,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 
-	startApp := func(ctx context.Context, out *outputTail) (*Service, error) {
-		return s.startApp(ctx, genDir, nEnv.dir, rec.Start, genEnv, out)
-	}
-	newApp, err = startApp(stepCtx, &output)
+	newApp, err = s.startApp(stepCtx, genDir, nEnv.dir, rec.Start, genEnv, &output)
 	if err != nil {
 		return stepFailure(meta.Digest, err, output.String())
 	}
@@ -719,7 +714,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	if !servesPage {
 		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
 	}
-	s.actor.app, s.actor.page, s.actor.genDir, s.actor.startApp = newApp, nextPage, genDir, startApp
+	s.actor.app, s.actor.page, s.actor.genDir = newApp, nextPage, genDir
 
 	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App, next.Page = newApp, nextPage; return true })
 	s.startServiceWatcher(newApp)
@@ -877,6 +872,9 @@ func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, ar
 		},
 	}
 	svc := &Service{Name: "application", Addr: addr, WorkDir: genDir, Proc: proc, Handler: proxy}
+	svc.restart = func(ctx context.Context) (*Service, error) {
+		return s.startApp(ctx, genDir, nodeEnvDir, argv, genEnv, output)
+	}
 	svc.alive.Store(true)
 	return svc, nil
 }
