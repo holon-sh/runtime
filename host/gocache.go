@@ -29,18 +29,18 @@ func seedGoCache() {
 }
 
 func seedTree(src, dst string, link func(rel string) bool) bool {
-	if !filepath.IsAbs(dst) || os.MkdirAll(dst, 0o755) != nil {
+	if !filepath.IsAbs(dst) {
 		return false
 	}
 	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || path == src {
+		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, path)
 		target := filepath.Join(dst, rel)
 		switch {
 		case entry.IsDir():
-			_ = os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, 0o755)
 		case link(rel):
 			_ = os.Symlink(path, target)
 		default:

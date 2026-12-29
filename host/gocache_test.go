@@ -16,10 +16,6 @@ import (
 )
 
 func TestGoCacheSeed(t *testing.T) {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
 	depMod, depGo := "module example.test/dep\ngo 1.27.0\n", "package dep\nfunc Value() string { return \"seed\" }\n"
 	h1 := func(s string) string {
 		sum := sha256.Sum256([]byte(s))
@@ -46,7 +42,7 @@ func TestGoCacheSeed(t *testing.T) {
 	}
 	runGo := func(env []string, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), goBin, args...)
+		cmd := exec.CommandContext(t.Context(), "go", args...)
 		cmd.Dir, cmd.Env = appDir, append(append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off", "GOCACHEPROG="), env...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -68,7 +64,11 @@ func TestGoCacheSeed(t *testing.T) {
 	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "gocache"))
 	for _, seed := range []string{filepath.Join(t.TempDir(), "missing"), seedRoot} {
 		t.Setenv(goSeedEnv, seed)
-		run(t, repository(t, map[string][]byte{})("session"))
+		sup, err := NewSupervisor(t.Context(), Config{RootDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup.Close()
 	}
 	runGo(nil, "mod", "verify")
 	for _, tag := range []string{"-1", "-2"} {
