@@ -13,7 +13,6 @@ import (
 type standby struct {
 	file     string
 	registry *url.URL
-
 	claiming chan struct{}
 	latched  atomic.Pointer[runtimecontract.OverlayClaim]
 }
@@ -24,15 +23,13 @@ func (b *standby) configure() error {
 	if (file == "") == (rawRegistry == "") {
 		return errors.New("exactly one of " + runtimecontract.OverlayFileEnv + " or " + runtimecontract.OverlayRegistryEnv + " must be set")
 	}
-	if rawRegistry == "" {
-		b.file = file
+	if b.file = file; rawRegistry == "" {
 		return nil
 	}
-	registry := runtimecontract.OverlayRegistryOrigin(rawRegistry)
-	if registry == nil {
+	if b.registry = runtimecontract.OverlayRegistryOrigin(rawRegistry); b.registry == nil {
 		return errors.New("invalid " + runtimecontract.OverlayRegistryEnv)
 	}
-	b.registry, b.claiming = registry, make(chan struct{}, 1)
+	b.claiming = make(chan struct{}, 1)
 	return nil
 }
 
@@ -68,25 +65,23 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.OverlayReco
 	if r.Header.Get(runtimecontract.RegistryTokenHeader) == "" {
 		return place, fault{errors.New("missing " + runtimecontract.RegistryTokenHeader), http.StatusUnauthorized}
 	}
+	select {
+	case b.claiming <- struct{}{}:
+	case <-r.Context().Done():
+		return place, errEnded
+	}
 	cur := b.latched.Load()
 	if cur.Overlay.Registry == "" {
-		select {
-		case b.claiming <- struct{}{}:
-		case <-r.Context().Done():
-			return place, errEnded
+		defer func() { <-b.claiming }()
+		if incoming == nil {
+			return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
 		}
-		if cur = b.latched.Load(); cur.Overlay.Registry == "" {
-			defer func() { <-b.claiming }()
-			if incoming == nil {
-				return place, fault{errors.New("standby pod requires " + runtimecontract.OverlayClaimHeader), http.StatusConflict}
-			}
-			if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
-				return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
-			}
-			return incoming.Overlay, b.commit(cur, incoming, verify)
+		if *runtimecontract.OverlayRegistryOrigin(incoming.Overlay.Registry) != *b.registry {
+			return place, fault{errors.New("claim registry does not match " + runtimecontract.OverlayRegistryEnv), http.StatusForbidden}
 		}
-		<-b.claiming
+		return incoming.Overlay, b.commit(cur, incoming, verify)
 	}
+	<-b.claiming
 	if incoming == nil {
 		return cur.Overlay, verify(cur.Overlay)
 	}

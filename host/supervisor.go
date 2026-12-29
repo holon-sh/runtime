@@ -405,23 +405,26 @@ func (s *supervisor) ask(r *http.Request) answer {
 	asked := &job{ctx: r.Context(), token: r.Header.Get(runtimecontract.RegistryTokenHeader), done: make(chan answer, 1)}
 	profile := recipe.Development
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
-	if err == nil && r.URL.Path == runtimecontract.BuildPath {
+	if err != nil {
+		return answer{err: fault{err, http.StatusBadRequest}}
+	}
+	if r.URL.Path == runtimecontract.BuildPath {
 		asked.build, profile = new(runtimecontract.Build), recipe.Deployment
 		err = protocol.DecodeJSONStrict(body, asked.build)
 		asked.reload = runtimecontract.Reload{Source: asked.build.Source, Page: asked.build.Page}
-	} else if err == nil {
+	} else {
 		var request runtimecontract.ReloadRequest
 		err = protocol.DecodeJSONStrict(body, &request)
 		asked.reload, asked.overlay = request.Reload, request.Overlay
 	}
-	if err == nil && !protocol.ValidDigest(asked.reload.Source) {
-		err = errors.New("source must be the digest of an overlay")
-	}
-	if err == nil && asked.reload.Base != "" && !protocol.ValidDigest(asked.reload.Base) {
-		err = errors.New("base must be the digest of an overlay")
-	}
 	if err != nil {
 		return answer{err: fault{err, http.StatusBadRequest}}
+	}
+	if !protocol.ValidDigest(asked.reload.Source) {
+		return answer{err: fault{errors.New("source must be the digest of an overlay"), http.StatusBadRequest}}
+	}
+	if asked.reload.Base != "" && !protocol.ValidDigest(asked.reload.Base) {
+		return answer{err: fault{errors.New("base must be the digest of an overlay"), http.StatusBadRequest}}
 	}
 	select {
 	case s.staging <- struct{}{}:
@@ -429,17 +432,13 @@ func (s *supervisor) ask(r *http.Request) answer {
 	case <-asked.ctx.Done():
 		return answer{err: errEnded}
 	}
-	defer func() {
-		if asked.next != nil {
-			_ = remove(asked.next.dir)
-		}
-	}()
 	if asked.place, err = s.standby.claim(r, func(place runtimecontract.OverlayRecord) error {
 		asked.next, err = s.stage(asked.ctx, s.repository(place, place.Repository, asked.token), asked.reload, asked.overlay, profile)
-		return cmp.Or(err, asked.ctx.Err())
+		return err
 	}); err != nil {
 		return answer{err: asked.why(err)}
 	}
+	defer func() { _ = remove(asked.next.dir) }()
 	s.waiting.Add(1)
 	select {
 	case s.asked <- asked:
