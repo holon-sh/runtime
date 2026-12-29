@@ -113,13 +113,15 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 		}
 	}
 	payload, _ := json.Marshal(map[string]any{"entry": entry, "cwd": genDir, "env": workerEnv})
-	_, _, err = conn.WriteMsgUnix(payload, unix.UnixRights(int(outW.Fd()), int(errW.Fd())), nil)
+	n, _, err := conn.WriteMsgUnix(payload, unix.UnixRights(int(outW.Fd()), int(errW.Fd())), nil)
 	_ = outW.Close()
 	_ = errW.Close()
 
 	var pid int
-	if err == nil {
+	if err == nil && n == len(payload) {
 		_, err = fmt.Fscan(conn, &pid)
+	} else if err == nil {
+		err = io.ErrShortWrite
 	}
 	fail := func(err error) (*child, string, error) {
 		drainPipes()

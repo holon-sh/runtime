@@ -86,7 +86,7 @@ func newChild(ctx context.Context, pgid int, waited <-chan struct{}, grace time.
 		}
 		killPGID(pgid)
 	}
-	if ctx != nil && ctx.Done() != nil {
+	if ctx.Done() != nil {
 		stopCancel := context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
 		go func() { <-c.exited; stopCancel() }()
 	}
@@ -97,7 +97,10 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 	if len(argv) == 0 {
 		return nil, errors.New("empty command")
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	outW, errW, drainPipes, err := openPipes(stdout, stderr)
@@ -123,12 +126,9 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 	go func() {
 		err := cmd.Wait()
 		close(waited)
-		if waitGroup && grace > 0 && (ctx == nil || ctx.Err() == nil) {
+		if waitGroup && grace > 0 && ctx.Err() == nil {
 			deadline := time.Now().Add(grace)
-			for pgidAlive(pgid) && time.Now().Before(deadline) {
-				if ctx != nil && ctx.Err() != nil {
-					break
-				}
+			for pgidAlive(pgid) && ctx.Err() == nil && time.Now().Before(deadline) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			if err == nil && pgidAlive(pgid) {
@@ -148,12 +148,11 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 
 func runStep(ctx context.Context, dir string, argv, env []string, out io.Writer, grace time.Duration) error {
 	c, err := startProc(ctx, dir, argv, env, out, out, grace, true)
-	if err != nil {
-		return fmt.Errorf("%s failed: %w", commandLine(argv), err)
-	}
-	err = <-c.Done()
-	if ctx != nil && ctx.Err() != nil {
-		err = ctx.Err()
+	if err == nil {
+		err = <-c.Done()
+		if ctx != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("%s failed: %w", commandLine(argv), err)

@@ -96,7 +96,9 @@ func postSync(t *testing.T, baseURL, query string, body []byte) (int, runtimecon
 	if query != "" {
 		u += "?" + query
 	}
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -619,13 +621,13 @@ const plan = JSON.parse(fs.readFileSync(path.join(process.cwd(), "plan.json"), "
 const cfg = plan[role], at = f => f && path.join(plan.dir, f);
 const put = (f, s) => { const p = at(f); if (p) { fs.writeFileSync(p + ".tmp", s); fs.renameSync(p + ".tmp", p); } };
 const poll = (f, fn) => (!f || fs.existsSync(at(f))) ? fn() : setTimeout(() => poll(f, fn), 5);
-if (cfg.say) process.stderr.write(cfg.say + "\n");
+if (cfg.Say) process.stderr.write(cfg.Say + "\n");
 let pids = String(process.pid);
-if (cfg.grandchild) pids += " " + cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" }).pid;
-put(cfg.pidFile, pids); put(cfg.touch, "1");
-poll(cfg.wait, () => {
-  if (cfg.fail) process.exit(1);
-  if (cfg.hang) { setInterval(() => {}, 60000); return; }
+if (cfg.Grandchild) pids += " " + cp.spawn(process.execPath, ["-e", 'process.on("SIGTERM",()=>{});setInterval(()=>{},60000)'], { stdio: "ignore" }).pid;
+put(cfg.PIDFile, pids); put(cfg.Touch, "1");
+poll(cfg.Wait, () => {
+  if (cfg.Fail) process.exit(1);
+  if (cfg.Hang) { setInterval(() => {}, 60000); return; }
   if (role === "page") {
     fs.mkdirSync(path.join(process.cwd(), "dist", "mcp"), { recursive: true });
     fs.writeFileSync(path.join(process.cwd(), "dist", "mcp", "index.html"), "<html>view</html>");
@@ -635,7 +637,7 @@ poll(cfg.wait, () => {
       res.writeHead(404); res.end();
     });
     const ctrl = http.createServer((req, res) => { req.resume(); res.writeHead(204); res.end(); });
-    web.listen(Number(PORT), HOST, () => { try { fs.unlinkSync(sock); } catch {} ctrl.listen(sock, () => put(cfg.ready, "1")); });
+    web.listen(Number(PORT), HOST, () => { try { fs.unlinkSync(sock); } catch {} ctrl.listen(sock, () => put(cfg.Ready, "1")); });
     process.on("SIGTERM", () => { ctrl.close(); web.close(() => process.exit(0)); });
     return;
   }
@@ -643,7 +645,7 @@ poll(cfg.wait, () => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ pid: process.pid, distMcp: fs.existsSync(path.join(process.cwd(), "dist", "mcp", "index.html")) }));
   });
-  server.listen(Number(process.env.PORT), process.env.HOST, () => { put(cfg.ready, "1"); if (cfg.exitAfter) poll(cfg.exitAfter, () => process.exit(1)); });
+  server.listen(Number(process.env.PORT), process.env.HOST, () => { put(cfg.Ready, "1"); if (cfg.ExitAfter) poll(cfg.ExitAfter, () => process.exit(1)); });
   process.on("SIGTERM", () => server.close(() => process.exit(0)));
 });
 `
@@ -651,15 +653,8 @@ poll(cfg.wait, () => {
 
 	srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
 	type rolePlan struct {
-		Touch      string `json:"touch,omitempty"`
-		Wait       string `json:"wait,omitempty"`
-		Ready      string `json:"ready,omitempty"`
-		ExitAfter  string `json:"exitAfter,omitempty"`
-		PIDFile    string `json:"pidFile,omitempty"`
-		Say        string `json:"say,omitempty"`
-		Grandchild bool   `json:"grandchild,omitempty"`
-		Fail       bool   `json:"fail,omitempty"`
-		Hang       bool   `json:"hang,omitempty"`
+		Touch, Wait, Ready, ExitAfter, PIDFile, Say string
+		Grandchild, Fail, Hang                      bool
 	}
 	syncPlan := func(dir, mount, ui string, app, page rolePlan) (int, runtimecontract.SyncReply) {
 		t.Helper()
@@ -742,13 +737,11 @@ import http.server, importlib, json, os, signal, socket, subprocess, sys, time
 from contextlib import suppress
 from pathlib import Path
 
-def put(p, s):
-    if p: Path(p + ".tmp").write_text(s); os.replace(p + ".tmp", p)
+put = lambda p, s: p and (Path(p + ".tmp").write_text(s), os.replace(p + ".tmp", p))
+say = lambda s: s and (sys.stderr.write(s), sys.stderr.flush())
 def wait_for(p, sec):
     dl = time.monotonic() + sec
     while p and not os.path.exists(p) and time.monotonic() < dl: time.sleep(0.005)
-def say(s):
-    if s: sys.stderr.write(s); sys.stderr.flush()
 
 def serve_entry():
     cfg = json.loads(Path("plan.json").read_text())
@@ -801,7 +794,8 @@ try:
             in_handoff = True
             try:
                 if (pid := os.fork()) == 0:
-                    srv.close(); conn.close(); os.setpgrp()
+                    srv.close(); conn.close()
+                    with suppress(OSError): os.setsid()
                     signal.signal(signal.SIGTERM, signal.SIG_DFL); signal.signal(signal.SIGCHLD, signal.SIG_DFL)
                     for tgt, fd in enumerate(fds[:2], 1): os.dup2(fd, tgt)
                     for fd in set(fds) - {1, 2}: os.close(fd)
@@ -865,12 +859,24 @@ finally:
 		zLog := filepath.Join(t.TempDir(), "z.log")
 		installPy(t, zLog, "")
 		srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
+		fail422 := func(lock, val string, plan map[string]any, extra ...string) string {
+			t.Helper()
+			code, reply := postSync(t, srv.URL, "", pyArc(t, lock, stdProj, val, plan, extra...))
+			if code != http.StatusUnprocessableEntity {
+				t.Fatalf("sync %s = %d %+v, want 422", val, code, reply)
+			}
+			return reply.Output
+		}
+		lastZ := func() (int, int) {
+			fs := strings.Fields(mustRead(zLog))
+			p, _ := strconv.Atoi(fs[len(fs)-1])
+			return p, len(fs)
+		}
 
 		r1 := mustSync(t, srv.URL, lock1, stdProj, "v1", nil)
-		zPIDs := strings.Fields(mustRead(zLog))
-		z1, _ := strconv.Atoi(zPIDs[0])
-		if len(zPIDs) != 1 || r1.Val != "v1" || r1.PPID != z1 || !strings.HasSuffix(r1.CWD, filepath.Join("gen", "1")) {
-			t.Fatalf("unexpected v1: %+v zPIDs=%v", r1, zPIDs)
+		z1, n := lastZ()
+		if n != 1 || r1.Val != "v1" || r1.PPID != z1 || !strings.HasSuffix(r1.CWD, filepath.Join("gen", "1")) {
+			t.Fatalf("unexpected v1: %+v z1=%d n=%d", r1, z1, n)
 		}
 
 		drainMark, v4Hit := filepath.Join(t.TempDir(), "drain"), filepath.Join(t.TempDir(), "v4")
@@ -881,15 +887,13 @@ finally:
 		waitPIDDead(t, r1.PID)
 
 		r3 := mustSync(t, srv.URL, lock1, stdProj, "v3", nil)
-		if code, reply := postSync(t, srv.URL, "", pyArc(t, lock1, stdProj, "v4", map[string]any{"mode": "crash", "touch": v4Hit, "wait": drainMark, "say": "Traceback: broken\n"})); code != http.StatusUnprocessableEntity || reply.Output != "Traceback: broken\n" {
-			t.Fatalf("overlap crash = %d %q, want 422 %q", code, reply.Output, "Traceback: broken\n")
+		if out := fail422(lock1, "v4", map[string]any{"mode": "crash", "touch": v4Hit, "wait": drainMark, "say": "Traceback: broken\n"}); out != "Traceback: broken\n" {
+			t.Fatalf("overlap crash output = %q, want %q", out, "Traceback: broken\n")
 		}
 		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r3.PID {
 			t.Fatalf("v3 disturbed: %+v", cur)
 		}
-		if code, _ := postSync(t, srv.URL, "", pyArc(t, lock1, stdProj, "bad", nil, "badpid")); code != http.StatusUnprocessableEntity {
-			t.Fatalf("badpid = %d, want 422", code)
-		}
+		fail422(lock1, "bad", nil, "badpid")
 
 		_ = syscall.Kill(r3.PID, syscall.SIGKILL)
 		waitUntil(t, "pidfd watcher did not clear snapshot", func() bool {
@@ -923,23 +927,22 @@ finally:
 			p, _ := strconv.Atoi(f)
 			waitPIDDead(t, p)
 		}
-		if r6 := mustSync(t, srv.URL, lock1, stdProj, "v6", nil); r6.PPID != z1 || len(strings.Fields(mustRead(zLog))) != 1 {
-			t.Fatalf("expected warm zygote %d after cancel, got %+v", z1, r6)
+		r6 := mustSync(t, srv.URL, lock1, stdProj, "v6", nil)
+		if _, n := lastZ(); r6.PPID != z1 || n != 1 {
+			t.Fatalf("expected warm zygote %d after cancel, got %+v n=%d", z1, r6, n)
 		}
 
-		if code, _ := postSync(t, srv.URL, "", pyArc(t, lock2, stdProj, "bad-env", map[string]any{"mode": "crash", "say": "env-boom\n"})); code != http.StatusUnprocessableEntity {
-			t.Fatalf("failed new-env = %d, want 422", code)
-		}
-		zUncommitted, _ := strconv.Atoi(strings.Fields(mustRead(zLog))[1])
+		fail422(lock2, "bad-env", map[string]any{"mode": "crash", "say": "env-boom\n"})
+		zUncommitted, _ := lastZ()
+		waitPIDDead(t, z1)
 		waitPIDDead(t, zUncommitted)
-
+		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r6.PID {
+			t.Fatalf("previous worker died on failed env change: got %+v want %d", cur, r6.PID)
+		}
 		r7 := mustSync(t, srv.URL, lock2, stdProj, "v7", nil)
-		zPIDs = strings.Fields(mustRead(zLog))
-		z2, _ := strconv.Atoi(zPIDs[len(zPIDs)-1])
-		if r7.PPID != z2 || z2 == z1 {
+		if z2, _ := lastZ(); r7.PPID != z2 || z2 == z1 {
 			t.Fatalf("expected new zygote for lock2: r7=%+v z1=%d z2=%d", r7, z1, z2)
 		}
-		waitPIDDead(t, z1)
 	})
 
 	t.Run("legacy fallback, upgrade re-enable, and Close cleanup", func(t *testing.T) {
@@ -950,6 +953,7 @@ finally:
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(sup.Close)
 		srv := httptest.NewServer(sup)
 		defer srv.Close()
 
