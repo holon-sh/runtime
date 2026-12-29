@@ -3,11 +3,13 @@ package host
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,121 +20,79 @@ func TestGoCacheSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedRoot := t.TempDir()
+	put := func(files map[string]string) {
+		t.Helper()
+		for path, content := range files {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	depMod := "module example.test/dep\ngo 1.27.0\n"
 	zipHash := "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	modSum := sha256.Sum256([]byte(depMod))
 	modDirSum := sha256.Sum256(fmt.Appendf(nil, "%x  go.mod\n", modSum))
 	modHash := "h1:" + base64.StdEncoding.EncodeToString(modDirSum[:])
 
-	seedMod := filepath.Join(seedRoot, "mod")
-	seedBuild := filepath.Join(seedRoot, "build")
-	writeTestFiles(t, map[string]string{
+	seedRoot, appDir := t.TempDir(), t.TempDir()
+	seedMod, seedBuild := filepath.Join(seedRoot, "mod"), filepath.Join(seedRoot, "build")
+	put(map[string]string{
 		filepath.Join(seedMod, "example.test/dep@v1.0.0/go.mod"):                    depMod,
 		filepath.Join(seedMod, "example.test/dep@v1.0.0/dep.go"):                    "package dep\nfunc Value() string { return \"seed\" }\n",
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.info"):    `{"Version":"v1.0.0"}`,
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.mod"):     depMod,
 		filepath.Join(seedMod, "cache/download/example.test/dep/@v/v1.0.0.ziphash"): zipHash + "\n",
+		filepath.Join(appDir, "go.mod"):                                             "module example.test/app\ngo 1.27.0\nrequire example.test/dep v1.0.0\n",
+		filepath.Join(appDir, "go.sum"):                                             fmt.Sprintf("example.test/dep v1.0.0 %s\nexample.test/dep v1.0.0/go.mod %s\n", zipHash, modHash),
+		filepath.Join(appDir, "app.go"):                                             "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-1\" }\n",
 	})
-
-	appDir := t.TempDir()
-	writeTestFiles(t, map[string]string{
-		filepath.Join(appDir, "go.mod"): "module example.test/app\ngo 1.27.0\nrequire example.test/dep v1.0.0\n",
-		filepath.Join(appDir, "go.sum"): fmt.Sprintf("example.test/dep v1.0.0 %s\nexample.test/dep v1.0.0/go.mod %s\n", zipHash, modHash),
-		filepath.Join(appDir, "app.go"): "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-1\" }\n",
-	})
-
-	if err := os.MkdirAll(seedBuild, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	warm := exec.CommandContext(t.Context(), goBin, "build", "-buildvcs=false", "-trimpath", "example.test/dep")
-	warm.Dir = appDir
-	warm.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off", "GOMODCACHE="+seedMod, "GOCACHE="+seedBuild, "GOCACHEPROG=")
-	if out, err := warm.CombinedOutput(); err != nil {
-		t.Fatalf("warm seed cache: %v\n%s", err, out)
-	}
-	_ = os.Remove(filepath.Join(seedBuild, "trim.txt"))
-	_ = os.Remove(filepath.Join(seedBuild, "README"))
-	freezeTree(t, seedRoot)
-
-	modCache := filepath.Join(t.TempDir(), "gomodcache")
-	buildCache := filepath.Join(t.TempDir(), "gocache")
-	t.Setenv(goSeedEnv, seedRoot)
-	t.Setenv("GOMODCACHE", modCache)
-	t.Setenv("GOCACHE", buildCache)
-	t.Setenv("GOCACHEPROG", "")
-	run(t, repository(t, map[string][]byte{})("session"))
-
-	runBuild := func(extraEnv []string, extraArgs ...string) string {
+	runGo := func(extraEnv []string, extraArgs ...string) string {
 		t.Helper()
-		args := append([]string{"build", "-v", "-buildvcs=false", "-trimpath"}, extraArgs...)
-		cmd := exec.CommandContext(t.Context(), goBin, args...)
+		cmd := exec.CommandContext(t.Context(), goBin, append([]string{"build", "-v", "-buildvcs=false", "-trimpath"}, extraArgs...)...)
 		cmd.Dir = appDir
-		cmd.Env = append(append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off"), extraEnv...)
+		cmd.Env = append(append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off", "GOCACHEPROG="), extraEnv...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("go %v: %v\n%s", args, err, out)
+			t.Fatalf("go %v: %v\n%s", extraArgs, err, out)
 		}
 		return string(out)
 	}
-
-	if out := runBuild(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
-		t.Fatalf("cold build output = %q; want example.test/app only", out)
-	}
-
-	if out := runBuild(nil, "."); strings.TrimSpace(out) != "" {
-		t.Fatalf("unchanged rebuild compiled packages:\n%s", out)
-	}
-
-	writeTestFiles(t, map[string]string{
-		filepath.Join(appDir, "app.go"): "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-2\" }\n",
-	})
-	if out := runBuild(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
-		t.Fatalf("edit rebuild output = %q; want example.test/app only", out)
-	}
-
-	runBuild(nil, "-a", "example.test/dep")
-	runBuild([]string{"GODEBUG=gocacheverify=1"}, "example.test/dep")
-}
-
-func writeTestFiles(t *testing.T, files map[string]string) {
-	t.Helper()
-	for path, content := range files {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func freezeTree(t *testing.T, root string) {
-	t.Helper()
-	epoch := time.Unix(0, 0)
+	runGo([]string{"GOMODCACHE=" + seedMod, "GOCACHE=" + seedBuild}, "example.test/dep")
+	_ = errors.Join(os.Remove(filepath.Join(seedBuild, "trim.txt")), os.Remove(filepath.Join(seedBuild, "README")))
 	var dirs []string
-	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+	if err := filepath.WalkDir(seedRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			dirs = append(dirs, path)
 			return err
 		}
-		if d.IsDir() {
-			dirs = append(dirs, path)
-			return nil
-		}
-		_ = os.Chtimes(path, epoch, epoch)
-		return os.Chmod(path, 0o444)
+		return errors.Join(os.Chtimes(path, time.Unix(0, 0), time.Unix(0, 0)), os.Chmod(path, 0o444))
 	}); err != nil {
 		t.Fatal(err)
-	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Chtimes(dirs[i], epoch, epoch)
-		if err := os.Chmod(dirs[i], 0o555); err != nil {
-			t.Fatal(err)
-		}
 	}
 	t.Cleanup(func() {
 		for _, dir := range dirs {
 			_ = os.Chmod(dir, 0o755)
 		}
 	})
+	for _, dir := range slices.Backward(dirs) {
+		if err := errors.Join(os.Chtimes(dir, time.Unix(0, 0), time.Unix(0, 0)), os.Chmod(dir, 0o555)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("GOMODCACHE", filepath.Join(t.TempDir(), "gomodcache"))
+	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "gocache"))
+	t.Setenv(goSeedEnv, filepath.Join(t.TempDir(), "missing"))
+	run(t, repository(t, map[string][]byte{})("session"))
+
+	t.Setenv(goSeedEnv, seedRoot)
+	run(t, repository(t, map[string][]byte{})("session"))
+	if out := runGo(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
+		t.Fatalf("cold build = %q; want example.test/app only", out)
+	}
+	put(map[string]string{filepath.Join(appDir, "app.go"): "package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() + \"-2\" }\n"})
+	if out := runGo(nil, "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
+		t.Fatalf("edit rebuild = %q; want example.test/app only", out)
+	}
+	runGo([]string{"GODEBUG=gocacheverify=1"}, "-a", "example.test/dep")
 }

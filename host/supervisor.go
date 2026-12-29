@@ -132,9 +132,10 @@ func Run(ctx context.Context) error {
 		s.seeded = append(s.seeded, entry.Name())
 	}
 	// A writable volume outlives the container, and what an earlier boot left there is of no use.
-	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty(), seedGoCache()); err != nil {
+	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty()); err != nil {
 		return err
 	}
+	seedGoCache()
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", ":"+cmp.Or(os.Getenv("PORT"), "3000"))
 	if err != nil {
 		return err

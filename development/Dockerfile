@@ -13,11 +13,11 @@ ADD --checksum=sha256:7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae4
 RUN unzip -q /fnm-$TARGETARCH.zip -d /out && chmod 0755 /out/fnm
 # The standard library, compiled as for a Go app. Of the flags of that build, only -trimpath matters to the compiler.
 RUN GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go install -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH std
-RUN mkdir -p /tmp/warm /out/go/mod /out/go/build \
+RUN mkdir -p /tmp/warm \
  && printf 'module warm\ngo 1.27.0\n' > /tmp/warm/go.mod \
- && (cd /tmp/warm \
-     && GOMODCACHE=/out/go/mod GOCACHE=/tmp/warm-cache GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go get github.com/holon-sh/sdk-go@$SDK_GO_VERSION \
-     && GOMODCACHE=/out/go/mod GOCACHE=/out/go/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH go build -buildvcs=false -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files) \
+ && (cd /tmp/warm && export GOMODCACHE=/out/go/mod GODEBUG=installgoroot=all CGO_ENABLED=0 GOARCH=$TARGETARCH \
+     && GOCACHE=/tmp/warm-cache go get github.com/holon-sh/sdk-go@$SDK_GO_VERSION \
+     && GOCACHE=/out/go/build go build -buildvcs=false -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files) \
  && find /out/go/mod/cache/download -type f ! \( -name '*.info' -o -name '*.mod' -o -name '*.ziphash' \) -delete \
  && rm -rf /tmp/warm /tmp/warm-cache /out/go/mod/cache/download/sumdb /out/go/build/README /out/go/build/trim.txt \
  && find /out/go/build -type d -empty -delete \
