@@ -27,6 +27,8 @@ const (
 	maxPlanBytes    = 4 << 20
 )
 
+type writerOnly struct{ io.Writer }
+
 var (
 	syncTempSeq     atomic.Uint64
 	copyBufPool     = sync.Pool{New: func() any { return new([32 << 10]byte) }}
@@ -168,7 +170,7 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 				return treeMeta{}, err
 			}
 			fh.Reset()
-			n, cErr := io.CopyBuffer(f, io.TeeReader(io.LimitReader(tr, hdr.Size), fh), buf[:])
+			n, cErr := io.CopyBuffer(writerOnly{f}, io.TeeReader(io.LimitReader(tr, hdr.Size), fh), buf[:])
 			if err := errors.Join(cErr, f.Chmod(perm), f.Close()); err != nil {
 				return treeMeta{}, err
 			}
