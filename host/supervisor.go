@@ -8,651 +8,1021 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"maps"
+	"mime"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"oras.land/oras-go/v2/registry/remote"
 )
 
-// reloadDirEnv names the directory the development image unpacks the app's source into, and seedEnv the directory
-// whose contents it starts from: the toolchains.
 const (
-	reloadDirEnv = "HOLON_RELOAD_DIR"
-	seedEnv      = "HOLON_SOURCE_SEED"
+	defaultRootDir   = "/app"
+	defaultStepGrace = 5 * time.Second
+	defaultStopGrace = 5 * time.Second
+	pageDrainWait    = 50 * time.Millisecond
+	outputTailBytes  = 16 << 10
+	restoreTimeout   = 10 * time.Minute
+
+	defaultRestartDelay = time.Second
+	defaultRestartReset = 30 * time.Second
+	restartTimeout      = time.Minute
+	restartLimit        = 5
 )
 
-type supervisor struct {
-	root string
-	// client reaches the registry and the children, and control the page server's socket.
-	client, control *http.Client
-	// app is the running app, and page the running development server of its page. Requests are proxied to them.
-	app, page atomic.Pointer[child]
-	// paged says that page serves the app's page, also while it is down, and not the app. The loop alone changes it.
-	paged atomic.Bool
-	// idle says that the pod does nothing until it is asked, so that no child is coming unless a request waits. The
-	// loop alone changes it.
-	idle atomic.Bool
-	// staging has room for the requests whose overlays may lie beside the source directory at once.
-	staging chan struct{}
-	// base is the last base that a save lay over, once there was one. Nothing changes it, but another can take its
-	// place, which basing guards.
-	base   unpacked
-	basing sync.RWMutex
-	// asked carries the requests whose overlays are staged to the loop, which alone changes the source directory,
-	// the children, and the fields below. waiting counts those that it has yet to take.
-	asked   chan *job
-	waiting atomic.Int32
-	held    tree
-	// returning says that the pod is going back to its record by itself, and not doing what a request asks.
-	returning bool
-	// seeded names what the seed puts in the source directory: the toolchains, which no overlay may take the place
-	// of. It does not change.
-	seeded []string
+type Config struct {
+	RootDir, ListenAddr, CheckpointFile string
+	HTTPTransport                       http.RoundTripper
+	StepGrace, StopGrace                time.Duration
+	// RestartDelay is the wait before the second restart in a row. Each further one doubles it.
+	// RestartReset is how long a restarted app must run before the next exit counts as the first.
+	RestartDelay, RestartReset time.Duration
 }
 
-// job is a reload or a build that was asked for, with its overlay staged.
-type job struct {
-	ctx    context.Context
-	place  runtimecontract.OverlayRecord
-	token  string
-	reload runtimecontract.Reload
-	// overlay is the one that reload names, if the request brought it.
-	overlay []byte
-	// build is what a build asks for, and nil for a reload.
-	build *runtimecontract.Build
-	next  *staged
-	done  chan answer
+type Service struct {
+	Name, Addr, Mount, WorkDir, Socket string
+	PageClient                         *http.Client
+	Proc                               *child
+	Handler                            http.Handler
+
+	alive   atomic.Bool
+	exited  chan struct{} // Closed once the router snapshot shows the exit.
+	mu      sync.Mutex
+	retired bool
+	wg      sync.WaitGroup
 }
 
-// why returns err, or that asked ended if it has: whatever failed then, that is the reason.
-func (asked *job) why(err error) error {
-	if err != nil && asked.ctx.Err() != nil {
-		return errEnded
+func (svc *Service) Alive() bool { return svc != nil && svc.alive.Load() }
+
+func (svc *Service) acquire() bool {
+	if svc == nil {
+		return false
 	}
-	return err
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if svc.retired || !svc.alive.Load() {
+		return false
+	}
+	svc.wg.Add(1)
+	return true
 }
 
-type answer struct {
-	err   error
-	reply runtimecontract.BuildReply
-}
+func (svc *Service) release() { svc.wg.Done() }
 
-// fault is an error with the HTTP status that says whose it is. An error without one is an install, a build or a start
-// that failed, or the pod's own.
-type fault struct {
-	error
-	status int
-}
-
-func (f fault) Unwrap() error { return f.error }
-
-var (
-	// errUnusable marks a volume on which the supervisor could neither change the source directory nor start it again.
-	errUnusable = errors.New("the source directory is unusable")
-	errEnded    = fault{errors.New("the request ended, or the pod is stopping"), http.StatusServiceUnavailable}
-	// errGaveWay ends the pod's return to its record when a request waits.
-	errGaveWay = errors.New("a request came")
-)
-
-var (
-	// returnLimit is how long the pod's return may take. It is twice what the platform gives a save, because it can
-	// have to install at once what several saves did.
-	returnLimit = 10 * time.Minute
-	// returnPause is how long the pod waits before it tries again to read what it recorded.
-	returnPause = 5 * time.Second
-	// restartTimeout is how long an in-place restart waits for the app to accept connections.
-	restartTimeout = time.Minute
-	// restartDelay is the wait before the second consecutive restart; each further attempt doubles it.
-	restartDelay = time.Second
-	// restartReset is how long a restarted app must run before the crash count resets.
-	restartReset = 30 * time.Second
-	// restartLimit is how many consecutive restarts the pod tries before waiting for the next save.
-	restartLimit = 5
-)
-
-// Run serves PORT and proxies it to the app, which it starts in the source directory with a loopback HOST and PORT of
-// the app's own. The app starts from the overlay this pod's session recorded, or else from the first reload. Where a
-// reload says at which path browsers load the app's page, Run can start the page's development server beside the app,
-// and proxies the requests for the page to that.
-func Run(ctx context.Context) error {
-	root := os.Getenv(reloadDirEnv)
-	if !filepath.IsAbs(root) {
-		return errors.New(reloadDirEnv + " must name the source directory")
+func (svc *Service) drainAndStop(ctxDone <-chan struct{}, maxWait time.Duration) {
+	if svc == nil {
+		return
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	s := &supervisor{root: root, client: &http.Client{Transport: transport}, control: controlClient(socket(root)), staging: make(chan struct{}, 4), asked: make(chan *job)}
-	seeded, err := os.ReadDir(os.Getenv(seedEnv))
-	if err != nil {
-		return err
-	}
-	for _, entry := range seeded {
-		s.seeded = append(s.seeded, entry.Name())
-	}
-	// A writable volume outlives the container, and what an earlier boot left there is of no use.
-	if err := errors.Join(remove(s.beside()), os.MkdirAll(s.beside(), 0o700), s.empty()); err != nil {
-		return err
-	}
-	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", ":"+cmp.Or(os.Getenv("PORT"), "3000"))
-	if err != nil {
-		return err
-	}
-	ctx, end := context.WithCancel(ctx)
-	defer end()
-	server := &http.Server{
-		Handler: s, ReadHeaderTimeout: 10 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	err = s.loop(ctx, served)
-	// Whoever still waits is told so before the pod is gone.
-	end()
-	closing, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = server.Shutdown(closing)
-	s.stop()
-	return err
-}
-
-// stop leaves no child running.
-func (s *supervisor) stop() {
-	s.app.Swap(nil).stop()
-	s.page.Swap(nil).stop()
-}
-
-// loop is the one owner of the source directory and the app. It does what is asked, one request at a time. At boot, and
-// after a request that left no app running, it returns to the overlay the pod recorded. An app that exits by itself it
-// restarts in place with backoff, giving way to any request. It ends with the server, when it cannot read at boot what
-// the pod recorded, or over a directory it cannot put right in place: the container then starts again from nothing.
-func (s *supervisor) loop(ctx context.Context, served <-chan error) error {
-	var crashed *child
-	var attempts int
-	var again <-chan time.Time
-	for boot, restoring := true, true; ; boot = false {
-		if again == nil && (restoring || crashed != nil) {
-			s.returning = true
-			var err error
-			if restoring {
-				err = s.restore(ctx)
-			} else {
-				err = s.relaunch(ctx, crashed)
-			}
-			s.returning = false
-			unread := status(err) == http.StatusBadGateway
-			switch {
-			case ctx.Err() != nil:
-				return ctx.Err()
-			case errors.Is(err, errUnusable) || boot && unread:
-				return fmt.Errorf("recorded overlay: %w", err)
-			case errors.Is(err, errGaveWay):
-				// Whoever it gave way to may have left.
-				again = time.After(20 * time.Millisecond)
-			case err != nil && restoring:
-				fmt.Fprintln(os.Stderr, "the recorded overlay does not run:", err)
-				if unread {
-					again = time.After(returnPause)
-				} else {
-					restoring = false
-				}
-			case err != nil:
-				fmt.Fprintln(os.Stderr, "restart application:", err)
-				if attempts++; attempts < restartLimit {
-					again = time.After(restartDelay << (attempts - 1))
-				} else {
-					crashed = nil
-				}
-			default:
-				if crashed != nil {
-					attempts++
-				}
-				restoring, crashed = false, nil
-			}
-		}
-		var exited <-chan struct{}
-		app := s.app.Load()
-		if app != nil {
-			exited = app.done
-		}
-		s.idle.Store(again == nil || crashed != nil && attempts > 0)
+	svc.mu.Lock()
+	svc.retired = true
+	svc.mu.Unlock()
+	if maxWait > 0 {
+		done := make(chan struct{})
+		go func() { svc.wg.Wait(); close(done) }()
+		timer := time.NewTimer(maxWait)
 		select {
-		case next := <-s.asked:
-			if next.ctx.Err() != nil {
-				s.waiting.Add(-1)
-				next.done <- answer{err: errEnded}
-				continue
-			}
-			s.idle.Store(false)
-			s.waiting.Add(-1)
-			crashed, attempts, again = nil, 0, nil
-			if err := s.do(ctx, next); err != nil {
-				return err
-			}
-			restoring = s.app.Load() == nil
-		case <-exited:
-			fmt.Fprintln(os.Stderr, app.name, "exited:", app.command.ProcessState)
-			if time.Since(app.started) >= restartReset {
-				attempts = 0
-			}
-			if attempts < restartLimit {
-				crashed = app
-				if attempts == 0 {
-					s.idle.Store(false)
-				} else {
-					again = time.After(restartDelay << (attempts - 1))
-				}
-			}
-			s.app.Store(nil)
-		case <-again:
-			s.idle.Store(false)
-			again = nil
-		case err := <-served:
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-done:
+			timer.Stop()
+		case <-ctxDone:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	svc.Proc.Stop()
+	if svc.PageClient != nil {
+		svc.PageClient.CloseIdleConnections()
+	}
+	if svc.Socket != "" {
+		_ = os.Remove(svc.Socket)
+	}
+}
+
+type RouterSnapshot struct {
+	App, Page  *Service
+	Busy       bool
+	Restarting bool // A restart is scheduled, and requests do not wait for it.
+	Changed    chan struct{}
+}
+
+type syncFlags struct {
+	page, hook bool
+	mount      string
+}
+
+type syncRequest struct {
+	ctx       context.Context
+	stagedDir string
+	meta      treeMeta
+	flags     syncFlags
+	done      chan syncOutcome
+}
+
+type syncOutcome struct {
+	status int
+	reply  runtimecontract.SyncReply
+}
+
+type actorState struct {
+	genCounter                       uint64
+	meta                             treeMeta
+	pageMeta                         *treeMeta
+	pageEnvDir                       string
+	nonPageDigest, mount             string
+	pyEnvDir, nodeEnvDir, nodeDepKey string
+	nodeNeedsLocal                   bool
+	pageFlag, servesPage             bool
+	app, page                        *Service
+	startApp                         func(context.Context) (*Service, error)
+	genDir                           string
+}
+
+type Supervisor struct {
+	cfg           Config
+	root          string
+	httpTransport http.RoundTripper
+	httpClient    *http.Client
+
+	ctx           context.Context
+	cancel        context.CancelFunc
+	snapMu        sync.Mutex
+	snapshot      atomic.Pointer[RouterSnapshot]
+	pendingSyncs  int
+	actorBusy     bool
+	restoreCancel context.CancelFunc
+	stageSeq      atomic.Uint64
+
+	requests  chan *syncRequest
+	actor     actorState
+	envMu     sync.Mutex
+	envRefs   map[string]int
+	closeOnce sync.Once
+	actorDone chan struct{}
+	bgWG      sync.WaitGroup
+}
+
+func (s *Supervisor) dir(parts ...string) string {
+	return filepath.Join(append([]string{s.root}, parts...)...)
+}
+
+func Run(ctx context.Context) error {
+	sup, err := NewSupervisor(ctx, Config{
+		RootDir:        cmp.Or(strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)), defaultRootDir),
+		ListenAddr:     ":" + cmp.Or(os.Getenv("PORT"), "3000"),
+		CheckpointFile: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
+	})
+	if err != nil {
+		return err
+	}
+	defer sup.Close()
+
+	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", sup.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: sup, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	served := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		served <- err
+	}()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		<-served
+		return ctx.Err()
+	}
+}
+
+func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
+	root := filepath.Clean(cmp.Or(strings.TrimSpace(cfg.RootDir), strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)), defaultRootDir))
+	if !filepath.IsAbs(root) {
+		return nil, fmt.Errorf("host: root dir must be absolute (got %q)", root)
+	}
+	cfg.RootDir, cfg.ListenAddr = root, cmp.Or(cfg.ListenAddr, ":"+cmp.Or(os.Getenv("PORT"), "3000"))
+	cfg.StepGrace, cfg.StopGrace = cmp.Or(cfg.StepGrace, defaultStepGrace), cmp.Or(cfg.StopGrace, defaultStopGrace)
+	cfg.RestartDelay, cfg.RestartReset = cmp.Or(cfg.RestartDelay, defaultRestartDelay), cmp.Or(cfg.RestartReset, defaultRestartReset)
+	transport := cfg.HTTPTransport
+	if transport == nil {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil
+		transport = t
+	}
+	for _, sub := range []string{"envs", "gen", "cache", ".cache", "run", "tmp", "home"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			return nil, fmt.Errorf("host: mkdir %s: %w", sub, err)
+		}
+	}
+	sweepStartup(filepath.Join(root, "gen"), filepath.Join(root, "envs"), filepath.Join(root, "run"), filepath.Join(root, "tmp"))
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	s := &Supervisor{
+		cfg: cfg, root: root, httpTransport: transport, httpClient: &http.Client{Transport: transport},
+		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
+		actorBusy: cfg.CheckpointFile != "",
+	}
+	s.snapshot.Store(&RouterSnapshot{Busy: s.actorBusy, Changed: make(chan struct{})})
+	go func() { defer close(s.actorDone); s.runActor() }()
+	return s, nil
+}
+
+func sweepStartup(genRoot, envsDir, runDir, tmpDir string) {
+	for _, dir := range []string{genRoot, runDir, tmpDir} {
+		for _, e := range readDir(dir) {
+			_ = removeTree(filepath.Join(dir, e.Name()))
+		}
+	}
+	for _, e := range readDir(envsDir) {
+		p := filepath.Join(envsDir, e.Name())
+		if strings.HasPrefix(e.Name(), ".stage-") || !fileExists(filepath.Join(p, envReadyMarker)) {
+			_ = removeTree(p)
+		} else {
+			_ = removeTree(filepath.Join(p, ".gen"))
 		}
 	}
 }
 
-// relaunch starts an exited app again from the prepared source directory, giving way to any request.
-func (s *supervisor) relaunch(ctx context.Context, app *child) error {
-	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
-	defer cancel()
-	return s.unasked(ctx, func(ctx context.Context) error {
-		return s.launch(ctx, app.running, app.command.Args, io.Discard)
+func (s *Supervisor) Close() {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		s.updateSnapshot(func(next *RouterSnapshot) bool {
+			if s.restoreCancel != nil {
+				s.restoreCancel()
+			}
+			next.App, next.Page, s.actorBusy = nil, nil, false
+			return true
+		})
+		<-s.actorDone
+		s.actor.app.drainAndStop(s.ctx.Done(), 0)
+		s.actor.page.drainAndStop(s.ctx.Done(), 0)
+		s.bgWG.Wait()
 	})
 }
 
-// restore reloads the overlay this pod recorded, which is the last one it started and recorded. It is the least of what
-// the pod does. It gives way to any request, which goes on from what is there: at once where that costs nothing, or else
-// at the end of the tool that is running, if someone still waits then. A tool is not cut short for a request, whose
-// caller may be gone by the time the pod has started again from the toolchains. returnLimit bounds it all instead.
-func (s *supervisor) restore(ctx context.Context) error {
-	ctx, cancel := context.WithTimeoutCause(ctx, returnLimit, fmt.Errorf("it did not start within %s", returnLimit))
-	defer cancel()
-	var next *staged
-	var back *runtimecontract.Reload
-	if err := s.unasked(ctx, func(ctx context.Context) error {
-		place, err := where()
-		if err != nil {
-			return fault{err, http.StatusBadGateway}
-		}
-		repository := s.repository(place, place.Repository, place.Token)
-		if back, err = recorded(ctx, repository, place.Tag); err != nil {
-			return fault{err, http.StatusBadGateway}
-		}
-		if back != nil {
-			next, err = s.stage(ctx, repository, *back, nil, recipe.Development)
-		}
-		return err
-	}); err != nil || next == nil {
-		return err
+func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
+	s.snapMu.Lock()
+	cur := s.snapshot.Load()
+	next := *cur
+	changed := mutate(&next)
+	if wantBusy := s.pendingSyncs > 0 || s.actorBusy; next.Busy != wantBusy {
+		next.Busy, changed = wantBusy, true
 	}
-	defer func() { _ = remove(next.dir) }()
-	var reply runtimecontract.BuildReply
-	err := s.reload(ctx, next, *back, &reply)
-	if err != nil && !errors.Is(err, errGaveWay) {
-		fmt.Fprint(os.Stderr, reply.Output)
+	if changed {
+		next.Changed = make(chan struct{})
+		s.snapshot.Store(&next)
+		close(cur.Changed)
 	}
-	if err != nil && ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return err
+	s.snapMu.Unlock()
 }
 
-// unasked does a step that costs nothing to do again. While the pod returns to its record, the step ends as soon as a
-// request waits.
-func (s *supervisor) unasked(ctx context.Context, step func(context.Context) error) error {
-	if !s.returning {
-		return step(ctx)
+// runActor applies syncs one at a time. Between them it restarts an app that exits, at once and then after doubling
+// delays. After restartLimit restarts in a row it waits for the next sync.
+func (s *Supervisor) runActor() {
+	if s.cfg.CheckpointFile != "" {
+		s.runBootRestore()
 	}
-	ctx, end := context.WithCancelCause(ctx)
-	defer end(nil)
-	go func() {
-		for s.waiting.Load() == 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(20 * time.Millisecond):
+	var restarts int
+	var restart, healthy <-chan time.Time
+	exited := s.settle()
+	for s.ctx.Err() == nil {
+		select {
+		case req := <-s.requests:
+			s.setBusy(true, false)
+			out := s.applySync(req.ctx, req.stagedDir, req.meta, req.flags)
+			restarts, restart, healthy, exited = 0, nil, nil, s.settle()
+			req.done <- out
+		case <-exited:
+			exited, healthy = nil, nil
+			if restarts < restartLimit {
+				restart = time.After(s.cfg.RestartDelay * time.Duration(1<<restarts>>1))
 			}
+			s.setBusy(restarts == 0, restart != nil)
+		case <-restart:
+			restart = nil
+			s.setBusy(true, false)
+			err := s.restartApp()
+			if errors.Is(err, context.Canceled) {
+				// The sync it gave way to may yet be refused.
+				restart = time.After(20 * time.Millisecond)
+				continue
+			}
+			if err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "restart: %v\n", err)
+			} else {
+				healthy = time.After(s.cfg.RestartReset)
+			}
+			restarts++
+			exited = s.settle()
+		case <-healthy:
+			restarts = 0
+		case <-s.ctx.Done():
 		}
-		end(errGaveWay)
-	}()
-	err := step(ctx)
-	if err != nil && errors.Is(context.Cause(ctx), errGaveWay) {
-		return errGaveWay
 	}
-	return err
 }
 
-// do answers a request whose overlay is staged. A reload that starts it is recorded before it is answered, by the pod
-// and in the pod's one order of things, so the record and the pod never name different overlays. One that already runs
-// was recorded then.
-func (s *supervisor) do(ctx context.Context, asked *job) (err error) {
-	var a answer
-	repository := s.repository(asked.place, asked.place.Repository, asked.token)
-	switch app := s.app.Load(); {
-	case asked.build != nil:
-		a.err = s.build(asked.ctx, repository, s.repository(asked.place, protocol.BaseRepository, asked.token), asked.next, *asked.build, &a.reply)
-	case app.alive() && app.running == asked.reload && s.front().alive():
-	default:
-		pushed := make(chan error, 1)
-		go func() { pushed <- asked.push(ctx, repository) }()
-		if a.err = s.reload(asked.ctx, asked.next, asked.reload, &a.reply); a.err != nil {
-			break
-		}
-		// The app runs, whether or not who asked for it is still there.
-		recording, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := <-pushed
-		if err == nil {
-			err = record(recording, repository, asked.place.Tag, asked.next, asked.reload)
-		}
-		if err != nil {
-			a.err = fault{fmt.Errorf("record the save: %w", err), http.StatusBadGateway}
-			s.app.Swap(nil).stop()
-		}
-		cancel()
-	}
-	if errors.Is(a.err, errUnusable) {
-		err = a.err
-	}
-	a.err = asked.why(a.err)
-	asked.done <- a
-	return err
+func (s *Supervisor) setBusy(busy, restarting bool) {
+	s.updateSnapshot(func(next *RouterSnapshot) bool {
+		changed := next.Restarting != restarting
+		s.actorBusy, next.Restarting = busy, restarting
+		return changed
+	})
 }
 
-// push gives the registry the overlay that the request brought, if any.
-func (j *job) push(ctx context.Context, repository *remote.Repository) error {
-	if j.overlay == nil {
+// settle ends the actor's turn and returns what closes when the app exits. If it already has, requests go on waiting.
+func (s *Supervisor) settle() <-chan struct{} {
+	app := s.actor.app
+	s.updateSnapshot(func(*RouterSnapshot) bool { s.actorBusy = app != nil && !app.Alive(); return false })
+	if app == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return repository.Blobs().Push(ctx, j.next.overlay, bytes.NewReader(j.overlay))
+	return app.exited
 }
 
-func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.URL.Path != runtimecontract.ReloadPath && r.URL.Path != runtimecontract.BuildPath {
-		find := s.app.Load
-		mcp := r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")
-		if !mcp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			find = s.front
-		}
-		if !mcp || r.Method != http.MethodPost || r.Header.Get("Mcp-Method") != "resources/read" || !s.readView(w, r) {
-			s.forward(w, r, find)
-		}
-		return
+// restartApp starts the exited app again in its generation. It returns context.Canceled when it gives way to a sync.
+func (s *Supervisor) restartApp() error {
+	ctx, done := s.untilSync(restartTimeout)
+	defer done()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	a := s.ask(r)
-	if a.err != nil {
-		a.reply.Error = a.err.Error()
-	}
-	data, _ := json.Marshal(a.reply)
-	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	w.WriteHeader(status(a.err))
-	_, _ = w.Write(data)
-}
-
-// front returns the running child that serves the page.
-func (s *supervisor) front() *child {
-	if s.paged.Load() {
-		return s.page.Load()
-	}
-	return s.app.Load()
-}
-
-// forward has the child that find returns answer r.
-func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, find func() *child) {
-	// Unless told otherwise, the server closes r's body as soon as an answer begins. A proxy that has yet to see the body
-	// end takes that for a failure, and cuts the answer short.
-	_ = http.NewResponseController(w).EnableFullDuplex()
-	if c := s.await(r.Context(), find); c != nil {
-		c.ServeHTTP(w, r)
-		return
-	}
-	w.Header().Set("Retry-After", "1")
-	http.Error(w, "Not running until the next save", http.StatusServiceUnavailable)
-}
-
-// await returns the running child that find returns. Without one it waits for the child that the loop is bringing, and
-// returns nothing once none is coming or ctx ends.
-func (s *supervisor) await(ctx context.Context, find func() *child) *child {
-	// The loop clears an exited app only after marking itself not idle when restarting at once, marks itself not idle
-	// before taking who waits, and stores a new child before marking itself idle.
-	for {
-		c := find()
-		if c == nil && s.waiting.Load() == 0 && s.idle.Load() {
-			if c = find(); c == nil {
-				return nil
-			}
-		}
-		if c.alive() {
-			return c
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-}
-
-func status(err error) int {
-	if err == nil {
-		return http.StatusOK
-	}
-	if f, ok := errors.AsType[fault](err); ok {
-		return f.status
-	}
-	return http.StatusInternalServerError
-}
-
-// ask reads what r asks, stages its overlay, and has the loop do it. All that can be refused without the source
-// directory is refused here, where it costs the app and the loop nothing.
-func (s *supervisor) ask(r *http.Request) answer {
-	// A request this supervisor does not know is refused whole: an API and a pod of different versions fail, and
-	// never do half of what was asked.
-	asked := &job{ctx: r.Context(), token: r.Header.Get(runtimecontract.RegistryTokenHeader), done: make(chan answer, 1)}
-	profile := recipe.Development
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
-	if err == nil && r.URL.Path == runtimecontract.BuildPath {
-		asked.build, profile = new(runtimecontract.Build), recipe.Deployment
-		err = protocol.DecodeJSONStrict(body, asked.build)
-		asked.reload = runtimecontract.Reload{Source: asked.build.Source, Page: asked.build.Page}
-	} else if err == nil {
-		var request runtimecontract.ReloadRequest
-		err = protocol.DecodeJSONStrict(body, &request)
-		asked.reload, asked.overlay = request.Reload, request.Overlay
-	}
-	if err == nil && !protocol.ValidDigest(asked.reload.Source) {
-		err = errors.New("source must be the digest of an overlay")
-	}
-	if err == nil && asked.reload.Base != "" && !protocol.ValidDigest(asked.reload.Base) {
-		err = errors.New("base must be the digest of an overlay")
-	}
+	app, err := s.actor.startApp(ctx)
 	if err != nil {
-		return answer{err: fault{err, http.StatusBadRequest}}
-	}
-	if asked.place, err = where(); err != nil {
-		return answer{err: err}
-	}
-	select {
-	case s.staging <- struct{}{}:
-		defer func() { <-s.staging }()
-	case <-asked.ctx.Done():
-		return answer{err: errEnded}
-	}
-	if asked.next, err = s.stage(asked.ctx, s.repository(asked.place, asked.place.Repository, asked.token), asked.reload, asked.overlay, profile); err != nil {
-		return answer{err: asked.why(err)}
-	}
-	defer func() { _ = remove(asked.next.dir) }()
-	s.waiting.Add(1)
-	select {
-	case s.asked <- asked:
-		return <-asked.done
-	case <-asked.ctx.Done():
-		s.waiting.Add(-1)
-		return answer{err: errEnded}
-	}
-}
-
-// reload replaces the app with one running asked's overlay, which next holds, and returns once it accepts connections,
-// or has the app run on where prepare leaves it running. An overlay whose install or build fails, or whose app or page
-// server does not start, leaves no app, and the loop then returns to the overlay the pod recorded. The app's hook runs
-// only where asked, which the pod's own return never does.
-func (s *supervisor) reload(ctx context.Context, next *staged, asked runtimecontract.Reload, reply *runtimecontract.BuildReply) error {
-	var output tail
-	err := s.prepare(ctx, next, asked, &output)
-	asked.Hook = false
-	if err == nil {
-		reply.Output = output.String()
-		if app := s.app.Load(); app.alive() {
-			app.running = asked
-			return nil
-		}
-		err = s.unasked(ctx, func(ctx context.Context) error {
-			return s.launch(ctx, asked, next.steps.Start, &output)
-		})
-	}
-	if err != nil {
-		s.app.Swap(nil).stop()
-		reply.Output = output.String()
-	}
-	return err
-}
-
-// build prepares the overlay next holds as a deployment runs it, and then, as asked, freezes the source directory into
-// an image and runs a command there. It leaves no app.
-func (s *supervisor) build(ctx context.Context, repository, base *remote.Repository, next *staged, asked runtimecontract.Build, reply *runtimecontract.BuildReply) error {
-	var output tail
-	err := s.prepare(ctx, next, runtimecontract.Reload{Page: asked.Page}, &output)
-	if err == nil && asked.Freeze != nil {
-		err = s.run(ctx, next.steps.Prune, &output)
-	}
-	if err != nil {
-		reply.Output = output.String()
 		return err
 	}
-	if asked.Freeze != nil {
-		image, err := s.freeze(ctx, repository, base, next, asked)
-		if err != nil {
-			return fault{fmt.Errorf("freeze the app: %w", err), http.StatusBadGateway}
-		}
-		reply.Image = image.String()
-	}
-	if len(asked.Run) != 0 {
-		var stdout bytes.Buffer
-		var stderr tail
-		err := s.finish(ctx, asked.Run, &stdout, &stderr)
-		failed, exited := errors.AsType[*exec.ExitError](err)
-		if err != nil && !exited {
-			s.held.torn = true
-			return fmt.Errorf("the run command: %w", err)
-		}
-		reply.Ran = &runtimecontract.Ran{Stdout: stdout.String(), Stderr: stderr.String()}
-		if exited {
-			reply.Ran.ExitCode = failed.ExitCode()
-		}
-	}
+	s.actor.app = app
+	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App = app; return true })
+	s.startServiceWatcher(app)
 	return nil
 }
 
-// prepare stops the app, makes the source directory hold next's overlay, and runs the steps of next's recipe that are
-// due: the install unless it would only repeat the last one, then the page's build where
-// asked, the server's, and the hook where asked. An install sees the project alone, and what the CLI generated beside it
-// comes after. For reloads the directory is a working directory, which the app's tools go on from. It starts from the
-// seed again for the other profile, after a step that left nothing to go on from, and for a build, unless resume finds
-// that starting there would only repeat the install before.
-//
-// Where the page has a development server, that takes the place of the page's build, and runs on until an install
-// replaces it. The app then runs on too, and no step is due, if the page is all that changed.
-func (s *supervisor) prepare(ctx context.Context, next *staged, asked runtimecontract.Reload, output io.Writer) error {
-	project, generated := split(next.entries)
-	resumed := next.profile == recipe.Deployment && !s.held.torn && s.resume(project)
-	fresh := !resumed && (next.profile == recipe.Deployment || s.held.torn || s.held.profile != next.profile)
-	changes, app := since(s.held.entries, next.entries), s.app.Load()
-	due := fresh || !resumed && !s.held.current(next.steps.Install, changes, next.entries)
-	// A build that resumes finds no child running, since what it goes on from is a build too.
-	if due {
-		s.stop()
-	} else if asked.Hook || !s.paged.Load() || !app.alive() || app.running.Mount != asked.Mount || !changes.within(next.steps.Page) {
-		s.app.Swap(nil).stop()
+// untilSync returns a context that ends after timeout, or as soon as a sync is pending.
+func (s *Supervisor) untilSync(timeout time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if s.pendingSyncs > 0 {
+		cancel()
+	} else {
+		s.restoreCancel = cancel
 	}
-	if !fresh && !resumed {
-		entries := next.entries
-		if due {
-			entries = project
-		}
-		if err := s.apply(next.dir, entries, due); err != nil {
-			fmt.Fprintln(os.Stderr, "starting again from the toolchains alone:", err)
-			s.stop()
-			fresh, due = true, true
-		}
-	}
-	if fresh {
-		if err := errors.Join(s.empty(), s.bring(next.dir, project, true)); err != nil {
-			s.held.torn = true
-			return fmt.Errorf("%w: %w", errUnusable, err)
-		}
-	}
-	if due {
-		s.held = tree{profile: next.profile, entries: project, opened: s.held.opened}
-		// The files there are links to the staged ones, whose removal shows as a change of them.
-		for name, brought := range project {
-			if !brought.mode.IsDir() {
-				_ = os.Remove(filepath.Join(next.dir, name))
-			}
-		}
-		if err := s.install(ctx, next.steps.Install, output); err != nil {
-			return err
-		}
-		s.held.installed = fmt.Sprint(next.steps.Install)
-		if next.profile == recipe.Deployment {
-			s.held.left = s.scan()
-		}
-	}
-	if due || resumed {
-		if err := s.bring(next.dir, generated, true); err != nil {
-			s.held.torn = true
-			return fmt.Errorf("add what the CLI generated: %w", err)
-		}
-	}
-	s.held.entries = next.entries
-	_ = remove(next.dir)
-	if err := s.servePage(ctx, next.steps.Serve, asked, changes, output); err != nil {
-		return err
-	}
-	if s.app.Load().alive() {
-		return nil
-	}
-	var after [][]string
-	if asked.Page && !s.paged.Load() {
-		after = append(after, next.steps.Build...)
-	}
-	after = append(after, next.steps.Compile...)
-	if asked.Hook && next.steps.Hook != nil {
-		after = append(after, next.steps.Hook)
-	}
-	return s.run(ctx, after, output)
+	return ctx, func() { s.snapMu.Lock(); s.restoreCancel = nil; s.snapMu.Unlock(); cancel() }
 }
 
-// where reads where the platform keeps this app's overlays. The platform renews the record's token, so each use reads
-// it again.
-func where() (runtimecontract.OverlayRecord, error) {
-	var record runtimecontract.OverlayRecord
-	data, _ := os.ReadFile(os.Getenv(runtimecontract.OverlayFileEnv))
-	if protocol.DecodeJSONNonNull(data, &record) != nil || record.Location() == nil {
-		return record, errors.New("invalid " + runtimecontract.OverlayFileEnv)
+func (s *Supervisor) runBootRestore() {
+	restoreCtx, done := s.untilSync(restoreTimeout)
+	defer done()
+	if restoreCtx.Err() != nil {
+		return
 	}
-	return record, nil
+	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore: %v\n", err)
+		return
+	}
+	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
+	meta, page, mount, found, err := fetchCheckpoint(restoreCtx, s.httpClient, rec, stagedDir)
+	if err != nil || !found {
+		_ = removeTree(stagedDir)
+		if err != nil && restoreCtx.Err() == nil && s.ctx.Err() == nil {
+			_, _ = fmt.Fprintf(os.Stderr, "boot restore failed: %v\n", err)
+		}
+		return
+	}
+	// Never re-run pre-deploy hooks on pod restart.
+	if out := s.applySync(restoreCtx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK && restoreCtx.Err() == nil && s.ctx.Err() == nil {
+		_, _ = fmt.Fprintf(os.Stderr, "boot restore apply failed (%d): %s\n", out.status, out.reply.Error)
+	}
+}
+
+func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if ct := r.Header.Get(protocol.HeaderContentType); ct != "" {
+		if mt, _, _ := mime.ParseMediaType(ct); mt != runtimecontract.SourceMediaType {
+			writeJSON(w, http.StatusUnsupportedMediaType, runtimecontract.SyncReply{Error: "expected " + runtimecontract.SourceMediaType})
+			return
+		}
+	}
+	s.updateSnapshot(func(*RouterSnapshot) bool {
+		if s.restoreCancel != nil {
+			s.restoreCancel()
+		}
+		s.pendingSyncs++
+		return false
+	})
+	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
+
+	stagedDir := s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
+	meta, err := extractTarZstd(r.Body, stagedDir)
+	if err != nil {
+		_ = removeTree(stagedDir)
+		code := http.StatusBadRequest
+		if errors.Is(err, syscall.ENOSPC) {
+			code = http.StatusInsufficientStorage
+		}
+		writeJSON(w, code, runtimecontract.SyncReply{Error: err.Error()})
+		return
+	}
+
+	q := r.URL.Query()
+	req := &syncRequest{
+		ctx: r.Context(), stagedDir: stagedDir, meta: meta, done: make(chan syncOutcome, 1),
+		flags: syncFlags{page: q.Get("page") == "1" || q.Get("page") == "true", mount: q.Get("mount"), hook: q.Get("hook") == "1" || q.Get("hook") == "true"},
+	}
+	select {
+	case s.requests <- req:
+	case <-r.Context().Done():
+		_ = removeTree(stagedDir)
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: r.Context().Err().Error()})
+		return
+	case <-s.ctx.Done():
+		_ = removeTree(stagedDir)
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: "supervisor is stopping"})
+		return
+	}
+	select {
+	case out := <-req.done:
+		writeJSON(w, out.status, out.reply)
+	case <-r.Context().Done():
+	case <-s.ctx.Done():
+		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: "supervisor is stopping"})
+	}
+}
+
+func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta treeMeta, flags syncFlags) syncOutcome {
+	keepStaged := false
+	defer func() {
+		if !keepStaged {
+			_ = removeTree(stagedDir)
+		}
+	}()
+
+	if s.actor.app.Alive() && s.actor.meta.Digest == meta.Digest &&
+		s.actor.pageFlag == flags.page && s.actor.mount == flags.mount && !flags.hook &&
+		(!s.actor.servesPage || s.actor.page.Alive()) {
+		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest}}
+	}
+
+	rec, err := recipe.Read(userFS{FS: os.DirFS(stagedDir), generated: meta.Generated}, recipe.Development)
+	if err != nil {
+		return stepFailure(meta.Digest, err, "")
+	}
+	var pyInstall, nodeInstall []string
+	for _, cmd := range rec.Install {
+		if len(cmd) > 0 && cmd[0] == "uv" {
+			pyInstall = cmd
+		} else if len(cmd) > 0 {
+			nodeInstall = cmd
+		}
+	}
+	var pyKey, nodeKey string
+	if len(pyInstall) > 0 {
+		pyKey = pythonDepKey(meta)
+	}
+	if len(nodeInstall) > 0 {
+		nodeKey = nodeDepKey(meta, rec.NodeManager)
+	}
+
+	wantsPage, npDigest := flags.page && flags.mount != "" && len(rec.Serve) > 0, nonPageDigest(meta, rec.Page)
+	stepCtx, stepCancel := context.WithCancel(s.ctx)
+	if callerCtx != nil && callerCtx.Done() != nil {
+		stop := context.AfterFunc(callerCtx, stepCancel)
+		defer stop()
+	}
+	defer stepCancel()
+	baseEnv := s.baseEnv()
+	var output outputTail
+
+	// Fast-path page-only Vite HMR (~15-30ms, zero App restart).
+	if wantsPage && s.actor.app.Alive() && s.actor.page.Alive() &&
+		s.actor.mount == flags.mount && !flags.hook &&
+		s.actor.pageMeta != nil && s.actor.pageEnvDir == s.actor.nodeEnvDir &&
+		s.actor.nodeDepKey == nodeKey && s.actor.nonPageDigest == npDigest {
+		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec, flags.mount, s.actor.nodeNeedsLocal, baseEnv, &output)
+		if err != nil {
+			return stepFailure(meta.Digest, err, output.String())
+		}
+		if err := syncDistMCP(s.actor.nodeEnvDir, s.actor.genDir); err != nil {
+			spawned.drainAndStop(s.ctx.Done(), 0)
+			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
+		}
+		prevMeta := s.actor.meta
+		if _, _, err := syncPageDir(stagedDir, s.actor.genDir, &prevMeta, meta, pagePreserve); err != nil {
+			spawned.drainAndStop(s.ctx.Done(), 0)
+			return stepFailure(meta.Digest, fmt.Errorf("sync gen page files: %w", err), output.String())
+		}
+		oldPage := s.actor.page
+		s.actor.meta, s.actor.page = meta, nextPage
+		s.updateSnapshot(func(next *RouterSnapshot) bool { next.Page = nextPage; return true })
+		if spawned != nil {
+			s.startServiceWatcher(spawned)
+			s.retireAsync(nil, oldPage, "", "", "")
+		}
+		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
+	}
+
+	var pyTargetDir, nodeTargetDir string
+	if len(pyInstall) > 0 {
+		pyTargetDir = filepath.Join(s.dir("envs"), "py-"+pyKey)
+	}
+	if len(nodeInstall) > 0 {
+		nodeTargetDir = filepath.Join(s.dir("envs"), "node-"+nodeKey)
+	}
+	s.retainEnvs(pyTargetDir, nodeTargetDir)
+	committedEnvs := false
+	defer func() {
+		if !committedEnvs {
+			s.releaseAndPruneEnvs(pyTargetDir, nodeTargetDir)
+		}
+	}()
+
+	var pyEnvDir string
+	var nEnv nodeEnv
+	if len(pyInstall) > 0 {
+		if pyEnvDir, err = ensurePython(stepCtx, s.dir("envs"), pyKey, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("python install: %w", err), output.String())
+		}
+	}
+	if len(nodeInstall) > 0 {
+		if nEnv, err = ensureNode(stepCtx, s.dir("envs"), nodeKey, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("node install: %w", err), output.String())
+		}
+	}
+
+	s.actor.genCounter++
+	seq := strconv.FormatUint(s.actor.genCounter, 10)
+	genDir := s.dir("gen", seq)
+	if nEnv.dir != "" {
+		genDir = filepath.Join(nEnv.dir, ".gen", seq)
+	}
+	if err := os.MkdirAll(filepath.Dir(genDir), 0o755); err != nil {
+		return stepFailure(meta.Digest, err, output.String())
+	}
+	if err := os.Rename(stagedDir, genDir); err != nil {
+		return stepFailure(meta.Digest, err, output.String())
+	}
+	keepStaged = true
+	keepGenDir := false
+	defer func() {
+		if !keepGenDir {
+			_ = removeTree(genDir)
+		}
+	}()
+
+	genEnv := setEnvMap(baseEnv, map[string]string{"PWD": genDir}, nil)
+	if pyEnvDir != "" {
+		if genEnv, err = attachPython(genDir, pyEnvDir, meta, genEnv); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("attach python: %w", err), output.String())
+		}
+	}
+	if nEnv.dir != "" {
+		if nEnv.needsLocalInstall {
+			if err := installNodeOffline(stepCtx, genDir, rec.NodeManager, rec.NodeLocked, baseEnv, &output, s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("offline node workspace install: %w", err), output.String())
+			}
+			genEnv = prependPath(genEnv, filepath.Join(genDir, "node_modules", ".bin"))
+		} else {
+			genEnv = prependPath(genEnv, filepath.Join(nEnv.dir, "node_modules", ".bin"))
+		}
+	}
+
+	servesPage := wantsPage && nEnv.dir != "" && fileExistsIn(nEnv.dir, rec.Serve[0])
+	origPageMeta, origPageEnvDir := s.actor.pageMeta, s.actor.pageEnvDir
+	var nextPage, spawnedPage, newApp *Service
+	pageMutated := false
+	defer func() {
+		if keepGenDir {
+			return
+		}
+		spawnedPage.drainAndStop(s.ctx.Done(), 0)
+		newApp.drainAndStop(s.ctx.Done(), 0)
+		if !pageMutated {
+			return
+		}
+		if s.actor.nodeEnvDir != nEnv.dir {
+			s.actor.pageMeta, s.actor.pageEnvDir = origPageMeta, origPageEnvDir
+			return
+		}
+		if s.actor.app != nil && s.actor.servesPage && s.actor.genDir != "" {
+			prev := s.actor.pageMeta
+			if s.actor.pageEnvDir != nEnv.dir {
+				prev = nil
+			}
+			s.actor.pageMeta = nil
+			if changed, removed, rbErr := syncPageDir(s.actor.genDir, nEnv.dir, prev, s.actor.meta, pagePreserve); rbErr == nil {
+				m := s.actor.meta
+				s.actor.pageMeta, s.actor.pageEnvDir = &m, nEnv.dir
+				if s.actor.page.Alive() {
+					_ = tellPage(s.ctx, s.actor.page.PageClient, changed, removed)
+				}
+			}
+		}
+	}()
+	if servesPage {
+		pageMutated = true
+		if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nEnv.dir, meta, rec, flags.mount, nEnv.needsLocalInstall, baseEnv, &output); err != nil {
+			return stepFailure(meta.Digest, err, output.String())
+		}
+		if err := syncDistMCP(nEnv.dir, genDir); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
+		}
+	}
+
+	if !servesPage && flags.page {
+		for _, cmd := range rec.Build {
+			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("page build: %w", err), output.String())
+			}
+		}
+	}
+	for _, cmd := range rec.Compile {
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("compile: %w", err), output.String())
+		}
+	}
+	if flags.hook && len(rec.Hook) > 0 {
+		oldApp, oldGen := s.actor.app, s.actor.genDir
+		s.actor.app, s.actor.genDir = nil, ""
+		s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
+		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
+		_ = removeTree(oldGen)
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
+		}
+	}
+
+	startApp := func(ctx context.Context) (*Service, error) {
+		return s.startApp(ctx, genDir, nEnv.dir, rec.Start, genEnv, &output)
+	}
+	newApp, err = startApp(stepCtx)
+	if err != nil {
+		return stepFailure(meta.Digest, err, output.String())
+	}
+
+	keepGenDir = true
+	committedEnvs = true
+	oldApp, oldPage, oldGenDir := s.actor.app, s.actor.page, s.actor.genDir
+	oldPyEnv, oldNodeEnv := s.actor.pyEnvDir, s.actor.nodeEnvDir
+	cleanOldPageFiles := s.actor.pageMeta != nil && !servesPage && s.actor.pageEnvDir == nEnv.dir && nEnv.dir != ""
+
+	s.actor.meta, s.actor.nonPageDigest = meta, npDigest
+	s.actor.pageFlag, s.actor.servesPage, s.actor.mount = flags.page, servesPage, flags.mount
+	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeDepKey = pyEnvDir, nEnv.dir, nodeKey
+	s.actor.nodeNeedsLocal = nEnv.needsLocalInstall
+	if !servesPage {
+		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
+	}
+	s.actor.app, s.actor.page, s.actor.genDir, s.actor.startApp = newApp, nextPage, genDir, startApp
+
+	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App, next.Page = newApp, nextPage; return true })
+	s.startServiceWatcher(newApp)
+	if spawnedPage != nil {
+		s.startServiceWatcher(spawnedPage)
+	}
+	if oldPage == nextPage {
+		oldPage = nil
+	}
+	if cleanOldPageFiles {
+		cleanNonPreserved(nEnv.dir, pagePreserve)
+	}
+	s.retireAsync(oldApp, oldPage, oldGenDir, oldPyEnv, oldNodeEnv)
+	return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
+}
+
+func (s *Supervisor) retainEnvs(dirs ...string) {
+	s.envMu.Lock()
+	for _, d := range dirs {
+		if d != "" {
+			s.envRefs[d]++
+		}
+	}
+	s.envMu.Unlock()
+}
+
+func (s *Supervisor) releaseAndPruneEnvs(dirs ...string) {
+	var trash []string
+	s.envMu.Lock()
+	released := false
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		released = true
+		if s.envRefs[d] <= 1 {
+			delete(s.envRefs, d)
+		} else {
+			s.envRefs[d]--
+		}
+	}
+	if released {
+		envsDir := s.dir("envs")
+		for _, e := range readDir(envsDir) {
+			if strings.HasPrefix(e.Name(), ".stage-") {
+				continue
+			}
+			full := filepath.Join(envsDir, e.Name())
+			if s.envRefs[full] == 0 {
+				dst := s.dir("tmp", fmt.Sprintf("trash-%d", s.stageSeq.Add(1)))
+				if os.Rename(full, dst) == nil {
+					trash = append(trash, dst)
+				}
+			}
+		}
+	}
+	s.envMu.Unlock()
+	for _, dst := range trash {
+		_ = removeTree(dst)
+	}
+}
+
+func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, meta treeMeta, rec recipe.Recipe, mount string, needsLocal bool, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
+	prev := s.actor.pageMeta
+	if s.actor.pageEnvDir != pageDir {
+		prev = nil
+	}
+	s.actor.pageMeta = nil
+	changed, removed, err := syncPageDir(srcDir, pageDir, prev, meta, pagePreserve)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sync page dir: %w", err)
+	}
+	if needsLocal && prev == nil {
+		if err := installNodeOffline(ctx, pageDir, rec.NodeManager, rec.NodeLocked, baseEnv, output, s.cfg.StepGrace); err != nil {
+			return nil, nil, fmt.Errorf("offline page workspace install: %w", err)
+		}
+	}
+	m := meta
+	s.actor.pageMeta, s.actor.pageEnvDir = &m, pageDir
+	if s.actor.page.Alive() && s.actor.nodeEnvDir == pageDir && s.actor.mount == mount {
+		if tellPage(s.ctx, s.actor.page.PageClient, changed, removed) == nil {
+			return s.actor.page, nil, nil
+		}
+	}
+	sock := s.dir("run", fmt.Sprintf("page-%d.sock", s.stageSeq.Add(1)))
+	p, err := s.startPage(ctx, pageDir, sock, rec.Serve, mount, baseEnv, output)
+	return p, p, err
+}
+
+func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, oldPyEnv, oldNodeEnv string) {
+	if oldApp == nil && oldPage == nil && oldGenDir == "" && oldPyEnv == "" && oldNodeEnv == "" {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
+		oldPage.drainAndStop(s.ctx.Done(), pageDrainWait)
+		_ = removeTree(oldGenDir)
+		s.releaseAndPruneEnvs(oldPyEnv, oldNodeEnv)
+	}()
+}
+
+func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", err
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	host, port, _ := net.SplitHostPort(addr)
+	fullEnv := setEnvMap(env, map[string]string{"HOST": host, "PORT": port, "PWD": workDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, nil)
+
+	var startBuf outputTail
+	outCap := newDetachWriter(&startBuf, os.Stdout)
+	errCap := newDetachWriter(&startBuf, os.Stderr)
+	proc, err := startChild(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace)
+	if err != nil {
+		return nil, "", err
+	}
+	readyErr := waitReady(ctx, "tcp", addr, proc.Done())
+	if readyErr == nil && extraUnixSock != "" {
+		readyErr = waitReady(ctx, "unix", extraUnixSock, proc.Done())
+	}
+	outCap.cap.Store(nil)
+	errCap.cap.Store(nil)
+	if readyErr != nil {
+		proc.Stop()
+		_, _ = io.WriteString(output, startBuf.String())
+		return nil, "", fmt.Errorf("exited before ready: %w", readyErr)
+	}
+	return proc, addr, nil
+}
+
+func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, argv, genEnv []string, output *outputTail) (*Service, error) {
+	// Never expose HOLON_PAGE_SOCKET or HOLON_PAGE_DEV_URL to untrusted user App processes.
+	appEnv := setEnvMap(genEnv, nil, []string{pageSocketEnv, pageBaseEnv, "HOLON_PAGE_DEV_URL"})
+	proc, addr, err := s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+	if err != nil {
+		return nil, fmt.Errorf("application: %w", err)
+	}
+	target := &url.URL{Scheme: "http", Host: addr}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(target)
+			p.Out.Host = p.In.Host
+			p.Out.Header["X-Forwarded-Host"] = p.In.Header["X-Forwarded-Host"]
+			p.Out.Header["X-Forwarded-Proto"] = p.In.Header["X-Forwarded-Proto"]
+		},
+		Transport:     s.httpTransport,
+		FlushInterval: -1,
+		ErrorLog:      log.New(io.Discard, "", 0),
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(w, "Application unavailable", http.StatusBadGateway)
+		},
+	}
+	svc := &Service{Name: "application", Addr: addr, WorkDir: genDir, Proc: proc, Handler: proxy}
+	svc.alive.Store(true)
+	return svc, nil
+}
+
+func (s *Supervisor) startServiceWatcher(svc *Service) {
+	svc.exited = make(chan struct{})
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		defer close(svc.exited)
+		err := <-svc.Proc.Done()
+		svc.alive.Store(false)
+		s.updateSnapshot(func(next *RouterSnapshot) bool {
+			changed := false
+			if next.App == svc {
+				next.App, s.actorBusy, changed = nil, true, true
+			}
+			if next.Page == svc {
+				next.Page, changed = nil, true
+			}
+			if changed && s.ctx.Err() == nil {
+				_, _ = fmt.Fprintf(os.Stderr, "%s exited: %v\n", svc.Name, cmp.Or(err, errors.New("exit status 0")))
+			}
+			return changed
+		})
+	}()
+}
+
+func (s *Supervisor) baseEnv() []string {
+	npmCache, pnpmStore := s.dir("cache", "npm"), s.dir("cache", "pnpm")
+	overrides := map[string]string{
+		"TMPDIR": s.dir("tmp"), "HOME": s.dir("home"),
+		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOCACHE": s.dir("cache", "go-build"),
+		"NPM_CONFIG_CACHE": npmCache, "npm_config_cache": npmCache,
+		"PNPM_STORE_DIR": pnpmStore, "npm_config_store_dir": pnpmStore,
+	}
+	if os.Getenv("GOMODCACHE") == "" {
+		overrides["GOMODCACHE"] = s.dir("cache", "go")
+	}
+	return setEnvMap(os.Environ(), overrides, nil)
+}
+
+func stepFailure(digest string, err error, output string) syncOutcome {
+	code := http.StatusUnprocessableEntity
+	if errors.Is(err, syscall.ENOSPC) {
+		code = http.StatusInsufficientStorage
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		code = http.StatusServiceUnavailable
+	}
+	return syncOutcome{status: code, reply: runtimecontract.SyncReply{Digest: digest, Error: err.Error(), Output: output}}
+}
+
+func waitReady(ctx context.Context, network, addr string, done <-chan error) error {
+	for {
+		if conn, err := new(net.Dialer).DialContext(ctx, network, addr); err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		select {
+		case err, ok := <-done:
+			if ok && err != nil {
+				return err
+			}
+			return errors.New("exited before ready")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+func resolveArgv(genDir, nodeEnvDir string, argv []string) []string {
+	if len(argv) == 0 || !strings.ContainsRune(argv[0], '/') || filepath.IsAbs(argv[0]) {
+		return argv
+	}
+	out := slices.Clone(argv)
+	if fileExistsIn(genDir, argv[0]) || nodeEnvDir == "" || !strings.HasPrefix(argv[0], "node_modules/") {
+		out[0] = filepath.Join(genDir, filepath.FromSlash(argv[0]))
+	} else {
+		out[0] = filepath.Join(nodeEnvDir, filepath.FromSlash(argv[0]))
+	}
+	return out
+}
+
+func removeTree(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.RemoveAll(path); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
+func setEnvMap(base []string, overrides map[string]string, unset []string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		_, rep := overrides[k]
+		if ok && (slices.Contains(unset, k) || rep) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, k := range slices.Sorted(maps.Keys(overrides)) {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+func prependPath(envVars []string, dir string) []string {
+	for i, kv := range envVars {
+		if val, ok := strings.CutPrefix(kv, "PATH="); ok {
+			out := slices.Clone(envVars)
+			out[i] = "PATH=" + strings.TrimSuffix(dir+string(os.PathListSeparator)+val, string(os.PathListSeparator))
+			return out
+		}
+	}
+	return append(slices.Clone(envVars), "PATH="+dir)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	data, _ := json.Marshal(v)
+	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
+}
+
+type outputTail struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *outputTail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if extra := len(t.buf) - outputTailBytes; extra > 0 {
+		t.buf = t.buf[extra:]
+		if nl := bytes.IndexByte(t.buf, '\n'); nl >= 0 && nl < len(t.buf)-1 {
+			t.buf = t.buf[nl+1:]
+		}
+	}
+	return len(p), nil
+}
+
+func (t *outputTail) String() string { t.mu.Lock(); defer t.mu.Unlock(); return string(t.buf) }
+
+type detachWriter struct {
+	cap  atomic.Pointer[outputTail]
+	pass io.Writer
+}
+
+func newDetachWriter(cap *outputTail, pass io.Writer) *detachWriter {
+	w := &detachWriter{pass: pass}
+	w.cap.Store(cap)
+	return w
+}
+
+func (w *detachWriter) Write(p []byte) (int, error) {
+	if c := w.cap.Load(); c != nil {
+		_, _ = c.Write(p)
+	}
+	return w.pass.Write(p)
 }
