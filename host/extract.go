@@ -23,11 +23,33 @@ import (
 )
 
 const (
-	maxArchiveBytes = 256 << 20
-	maxPlanBytes    = 4 << 20
+	maxArchiveBytes    = 256 << 20
+	maxCompressedBytes = maxArchiveBytes + (1 << 20)
+	maxZstdMemory      = 64 << 20
+	maxPlanBytes       = 4 << 20
+	maxSymlinkTarget   = 4095 // Linux PATH_MAX - 1
+	maxSymlinkHops     = 40   // Linux MAXSYMLINKS
 )
 
+var errArchiveTooLarge = fmt.Errorf("archive exceeds %d MiB limit", maxArchiveBytes>>20)
+
 type writerOnly struct{ io.Writer }
+
+type limitReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.left < 0 {
+		return 0, errArchiveTooLarge
+	}
+	n, err := l.r.Read(p[:min(int64(len(p)), l.left+1)])
+	if l.left -= int64(n); l.left < 0 {
+		return n - 1, errArchiveTooLarge
+	}
+	return n, err
+}
 
 var (
 	syncTempSeq     atomic.Uint64
@@ -63,10 +85,102 @@ func mkdirParent(root *os.Root, rel string) error {
 	return nil
 }
 
+type symNode struct {
+	parent   *symNode
+	children map[string]*symNode
+	target   string
+	state    uint8 // 0 unvisited, 1 visiting, 2 resolved
+	resNode  *symNode
+	resExtra int
+	resHops  int
+}
+
+func checkSymlinks(entries map[string]treeEntry, syms []string) error {
+	if len(syms) == 0 {
+		return nil
+	}
+	root := &symNode{}
+	leaves := make([]*symNode, len(syms))
+	for i, rel := range syms {
+		cur := root
+		for seg := range strings.SplitSeq(rel, "/") {
+			next := cur.children[seg]
+			if next == nil {
+				if cur.children == nil {
+					cur.children = make(map[string]*symNode)
+				}
+				next = &symNode{parent: cur}
+				cur.children[seg] = next
+			}
+			cur = next
+		}
+		cur.target = entries[rel].target
+		leaves[i] = cur
+	}
+
+	var resolve func(*symNode, int) error
+	resolve = func(s *symNode, depth int) error {
+		switch s.state {
+		case 2:
+			return nil
+		case 1:
+			return errors.New("symlink cycle")
+		}
+		if depth > maxSymlinkHops {
+			return errors.New("too many symlink levels")
+		}
+		s.state = 1
+		node, extra, hops := s.parent, 0, 1
+		for seg := range strings.SplitSeq(s.target, "/") {
+			switch seg {
+			case "", ".":
+			case "..":
+				if extra > 0 {
+					extra--
+				} else if node.parent == nil {
+					return errors.New("symlink escapes root")
+				} else {
+					node = node.parent
+				}
+			default:
+				if extra > 0 {
+					extra++
+					continue
+				}
+				child := node.children[seg]
+				if child == nil {
+					extra = 1
+					continue
+				}
+				if child.target == "" {
+					node = child
+					continue
+				}
+				if err := resolve(child, depth+1); err != nil {
+					return err
+				}
+				if hops += child.resHops; hops > maxSymlinkHops {
+					return errors.New("too many symlink levels")
+				}
+				node, extra = child.resNode, child.resExtra
+			}
+		}
+		s.state, s.resNode, s.resExtra, s.resHops = 2, node, extra, hops
+		return nil
+	}
+
+	for i, leaf := range leaves {
+		if err := resolve(leaf, 1); err != nil {
+			return fmt.Errorf("symlink %q: %w", syms[i], err)
+		}
+	}
+	return nil
+}
+
 // extractTarZstd streams a flat tar+zstd archive into dst via os.OpenRoot,
-// normalizing permissions, parsing .holon/plan.json, verifying symlink confinement
-// via root.Stat, and computing per-file and archive SHA-256 digests.
-func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
+// normalizing permissions, parsing .holon/plan.json, verifying symlink confinement,
+// and computing per-file and archive SHA-256 digests.
+func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return treeMeta{}, err
 	}
@@ -77,13 +191,18 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	defer func() { _ = root.Close() }()
 
 	archiveHash := sha256.New()
-	tee := io.TeeReader(r, archiveHash)
-	var dec *zstd.Decoder
-	if pooled := zstdDecoderPool.Get(); pooled != nil {
-		dec = pooled.(*zstd.Decoder)
+	compressed := &limitReader{r: r, left: maxCompressedBytes}
+	tee := io.TeeReader(compressed, archiveHash)
+	dec, ok := zstdDecoderPool.Get().(*zstd.Decoder)
+	if ok {
 		err = dec.Reset(tee)
 	} else {
-		dec, err = zstd.NewReader(tee, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+		// Cap zstd window and frame memory (RFC 8878 §3.1.1.1.2 requires >= 8 MiB).
+		dec, err = zstd.NewReader(tee,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxMemory(maxZstdMemory),
+		)
 	}
 	if err != nil {
 		return treeMeta{}, fmt.Errorf("zstd init: %w", err)
@@ -101,10 +220,17 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	fh := sha256.New()
 	var sum [sha256.Size]byte
 
-	meta := treeMeta{Entries: make(map[string]treeEntry), Generated: make(map[string]bool)}
+	meta = treeMeta{Entries: make(map[string]treeEntry)}
 	var syms []string
 	var totalBytes int64
-	tr := tar.NewReader(dec)
+	unpacked := &limitReader{r: dec, left: maxArchiveBytes}
+	defer func() {
+		if compressed.left < 0 || unpacked.left < 0 {
+			meta, err = treeMeta{}, errArchiveTooLarge
+		}
+	}()
+	tr := tar.NewReader(unpacked)
+	fileReader := io.TeeReader(tr, fh)
 
 	for {
 		hdr, err := tr.Next()
@@ -114,12 +240,11 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 		if err != nil {
 			return treeMeta{}, fmt.Errorf("read tar: %w", err)
 		}
-		clean := path.Clean(strings.TrimSuffix(hdr.Name, "/"))
-		if clean == "." || clean == "" {
+		clean := path.Clean(hdr.Name)
+		if clean == "." {
 			continue
 		}
-		if strings.HasPrefix(clean, "/") || strings.HasSuffix(clean, "/") ||
-			clean == ".." || strings.HasPrefix(clean, "../") || hasBadByte(clean) {
+		if !fs.ValidPath(clean) || strings.HasPrefix(clean, ".wh.") || strings.Contains(clean, "/.wh.") || hasBadByte(clean) {
 			return treeMeta{}, fmt.Errorf("invalid path %q", clean)
 		}
 		if clean == runtimecontract.SourcePlanPath {
@@ -134,6 +259,9 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 			if err := json.Unmarshal(data, &plan); err != nil {
 				return treeMeta{}, fmt.Errorf("parse plan: %w", err)
 			}
+			if len(plan.Generated) > 0 && meta.Generated == nil {
+				meta.Generated = make(map[string]bool, len(plan.Generated))
+			}
 			for _, g := range plan.Generated {
 				meta.Generated[g] = true
 			}
@@ -147,21 +275,21 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 			return treeMeta{}, fmt.Errorf("duplicate path %q", clean)
 		}
 
-		perm := fs.FileMode(0o644)
-		if hdr.Typeflag == tar.TypeDir || fs.FileMode(hdr.Mode)&0o111 != 0 {
-			perm = 0o755
-		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := root.MkdirAll(clean, perm); err != nil {
+			if err := root.MkdirAll(clean, 0o755); err != nil {
 				return treeMeta{}, err
 			}
-			meta.Entries[clean] = treeEntry{kind: kindDir, mode: perm}
+			meta.Entries[clean] = treeEntry{kind: kindDir, mode: 0o755}
 		case tar.TypeReg:
-			if hdr.Size < 0 || totalBytes+hdr.Size > maxArchiveBytes {
-				return treeMeta{}, fmt.Errorf("archive exceeds %d MiB limit", maxArchiveBytes>>20)
+			if hdr.Size > maxArchiveBytes-totalBytes {
+				return treeMeta{}, errArchiveTooLarge
 			}
 			totalBytes += hdr.Size
+			perm := fs.FileMode(0o644)
+			if hdr.Mode&0o111 != 0 {
+				perm = 0o755
+			}
 			if err := mkdirParent(root, clean); err != nil {
 				return treeMeta{}, err
 			}
@@ -170,17 +298,17 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 				return treeMeta{}, err
 			}
 			fh.Reset()
-			n, cErr := io.CopyBuffer(writerOnly{f}, io.TeeReader(io.LimitReader(tr, hdr.Size), fh), buf[:])
+			_, cErr := io.CopyBuffer(writerOnly{f}, fileReader, buf[:])
 			if err := errors.Join(cErr, f.Chmod(perm), f.Close()); err != nil {
 				return treeMeta{}, err
 			}
-			if n != hdr.Size {
-				return treeMeta{}, fmt.Errorf("short read for %q", clean)
-			}
 			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
-			if hdr.Linkname == "" || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
-				return treeMeta{}, fmt.Errorf("disallowed symlink target %q at %q", hdr.Linkname, clean)
+			if hdr.Linkname == "" || len(hdr.Linkname) > maxSymlinkTarget || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
+				return treeMeta{}, fmt.Errorf("disallowed symlink target at %q", clean)
+			}
+			if err := mkdirParent(root, clean); err != nil {
+				return treeMeta{}, err
 			}
 			meta.Entries[clean] = treeEntry{kind: kindSymlink, mode: 0o755, target: hdr.Linkname}
 			syms = append(syms, clean)
@@ -189,18 +317,18 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 		}
 	}
 
-	if _, err := io.CopyBuffer(io.Discard, tee, buf[:]); err != nil {
-		return treeMeta{}, err
+	if _, err := io.Copy(io.Discard, unpacked); err != nil {
+		return treeMeta{}, fmt.Errorf("read zstd: %w", err)
 	}
 	for _, rel := range syms {
-		if err := mkdirParent(root, rel); err != nil {
-			return treeMeta{}, err
-		}
 		if err := root.Symlink(meta.Entries[rel].target, rel); err != nil {
 			return treeMeta{}, err
 		}
 	}
-	// os.Root.Stat natively rejects escaping symlinks and ELOOP cycles while allowing in-root dangling links.
+	// checkSymlinks catches dangling escapes and cycles in memory; root.Stat enforces OS confinement and rejects ENOTDIR.
+	if err := checkSymlinks(meta.Entries, syms); err != nil {
+		return treeMeta{}, err
+	}
 	for _, rel := range syms {
 		if _, err := root.Stat(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return treeMeta{}, fmt.Errorf("symlink %q: %w", rel, err)

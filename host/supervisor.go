@@ -46,6 +46,7 @@ const (
 
 type Config struct {
 	RootDir, ListenAddr, CheckpointFile string
+	AppArgs                             []string
 	HTTPTransport                       http.RoundTripper
 	StepGrace, StopGrace                time.Duration
 	// RestartDelay is the wait before the second restart in a row. Each further one doubles it.
@@ -182,6 +183,7 @@ func (s *Supervisor) dir(parts ...string) string {
 func Run(ctx context.Context) error {
 	sup, err := NewSupervisor(ctx, Config{
 		CheckpointFile: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
+		AppArgs:        os.Args[1:],
 	})
 	if err != nil {
 		return err
@@ -913,7 +915,7 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, argv, genEnv []string, output *outputTail) (*Service, error) {
 	// Never expose HOLON_PAGE_SOCKET or HOLON_PAGE_DEV_URL to untrusted user App processes.
 	appEnv := setEnvMap(genEnv, nil, []string{pageSocketEnv, pageBaseEnv, "HOLON_PAGE_DEV_URL"})
-	proc, addr, err := s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+	proc, addr, err := s.spawnService(ctx, genDir, nodeEnvDir, slices.Concat(argv, s.cfg.AppArgs), appEnv, "", output)
 	if err != nil {
 		return nil, fmt.Errorf("application: %w", err)
 	}
