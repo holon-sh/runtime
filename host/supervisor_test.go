@@ -609,7 +609,7 @@ func (a restartingApp) save(version, script string, want int) {
 	server := fmt.Sprintf(`const fs = require("node:fs"), http = require("node:http"), dir = %q;
 fs.appendFileSync(dir + "/starts", "x");
 if (fs.existsSync(dir + "/fail")) process.exit(2);
-const server = http.createServer((_, res) => res.end(%q + " " + process.pid));
+const server = http.createServer((_, res) => res.end([%q, ...process.argv.slice(2), process.pid].join(" ")));
 const start = () => fs.existsSync(dir + "/hang") ? setTimeout(start, 10) : server.listen(process.env.PORT, process.env.HOST);
 start();
 %s
@@ -692,7 +692,7 @@ func (a restartingApp) hangRestart(serving string) {
 func TestAppRestartsAfterExit(t *testing.T) {
 	const restarting, down = `503 "1" Application restarting`, `503 "" Not running until the next save`
 	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
-printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
+printf '#!/bin/sh\nshift\nexec node server.js "$@"\n' > node_modules/.bin/holon-serve`})
 
 	t.Run("requests wait for a restart, and a sync cuts short a hanging one or its backoff", func(t *testing.T) {
 		a := newRestartingApp(t, host.Config{RestartDelay: time.Minute, RestartReset: time.Minute}, "page=1&mount=/app/")
@@ -752,14 +752,14 @@ printf '#!/bin/sh\nexec node server.js\n' > node_modules/.bin/holon-serve`})
 		a.serves("v1", "")
 	})
 
-	t.Run("staying up resets the backoff", func(t *testing.T) {
-		a := newRestartingApp(t, host.Config{RestartDelay: time.Minute, RestartReset: time.Nanosecond}, "")
+	t.Run("staying up resets the backoff, and every start gets the arguments", func(t *testing.T) {
+		a := newRestartingApp(t, host.Config{AppArgs: []string{"--workspace=legal"}, RestartDelay: time.Minute, RestartReset: time.Nanosecond}, "")
 		a.save("v1", "", http.StatusOK)
-		serving := a.serves("v1", "")
+		serving := a.serves("v1 --workspace=legal", "")
 		a.kill(serving)
-		serving = a.serves("v1", serving)
+		serving = a.serves("v1 --workspace=legal", serving)
 		a.kill(serving)
-		a.serves("v1", serving)
+		a.serves("v1 --workspace=legal", serving)
 	})
 
 	for name, script := range map[string]string{
