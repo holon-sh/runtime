@@ -244,14 +244,21 @@ func TestSyncSwapFailureIsolationAndEnvReuse(t *testing.T) {
 	}
 
 	// Failing save returns 422 and leaves v1 running untouched.
-	arcFail, _ := makeArchive(t, map[string]tarEntry{
-		"package.json": {content: pkg}, "server.js": {content: "// entry\n"}, "version.json": {content: `{"fail":true}`},
-	}, nil)
-	if code, reply := postSync(t, srv.URL, "", arcFail); code != http.StatusUnprocessableEntity || !strings.Contains(reply.Output, "BOOM_START") {
-		t.Fatalf("expected 422 BOOM_START, got %d %+v", code, reply)
-	}
-	if rAfter := getJSON[appReply](t, srv.URL+"/hello"); rAfter.PID != r1.PID {
-		t.Fatalf("failed save disturbed v1: %+v", rAfter)
+	for _, fail := range []struct{ version, hook, output string }{
+		{`{"fail":true}`, "true", "BOOM_START"},
+		{`{"version":"v2"}`, "echo BOOM_HOOK; exit 1", "BOOM_HOOK"},
+	} {
+		arcFail, _ := makeArchive(t, map[string]tarEntry{
+			"package.json": {content: pkg}, "server.js": {content: "// entry\n"}, "version.json": {content: fail.version},
+			"hooks/pre-deploy": {content: "#!/bin/sh\n" + fail.hook + "\n", mode: 0o755},
+		}, nil)
+		code, reply := postSync(t, srv.URL, "hook=1", arcFail)
+		if code != http.StatusUnprocessableEntity || !strings.Contains(reply.Output, fail.output) || !strings.Contains(reply.Error, "exit status") {
+			t.Fatalf("expected 422 %s, got %d %+v", fail.output, code, reply)
+		}
+		if rAfter := getJSON[appReply](t, srv.URL+"/hello"); rAfter.PID != r1.PID {
+			t.Fatalf("save with %s disturbed v1: %+v", fail.output, rAfter)
+		}
 	}
 
 	// Changed Generated + source reuses cached node env; changed package.json installs new env and prunes old.
