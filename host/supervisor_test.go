@@ -107,7 +107,7 @@ func postSyncReader(t *testing.T, baseURL, query string, body io.Reader) (int, r
 	}
 	req, _ := http.NewRequest(http.MethodPost, u, body)
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatalf("POST sync: %v", err)
 	}
@@ -467,7 +467,7 @@ chmod +x "$out"`, fakeHolonServe),
 		}
 	})
 
-	t.Run("workspace monorepo installs offline in page dir and preserves nested node_modules", func(t *testing.T) {
+	t.Run("workspace monorepo installs offline in page dir, shows dist/mcp to the hook, and preserves nested node_modules", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{
 			"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
 mkdir -p packages/a/node_modules/ws-dep
@@ -482,9 +482,10 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 			"server.js":               {content: "// entry\n"},
 			"version.json":            {content: `{"version":"ws-v1"}`},
 			"ui/ui.txt":               {content: "WS_V1"},
+			"hooks/pre-deploy":        {content: "#!/bin/sh\ntest -f dist/mcp/index.html\n", mode: 0o755},
 		}
 		arc1, _ := makeArchive(t, files, nil)
-		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", arc1); code != http.StatusOK {
+		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/&hook=1", arc1); code != http.StatusOK {
 			t.Fatalf("ws save 1: %d %+v", code, reply)
 		}
 		entries, err := os.ReadDir(filepath.Join(root, "envs"))
@@ -605,34 +606,45 @@ type restartingApp struct {
 	*testing.T
 	srv        *httptest.Server
 	dir, query string
+	page       string // A script the page server runs before it is ready.
 }
 
 func newRestartingApp(t *testing.T, cfg host.Config, query string) restartingApp {
 	t.Helper()
+	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
+printf '#!/bin/sh\nshift\nexec node server.js "$@"\n' > node_modules/.bin/holon-serve
+printf '#!/bin/sh\nexec node ui/page.js\n' > node_modules/.bin/holon-ui-dev`})
 	srv := startSupervisor(t, cfg)
 	srv.Client().Timeout = 10 * time.Second
-	return restartingApp{t, srv, t.TempDir(), query}
+	return restartingApp{T: t, srv: srv, dir: t.TempDir(), query: query}
 }
 
-func (a restartingApp) save(version, script string, want int) {
+func (a restartingApp) save(version, script string, want int) runtimecontract.SyncReply {
 	a.Helper()
-	server := fmt.Sprintf(`const fs = require("node:fs"), http = require("node:http"), dir = %q;
+	signals := fmt.Sprintf(`const dir = %q, signal = name => fs.writeFileSync(dir + "/" + name, "");
+const wait = name => { while (!fs.existsSync(dir + "/" + name)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); };
+`, a.dir)
+	server := fmt.Sprintf(`const fs = require("node:fs"), http = require("node:http");
+%s
 fs.appendFileSync(dir + "/starts", "x");
 if (fs.existsSync(dir + "/fail")) process.exit(2);
 const server = http.createServer((_, res) => res.end([%q, ...process.argv.slice(2), process.pid].join(" ")));
 const start = () => fs.existsSync(dir + "/hang") ? setTimeout(start, 10) : server.listen(process.env.PORT, process.env.HOST);
-start();
 %s
-`, a.dir, version, script)
+start();
+`, signals, version, script)
 	archive, _ := makeArchive(a.T, map[string]tarEntry{
 		"package.json":   {content: `{"name":"ui","scripts":{"build":"vite build"}}`},
 		"vite.config.ts": {content: `import ui from "holon-ui/vite"; export default { plugins: [ui()] };`},
 		"server.js":      {content: server},
 		"ui/ui.txt":      {content: version},
+		"ui/page.js":     {content: fakeHolonUIDev + signals + a.page},
 	}, nil)
-	if code, reply := postSync(a.T, a.srv.URL, a.query, archive); code != want {
+	code, reply := postSync(a.T, a.srv.URL, a.query, archive)
+	if code != want {
 		a.Fatalf("save %s: %d %+v, want %d", version, code, reply, want)
 	}
+	return reply
 }
 
 func (a restartingApp) set(name string) {
@@ -701,9 +713,6 @@ func (a restartingApp) hangRestart(serving string) {
 
 func TestAppRestartsAfterExit(t *testing.T) {
 	const restarting, down = `503 "1" Application restarting`, `503 "" Not running until the next save`
-	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
-printf '#!/bin/sh\nshift\nexec node server.js "$@"\n' > node_modules/.bin/holon-serve`})
-
 	t.Run("requests wait for a restart, and a sync cuts short a hanging one or its backoff", func(t *testing.T) {
 		a := newRestartingApp(t, host.Config{RestartDelay: time.Minute, RestartReset: time.Minute}, "page=1&mount=/app/")
 		if reply := a.get("/"); reply != down {
@@ -792,6 +801,44 @@ printf '#!/bin/sh\nshift\nexec node server.js "$@"\n' > node_modules/.bin/holon-
 			a.clear("fail")
 			a.save("v2", "", http.StatusOK)
 			a.serves("v2", "")
+		})
+	}
+}
+
+func TestParallelAppAndPageStart(t *testing.T) {
+	a := newRestartingApp(t, host.Config{}, "page=1&mount=/app/")
+	a.page = `signal("page"); wait("app");`
+	a.save("v1", `signal("app"); wait("page");`, http.StatusOK)
+	live := a.serves("v1", "")
+
+	const (
+		track = `fs.appendFileSync(dir + "/pids", process.pid + " " + require("node:child_process").spawn("sleep", ["60"]).pid + " ");`
+		hang  = `console.error("noise"); signal("page"); wait("never");`
+		fail  = `console.error("boom"); process.exit(1);`
+	)
+	for _, tc := range []struct{ name, app, page, output string }{
+		{"the page fails once the app is ready", `server.on("connection", () => signal("app"));`, `wait("app");` + fail, "boom\n"},
+		{"the app fails once the page is ready", `wait("page");` + fail, `ctrl.on("connection", () => signal("page"));`, "boom\n"},
+		{"the app fails while the page starts", `wait("page");` + fail, hang, "boom\n"},
+		{"the app exits once ready while the page starts", `server.on("connection", () => { wait("page"); process.exit(1); });`, hang, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := a
+			a.T, a.dir, a.query, a.page = t, t.TempDir(), "page=1&mount=/v2/", track+tc.page
+			reply := a.save("v2", track+tc.app, http.StatusUnprocessableEntity)
+			if !strings.Contains(reply.Error, "exit status 1") || reply.Output != tc.output {
+				t.Fatalf("the save failed with %+v, want exit status 1 and output %q", reply, tc.output)
+			}
+			pids := strings.Fields(mustRead(filepath.Join(a.dir, "pids")))
+			if len(pids) != 4 {
+				t.Fatalf("started %q, want the app, the page and a child of each", pids)
+			}
+			a.eventually("every process is stopped", func() bool {
+				return !slices.ContainsFunc(pids, func(pid string) bool { n, _ := strconv.Atoi(pid); return syscall.Kill(n, 0) == nil })
+			})
+			if app, page := a.get("/"), a.get("/ui.txt"); app != live || page != `200 "" v1` {
+				t.Fatalf("after the failed save the app is %s and the page is %s", app, page)
+			}
 		})
 	}
 }
