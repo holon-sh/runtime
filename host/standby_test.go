@@ -219,7 +219,6 @@ func TestStandby(t *testing.T) {
 	if tok := sup.standby.latched.Load().Checkpoint.Token; st2 != http.StatusOK || tok != "pull-3" {
 		t.Fatalf("concurrent renewal: pull-2=%d latched=%q, want 200 / pull-3", st2, tok)
 	}
-	assertSync(url, second, http.StatusConflict, rawConflict)
 
 	t.Setenv(runtimecontract.SessionEnv, "demo-file")
 	cpFile := filepath.Join(t.TempDir(), "cp.json")

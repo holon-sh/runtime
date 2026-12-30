@@ -1,7 +1,6 @@
 package host
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -44,19 +43,19 @@ type standby struct {
 	latched  atomic.Pointer[runtimecontract.CheckpointClaim]
 }
 
-func (b *standby) configure(file, rawRegistry string) error {
+func newStandby(file, rawRegistry string) (*standby, error) {
+	b := &standby{file: file, claiming: make(chan struct{}, 1)}
 	b.latched.Store(&runtimecontract.CheckpointClaim{})
-	if file != "" && rawRegistry != "" {
-		return errors.New("cannot set both " + runtimecontract.CheckpointFileEnv + " and " + runtimecontract.CheckpointRegistryEnv)
+	if rawRegistry == "" {
+		return b, nil
 	}
-	if b.file = file; rawRegistry == "" {
-		return nil
+	if file != "" {
+		return nil, errors.New("cannot set both " + runtimecontract.CheckpointFileEnv + " and " + runtimecontract.CheckpointRegistryEnv)
 	}
 	if b.registry = runtimecontract.CheckpointRegistryOrigin(rawRegistry); b.registry == nil {
-		return errors.New("invalid " + runtimecontract.CheckpointRegistryEnv)
+		return nil, errors.New("invalid " + runtimecontract.CheckpointRegistryEnv)
 	}
-	b.claiming = make(chan struct{}, 1)
-	return nil
+	return b, nil
 }
 
 func (b *standby) env() map[string]string { return b.latched.Load().Env }
@@ -95,7 +94,7 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointR
 		if *runtimecontract.CheckpointRegistryOrigin(incoming.Checkpoint.Registry) != *b.registry {
 			return fault{errors.New("claim registry does not match " + runtimecontract.CheckpointRegistryEnv), http.StatusForbidden}
 		}
-		return b.commit(r.Context(), cur, incoming, verify)
+		return b.commit(cur, incoming, verify)
 	}
 	<-b.claiming
 	if incoming == nil {
@@ -104,11 +103,11 @@ func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointR
 	if !cur.SameBinding(*incoming) {
 		return errClaimConflict
 	}
-	return b.commit(r.Context(), cur, incoming, verify)
+	return b.commit(cur, incoming, verify)
 }
 
-func (b *standby) commit(ctx context.Context, before, claim *runtimecontract.CheckpointClaim, verify func(runtimecontract.CheckpointRecord) error) error {
-	if err := cmp.Or(verify(claim.Checkpoint), ctx.Err()); err != nil {
+func (b *standby) commit(before, claim *runtimecontract.CheckpointClaim, verify func(runtimecontract.CheckpointRecord) error) error {
+	if err := verify(claim.Checkpoint); err != nil {
 		return err
 	}
 	b.latched.CompareAndSwap(before, claim)

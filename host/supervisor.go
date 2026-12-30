@@ -174,7 +174,7 @@ type Supervisor struct {
 	closeOnce sync.Once
 	actorDone chan struct{}
 	bgWG      sync.WaitGroup
-	standby   standby
+	standby   *standby
 }
 
 func (s *Supervisor) dir(parts ...string) string {
@@ -232,8 +232,8 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		t.Proxy = nil
 		transport = t
 	}
-	var s Supervisor
-	if err := s.standby.configure(cfg.CheckpointFile, cfg.CheckpointRegistry); err != nil {
+	standby, err := newStandby(cfg.CheckpointFile, cfg.CheckpointRegistry)
+	if err != nil {
 		return nil, err
 	}
 	for _, sub := range []string{"envs", "gen", "cache", ".cache", "run", "tmp", "home"} {
@@ -247,16 +247,18 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		parentCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	s.cfg, s.root, s.httpTransport = cfg, root, transport
-	s.httpClient = &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	s := &Supervisor{
+		cfg: cfg, root: root, httpTransport: transport, standby: standby,
+		httpClient: &http.Client{
+			Transport:     transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
+		actorBusy: cfg.CheckpointFile != "",
 	}
-	s.ctx, s.cancel, s.requests = ctx, cancel, make(chan *syncRequest)
-	s.envRefs, s.actorDone, s.actorBusy = make(map[string]int), make(chan struct{}), cfg.CheckpointFile != ""
 	s.snapshot.Store(&RouterSnapshot{Busy: s.actorBusy, Changed: make(chan struct{})})
 	go func() { defer close(s.actorDone); s.runActor() }()
-	return &s, nil
+	return s, nil
 }
 
 func sweepStartup(genRoot, envsDir, runDir, tmpDir string) {
