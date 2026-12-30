@@ -621,14 +621,13 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	servesPage := wantsPage && nodeEnvDir != "" && fileExistsIn(nodeEnvDir, rec.Serve[0])
 	origPageMeta, origPageEnvDir := s.actor.pageMeta, s.actor.pageEnvDir
 	var nextPage, spawnedPage, newApp *Service
-	pageMutated := false
 	defer func() {
 		if keepGenDir {
 			return
 		}
 		spawnedPage.drainAndStop(s.ctx.Done(), 0)
 		newApp.drainAndStop(s.ctx.Done(), 0)
-		if !pageMutated {
+		if !servesPage {
 			return
 		}
 		if s.actor.nodeEnvDir != nodeEnvDir {
@@ -650,49 +649,51 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			}
 		}
 	}()
+	startPage := func(ctx context.Context) (_ *Service, err error) {
+		if nextPage, spawnedPage, err = s.reconcilePage(ctx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, &output); err != nil {
+			return nil, err
+		}
+		if err := syncDistMCP(nodeEnvDir, genDir); err != nil {
+			return nil, fmt.Errorf("sync dist/mcp: %w", err)
+		}
+		return spawnedPage, nil
+	}
+	startApp := func(ctx context.Context) (_ *Service, err error) {
+		newApp, err = s.startApp(ctx, genDir, nodeEnvDir, rec.Start, genEnv, &output)
+		return newApp, err
+	}
+
+	// A compile or hook step may read dist/mcp, so the page starts before those steps. Otherwise it starts with the app.
+	starts := []func(context.Context) (*Service, error){startApp}
 	runHook := flags.hook && len(rec.Hook) > 0
 	if servesPage && len(rec.Compile) == 0 && !runHook {
-		pageMutated = true
-		if nextPage, spawnedPage, newApp, err = s.startAppAndPage(stepCtx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, genEnv, &output); err != nil {
+		starts = append(starts, startPage)
+	} else if servesPage {
+		if _, err := startPage(stepCtx); err != nil {
 			return stepFailure(meta.Digest, err, output.String())
 		}
-	} else {
-		if servesPage {
-			pageMutated = true
-			if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, &output); err != nil {
-				return stepFailure(meta.Digest, err, output.String())
-			}
-			if err := syncDistMCP(nodeEnvDir, genDir); err != nil {
-				return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
-			}
-		}
+	}
 
-		runSteps := func(label string, cmds ...[]string) error {
-			for _, cmd := range cmds {
-				if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
-					return fmt.Errorf("%s: %w", label, err)
-				}
-			}
-			return nil
-		}
-		if !servesPage && flags.page {
-			if err := runSteps("page build", rec.Build...); err != nil {
-				return stepFailure(meta.Digest, err, output.String())
+	if !servesPage && flags.page {
+		for _, cmd := range rec.Build {
+			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("page build: %w", err), output.String())
 			}
 		}
-		if err := runSteps("compile", rec.Compile...); err != nil {
-			return stepFailure(meta.Digest, err, output.String())
+	}
+	for _, cmd := range rec.Compile {
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("compile: %w", err), output.String())
 		}
-		if runHook {
-			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, rec.Hook), genEnv, io.MultiWriter(&output, os.Stdout), s.cfg.StepGrace); err != nil {
-				return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
-			}
+	}
+	if runHook {
+		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, rec.Hook), genEnv, io.MultiWriter(&output, os.Stdout), s.cfg.StepGrace); err != nil {
+			return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
 		}
+	}
 
-		newApp, err = s.startApp(stepCtx, genDir, nodeEnvDir, rec.Start, genEnv, &output)
-		if err != nil {
-			return stepFailure(meta.Digest, err, output.String())
-		}
+	if err := startAll(stepCtx, starts...); err != nil {
+		return stepFailure(meta.Digest, err, output.String())
 	}
 
 	keepGenDir = true
@@ -809,61 +810,38 @@ func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, oldPyEnv, 
 	})
 }
 
-func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, nodeEnvDir string, meta treeMeta, rec recipe.Recipe, mount string, nodeNeedsLocal bool, baseEnv, genEnv []string, output *outputTail) (nextPage, spawnedPage, newApp *Service, err error) {
-	startCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var pageOut, appOut outputTail
-	var errOnce sync.Once
+// startAll runs starts together and returns once every service they start is ready. The first to fail, or to exit while
+// another is starting, cancels the others, and startAll returns its error. The caller stops the services that did start.
+func startAll(ctx context.Context, starts ...func(context.Context) (*Service, error)) error {
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
 	var wg sync.WaitGroup
-	fail := func(e error, out *outputTail) {
-		if e != nil {
-			errOnce.Do(func() { err = e; _, _ = io.WriteString(output, out.String()) })
-			cancel()
-		}
-	}
-	// launch starts one of the two and, once it is ready, watches it until the sibling is ready too.
-	launch := func(label string, out *outputTail, ready chan<- struct{}, sibling <-chan struct{}, start func() (*Service, error)) {
+	var ready atomic.Int32
+	allReady := make(chan struct{})
+	for _, start := range starts {
 		wg.Go(func() {
-			svc, e := start()
-			fail(e, out)
-			close(ready)
-			if svc == nil {
-				return
-			}
-			select {
-			case <-svc.Proc.exited:
-			case <-sibling:
-			}
-			select {
-			case e := <-svc.Proc.Done():
-				fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out)
-			default:
+			svc, err := start(ctx)
+			switch {
+			case err != nil:
+				fail(err)
+			case int(ready.Add(1)) == len(starts):
+				close(allReady)
+			case svc != nil:
+				select {
+				case err := <-svc.Proc.Done():
+					fail(fmt.Errorf("%s: exited during startup: %w", svc.Name, cmp.Or(err, errors.New("exit status 0"))))
+				case <-allReady:
+				case <-ctx.Done():
+				}
 			}
 		})
 	}
-	pageReady, appReady := make(chan struct{}), make(chan struct{})
-	launch("page server", &pageOut, pageReady, appReady, func() (_ *Service, e error) {
-		nextPage, spawnedPage, e = s.reconcilePage(startCtx, genDir, nodeEnvDir, meta, rec, mount, nodeNeedsLocal, baseEnv, &pageOut)
-		return spawnedPage, e
-	})
-	launch("application", &appOut, appReady, pageReady, func() (_ *Service, e error) {
-		newApp, e = s.startApp(startCtx, genDir, nodeEnvDir, rec.Start, genEnv, &appOut)
-		return newApp, e
-	})
 	wg.Wait()
-	if err != nil {
-		return nextPage, spawnedPage, newApp, err
-	}
-	if err = ctx.Err(); err != nil {
-		return nextPage, spawnedPage, newApp, err
-	}
-	_, _ = io.WriteString(output, pageOut.String()+appOut.String())
-	if err = syncDistMCP(nodeEnvDir, genDir); err != nil {
-		return nextPage, spawnedPage, newApp, fmt.Errorf("sync dist/mcp: %w", err)
-	}
-	return nextPage, spawnedPage, newApp, nil
+	return context.Cause(ctx)
 }
 
+// allocAddr never returns the same address twice in a row: a service starting at the same time may not have bound the
+// last one yet.
 func (s *Supervisor) allocAddr() (string, error) {
 	s.addrMu.Lock()
 	defer s.addrMu.Unlock()
@@ -872,7 +850,7 @@ func (s *Supervisor) allocAddr() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		defer ln.Close()
+		defer func() { _ = ln.Close() }()
 		if addr := ln.Addr().String(); addr != s.lastAddr {
 			s.lastAddr = addr
 			return addr, nil
@@ -881,9 +859,6 @@ func (s *Supervisor) allocAddr() (string, error) {
 }
 
 func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, "", err
-	}
 	addr, err := s.allocAddr()
 	if err != nil {
 		return nil, "", err
@@ -906,7 +881,9 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	errCap.cap.Store(nil)
 	if readyErr != nil {
 		proc.Stop()
-		_, _ = io.WriteString(output, startBuf.String())
+		if ctx.Err() == nil { // A canceled start is not what failed the sync.
+			_, _ = io.WriteString(output, startBuf.String())
+		}
 		return nil, "", fmt.Errorf("exited before ready: %w", readyErr)
 	}
 	return proc, addr, nil
