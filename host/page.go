@@ -34,9 +34,11 @@ var pagePreserve = map[string]bool{
 	envLocalMarker: true,
 }
 
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 func newUnixClient(socketPath string) *http.Client {
 	return &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return new(net.Dialer).DialContext(ctx, "unix", socketPath)
@@ -107,7 +109,7 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 		Method string               `json:"method"`
 		Params struct{ URI string } `json:"params"`
 	}
-	id := bytes.TrimSpace(call.ID)
+	var id []byte
 	if json.Unmarshal(body, &call) == nil {
 		id = bytes.TrimSpace(call.ID)
 	}
@@ -117,29 +119,30 @@ func readView(w http.ResponseWriter, r *http.Request, page *Service) bool {
 		return false
 	}
 
+	writeViewErr := func(code int, msg string) bool {
+		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: id, Error: &viewError{Code: code, Message: msg}})
+		return true
+	}
 	qvals, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32602, Message: "invalid view query"}})
-		return true
+		return writeViewErr(-32602, "invalid view query")
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view?"+qvals.Encode(), nil)
-	var resp *http.Response
-	if err == nil {
-		resp, err = page.PageClient.Do(req)
+	var data []byte
+	if req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://page/view?"+qvals.Encode(), nil); err == nil {
+		if resp, err := page.PageClient.Do(req); err == nil {
+			b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes+1))
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK && len(b) <= maxViewBodyBytes {
+				data = b
+			}
+		}
 	}
-	if err != nil {
-		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
-		return true
-	}
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxViewBodyBytes+1))
-	_ = resp.Body.Close()
-	if readErr != nil || resp.StatusCode != http.StatusOK || len(data) > maxViewBodyBytes {
-		writeJSON(w, http.StatusOK, viewReply{JSONRPC: "2.0", ID: json.RawMessage(id), Error: &viewError{Code: -32603, Message: "page view unavailable"}})
-		return true
+	if data == nil {
+		return writeViewErr(-32603, "page view unavailable")
 	}
 	writeJSON(w, http.StatusOK, viewReply{
 		JSONRPC: "2.0",
-		ID:      json.RawMessage(id),
+		ID:      id,
 		Result: &viewResult{
 			ResultType: "complete",
 			TTLMs:      0,
@@ -190,7 +193,7 @@ func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, 
 		_ = os.Remove(socketPath)
 		return nil, fmt.Errorf("page server: %w", err)
 	}
-	svc := &Service{Name: "page", Addr: addr, Mount: mount, WorkDir: workDir, Socket: socketPath, PageClient: newUnixClient(socketPath), Proc: proc}
+	svc := &Service{Name: "page", Addr: addr, Mount: mount, Socket: socketPath, PageClient: newUnixClient(socketPath), Proc: proc}
 	svc.alive.Store(true)
 	return svc, nil
 }
@@ -198,9 +201,6 @@ func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, 
 // syncDistMCP copies regular files from <pageDir>/dist/mcp into <genDir>/dist/mcp
 // (never escaping symlinks) so Go //go:embed and sdk-go os.OpenRoot("dist") both work.
 func syncDistMCP(pageDir, genDir string) error {
-	if pageDir == "" || genDir == "" {
-		return nil
-	}
 	entries, err := os.ReadDir(filepath.Join(pageDir, "dist", "mcp"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

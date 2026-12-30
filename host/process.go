@@ -35,10 +35,6 @@ func (c *child) Stop() {
 	}
 }
 
-func startChild(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration) (*child, error) {
-	return startProc(ctx, dir, argv, env, stdout, stderr, grace, false)
-}
-
 func startProc(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration, waitGroup bool) (*child, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("empty command")
@@ -84,7 +80,7 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 		ioWG.Add(1)
 		go func() {
 			defer ioWG.Done()
-			defer r.Close()
+			defer func() { _ = r.Close() }()
 			if w == nil {
 				w = io.Discard
 			}
@@ -112,9 +108,9 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 		drainPGID(pgid)
 	}
 
+	var stopCancel func() bool
 	if ctx != nil && ctx.Done() != nil {
-		stopCancel := context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
-		go func() { <-c.exited; stopCancel() }()
+		stopCancel = context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
 	}
 	go func() {
 		err := cmd.Wait()
@@ -134,6 +130,9 @@ func startProc(ctx context.Context, dir string, argv, env []string, stdout, stde
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		drainPGID(pgid)
 		ioWG.Wait()
+		if stopCancel != nil {
+			stopCancel()
+		}
 		if err != nil {
 			c.done <- err
 		}
