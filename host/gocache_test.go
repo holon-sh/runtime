@@ -65,6 +65,9 @@ func TestGoCacheSeed(t *testing.T) {
 	if entries := readDir(filepath.Join(root, "cache")); len(entries) != 0 {
 		t.Fatalf("failed seeds left %d cache entries", len(entries))
 	}
+	if err := os.MkdirAll(filepath.Join(root, "cache", "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	runGo(start(seedRoot), "mod", "verify")
 	for _, compiled := range []string{"example.test/app\n", ""} {
 		if out := runGo(start(seedRoot), "build", "-v", "-buildvcs=false", "-trimpath", "."); out != compiled {

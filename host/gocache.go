@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const goSeedEnv = "HOLON_GO_SEED"
@@ -25,6 +26,7 @@ func seedTree(src, dst string) {
 	stage := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".seed")
 	_ = os.RemoveAll(stage)
 	if os.CopyFS(stage, os.DirFS(src)) == nil {
+		_ = syscall.Rmdir(dst) // os.Rename does not replace an empty directory
 		_ = os.Rename(stage, dst)
 	}
 	_ = os.RemoveAll(stage)
