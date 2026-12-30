@@ -800,14 +800,12 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 
 func (s *Supervisor) baseEnv() []string {
 	npmCache, pnpmStore := s.dir("cache", "npm"), s.dir("cache", "pnpm")
+	goMod, goBuild := goCacheDirs(s.root)
 	overrides := map[string]string{
 		"TMPDIR": s.dir("tmp"), "HOME": s.dir("home"),
-		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOCACHE": s.dir("cache", "go-build"),
+		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOMODCACHE": goMod, "GOCACHE": goBuild,
 		"NPM_CONFIG_CACHE": npmCache, "npm_config_cache": npmCache,
 		"PNPM_STORE_DIR": pnpmStore, "npm_config_store_dir": pnpmStore,
-	}
-	if os.Getenv("GOMODCACHE") == "" {
-		overrides["GOMODCACHE"] = s.dir("cache", "go")
 	}
 	return setEnvMap(os.Environ(), overrides, nil)
 }

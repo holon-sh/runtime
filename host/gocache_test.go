@@ -1,10 +1,7 @@
 package host
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,44 +11,42 @@ import (
 )
 
 func TestGoCacheSeed(t *testing.T) {
-	depMod, depData := "module example.test/dep\ngo 1.27.0\n", "seed"
-	depGo := "package dep\nimport _ \"embed\"\n//go:embed data.txt\nvar value string\nfunc Value() string { return value }\n"
-	zipSum := sha256.Sum256(fmt.Appendf(nil, "%x  example.test/dep@v1.0.0/data.txt\n%x  example.test/dep@v1.0.0/dep.go\n%x  example.test/dep@v1.0.0/go.mod\n", sha256.Sum256([]byte(depData)), sha256.Sum256([]byte(depGo)), sha256.Sum256([]byte(depMod))))
-	seedRoot, badSeed, appDir, root := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
-	seedMod, seedBuild := filepath.Join(seedRoot, "mod"), filepath.Join(seedRoot, "build")
+	seed, badSeed, appDir, root := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	if err := errors.Join(
-		os.CopyFS(seedMod, fstest.MapFS{
-			"example.test/dep@v1.0.0/data.txt":                  {Data: []byte(depData)},
-			"example.test/dep@v1.0.0/go.mod":                    {Data: []byte(depMod)},
-			"example.test/dep@v1.0.0/dep.go":                    {Data: []byte(depGo)},
-			"cache/download/example.test/dep/@v/v1.0.0.info":    {Data: []byte(`{"Version":"v1.0.0"}`)},
-			"cache/download/example.test/dep/@v/v1.0.0.mod":     {Data: []byte(depMod)},
-			"cache/download/example.test/dep/@v/v1.0.0.ziphash": {Data: []byte("h1:" + base64.StdEncoding.EncodeToString(zipSum[:]) + "\n")},
+		os.CopyFS(filepath.Join(seed, "mod"), fstest.MapFS{
+			"example.test/dep@v1.0.0/go.mod":                    {Data: []byte("module example.test/dep\n")},
+			"example.test/dep@v1.0.0/dep.go":                    {Data: []byte("package dep\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Value string\n")},
+			"example.test/dep@v1.0.0/data.txt":                  {Data: []byte("seed")},
+			"cache/download/example.test/dep/@v/v1.0.0.mod":     {Data: []byte("module example.test/dep\n")},
+			"cache/download/example.test/dep/@v/v1.0.0.ziphash": {Data: []byte("h1:VjhDQprQNAVjDLpmB1U2sxJhq3ZeWfeK/gAb+0feHM4=")},
 		}),
 		os.CopyFS(appDir, fstest.MapFS{
 			"go.mod": {Data: []byte("module example.test/app\ngo 1.27.0\nrequire example.test/dep v1.0.0\n")},
-			"app.go": {Data: []byte("package app\nimport \"example.test/dep\"\nfunc Greet() string { return dep.Value() }\n")},
+			"app.go": {Data: []byte("package app\nimport _ \"example.test/dep\"\n")},
 		}),
-		os.CopyFS(filepath.Join(badSeed, "mod"), fstest.MapFS{"a.txt": {Data: []byte("x")}}),
+		os.CopyFS(badSeed, fstest.MapFS{"mod/a.txt": {}}),
 		syscall.Mkfifo(filepath.Join(badSeed, "mod", "z.fifo"), 0o644),
 	); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOCACHE", t.TempDir())
 	runGo := func(env []string, args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "go", args...)
-		cmd.Dir, cmd.Env = appDir, append(append(os.Environ(), env...), "CGO_ENABLED=0", "GOPROXY=off", "GOSUMDB=off", "GOCACHEPROG=")
+		cmd.Dir, cmd.Env = appDir, env
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("go %v: %v\n%s", args, err, out)
 		}
 		return string(out)
 	}
-	runGo([]string{"GOMODCACHE=" + seedMod, "GOCACHE=" + seedBuild}, "build", "-mod=mod", "-buildvcs=false", "-trimpath", "example.test/dep")
-	t.Setenv("GOMODCACHE", "")
-	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "unused"))
-	start := func(seed string) []string {
-		t.Setenv(goSeedEnv, seed)
+	runGo(append(os.Environ(), "GOMODCACHE="+filepath.Join(seed, "mod"), "GOCACHE="+filepath.Join(seed, "build")), "build", "-mod=mod", "-trimpath", "example.test/dep")
+	start := func(goSeed, modCache string) []string {
+		t.Helper()
+		t.Setenv("HOLON_GO_SEED", goSeed)
+		t.Setenv("GOMODCACHE", modCache)
 		sup, err := NewSupervisor(t.Context(), Config{RootDir: root})
 		if err != nil {
 			t.Fatal(err)
@@ -59,19 +54,23 @@ func TestGoCacheSeed(t *testing.T) {
 		defer sup.Close()
 		return sup.baseEnv()
 	}
-	for _, seed := range []string{"relative/seed", filepath.Join(t.TempDir(), "missing"), badSeed} {
-		start(seed)
-	}
+	t.Chdir(seed)
+	start(".", "")
+	start(badSeed, "")
 	if entries := readDir(filepath.Join(root, "cache")); len(entries) != 0 {
 		t.Fatalf("failed seeds left %d cache entries", len(entries))
 	}
-	if err := os.MkdirAll(filepath.Join(root, "cache", "go"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(root, "cache", "go"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGo(start(seedRoot), "mod", "verify")
-	for _, compiled := range []string{"example.test/app\n", ""} {
-		if out := runGo(start(seedRoot), "build", "-v", "-buildvcs=false", "-trimpath", "."); out != compiled {
-			t.Fatalf("build compiled %q; want %q", out, compiled)
+	for _, tc := range []struct{ modCache, compiled string }{
+		{"", "example.test/app\n"},
+		{filepath.Join(root, "cache", "go", "pkg", "mod"), ""},
+	} {
+		env := start(seed, tc.modCache)
+		runGo(env, "mod", "verify")
+		if out := runGo(env, "build", "-v", "-trimpath", "."); out != tc.compiled {
+			t.Fatalf("build compiled %q; want %q", out, tc.compiled)
 		}
 	}
 }

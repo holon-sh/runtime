@@ -7,27 +7,28 @@ import (
 	"syscall"
 )
 
-const goSeedEnv = "HOLON_GO_SEED"
+func goCacheDirs(root string) (mod, build string) {
+	return cmp.Or(os.Getenv("GOMODCACHE"), filepath.Join(root, "cache", "go")), filepath.Join(root, "cache", "go-build")
+}
 
 func seedGoCache(root string) {
-	seed := os.Getenv(goSeedEnv)
+	seed := os.Getenv("HOLON_GO_SEED")
 	if !filepath.IsAbs(seed) {
 		return
 	}
-	seedTree(filepath.Join(seed, "mod"), cmp.Or(os.Getenv("GOMODCACHE"), filepath.Join(root, "cache", "go")))
-	seedTree(filepath.Join(seed, "build"), filepath.Join(root, "cache", "go-build"))
+	mod, build := goCacheDirs(root)
+	seedTree(filepath.Join(seed, "mod"), mod)
+	seedTree(filepath.Join(seed, "build"), build)
 }
 
 func seedTree(src, dst string) {
-	dst = filepath.Clean(dst)
-	if !filepath.IsAbs(dst) || len(readDir(dst)) > 0 {
+	if len(readDir(dst)) > 0 {
 		return
 	}
-	stage := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".seed")
+	stage := filepath.Clean(dst) + ".seed"
 	_ = os.RemoveAll(stage)
 	if os.CopyFS(stage, os.DirFS(src)) == nil {
-		_ = syscall.Rmdir(dst) // os.Rename does not replace an empty directory
-		_ = os.Rename(stage, dst)
+		_ = syscall.Rename(stage, dst) // os.Rename does not replace an empty directory
 	}
 	_ = os.RemoveAll(stage)
 }

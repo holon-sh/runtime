@@ -1,5 +1,3 @@
-ARG SDK_GO_VERSION=v0.0.1-dev.33
-
 FROM ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 AS uv
 FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node24
 FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS golang-bookworm
@@ -18,16 +16,12 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s 
 
 FROM build-go-std AS warm-go
 ARG TARGETARCH
-ARG SDK_GO_VERSION
+ARG SDK_GO_VERSION=v0.0.1-dev.33
 WORKDIR /tmp/warm
-RUN printf 'module warm\ngo 1.27.0\n' > go.mod \
- && export GOMODCACHE=/out/go-cache/mod GODEBUG=installgoroot=all CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
- && GOCACHE=/tmp/warm-cache go get github.com/holon-sh/sdk-go@$SDK_GO_VERSION \
- && GOCACHE=/out/go-cache/build go build -buildvcs=false -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files \
- && find /out/go-cache/mod/cache/download -type f ! \( -name '*.info' -o -name '*.mod' -o -name '*.ziphash' \) -delete \
- && rm -rf /out/go-cache/mod/cache/download/sumdb /out/go-cache/build/README /out/go-cache/build/trim.txt \
- && find /out/go-cache/build -type d -empty -delete \
- && chmod -R a+rX /out/go-cache
+RUN printf 'module warm\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > go.mod \
+ && GOMODCACHE=/out/go-cache/mod GOCACHE=/out/go-cache/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
+    go build -mod=mod -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files \
+ && find /out/go-cache/mod/cache/download -type f ! \( -name '*.info' -o -name '*.mod' -o -name '*.ziphash' \) -delete
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS os-base
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
@@ -139,7 +133,6 @@ USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini-static", "-s", "--", "/holon-mcp-runtime"]
 
 FROM dev-node-base AS dev-go
-ARG SDK_GO_VERSION
 COPY --from=golang-bookworm /usr/local/go /usr/local/go
 COPY --from=build-go-std /out/pkg /usr/local/go/pkg
 COPY --from=warm-go /out/go-cache /opt/holon/go-cache
@@ -161,12 +154,10 @@ ENV HOLON_ROOT=/app \
     npm_config_fund=false \
     npm_config_update_notifier=false \
     PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
-RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp \
+RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp --mount=from=warm-go,source=/tmp/warm,target=/mnt \
     ln -s /holon-mcp-runtime /holon-runtime \
- && mkdir -p /app/tmp/check "$(dirname "$GOMODCACHE")" \
- && cp -a "$HOLON_GO_SEED/mod" "$GOMODCACHE" && cp -r "$HOLON_GO_SEED/build" "$GOCACHE" \
- && printf 'module check\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > /app/tmp/check/go.mod \
- && if ! GOPROXY=off GOSUMDB=off go build -C /app/tmp/check -v -mod=mod -buildvcs=false -trimpath github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files >/app/tmp/check.out 2>&1 || grep -qv '^go: ' /app/tmp/check.out; then cat /app/tmp/check.out >&2; exit 1; fi \
+ && cp -r "$HOLON_GO_SEED" /app/tmp/seed \
+ && test "$(GOMODCACHE=/app/tmp/seed/mod GOCACHE=/app/tmp/seed/build GOPROXY=off go list -C /mnt -deps -trimpath -f '{{.Stale}}' github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files | sort -u)" = false \
  && test "$(GOARCH=amd64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
  && test "$(GOARCH=arm64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
  && node --version \
