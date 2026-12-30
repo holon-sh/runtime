@@ -210,8 +210,11 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			}
 			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
-			if hdr.Linkname == "" || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
+			if !fs.ValidPath(path.Join(path.Dir(clean), hdr.Linkname)) || hasBadByte(hdr.Linkname) {
 				return treeMeta{}, fmt.Errorf("disallowed symlink target %q at %q", hdr.Linkname, clean)
+			}
+			if err := mkdirParent(root, clean); err != nil {
+				return treeMeta{}, err
 			}
 			meta.Entries[clean] = treeEntry{kind: kindSymlink, mode: 0o755, target: hdr.Linkname}
 			syms = append(syms, clean)
@@ -224,9 +227,6 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 		return treeMeta{}, fmt.Errorf("read zstd: %w", err)
 	}
 	for _, rel := range syms {
-		if err := mkdirParent(root, rel); err != nil {
-			return treeMeta{}, err
-		}
 		if err := root.Symlink(meta.Entries[rel].target, rel); err != nil {
 			return treeMeta{}, err
 		}

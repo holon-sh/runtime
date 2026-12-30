@@ -812,6 +812,9 @@ func TestSecurityValidation(t *testing.T) {
 		files map[string]tarEntry
 	}{
 		{"escaping symlink", map[string]tarEntry{"escape": {symlink: "../../etc/passwd"}}},
+		{"dangling escaping symlink", map[string]tarEntry{"escape": {symlink: "missing/../../etc/passwd"}}},
+		{"absolute dangling symlink", map[string]tarEntry{"sub/abs": {symlink: "/etc/nonexistent_holon_xyz"}}},
+		{"symlink through directory alias", map[string]tarEntry{"loop": {symlink: "."}, "loop/evil": {symlink: "other"}}},
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
 		{"root whiteout", map[string]tarEntry{".wh.secret": {content: "x"}}},
