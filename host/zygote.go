@@ -42,27 +42,37 @@ func (s *Supervisor) spawnApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir 
 		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
 	}
 	if z := s.actor.zygote; z != nil {
-		switch {
-		case z.pyEnv != pyEnvDir:
-			s.stopZygote()
-		case z.proc == nil:
-			return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
-		default:
+		stale := z.pyEnv != pyEnvDir
+		if z.proc != nil {
 			select {
-			case <-z.proc.Done():
-				s.stopZygote()
+			case <-z.proc.exited:
+				stale = true
 			default:
-				return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
 			}
 		}
+		if stale {
+			s.stopZygote()
+		}
 	}
+	if s.actor.zygote == nil {
+		if err := s.startZygote(ctx, pyEnvDir, appEnv); err != nil {
+			return nil, "", err
+		}
+	}
+	if s.actor.zygote.proc == nil {
+		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+	}
+	return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
+}
+
+func (s *Supervisor) startZygote(ctx context.Context, pyEnvDir string, appEnv []string) error {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return err
 	}
 	sock := s.dir("run", fmt.Sprintf("zygote-%d.sock", s.stageSeq.Add(1)))
-	zArgv := []string{filepath.Join(pyEnvDir, "bin", "python"), "-m", "holon.serve", "--zygote", sock}
-	zEnv := setEnvMap(appEnv, map[string]string{"PWD": pyEnvDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, []string{"PYTHONPATH", "HOST", "PORT"})
-	proc, err := startChild(s.ctx, pyEnvDir, zArgv, zEnv, io.Discard, io.Discard, s.cfg.StopGrace)
+	argv := []string{filepath.Join(pyEnvDir, "bin", "python"), "-m", "holon.serve", "--zygote", sock}
+	env := setEnvMap(appEnv, map[string]string{"PWD": pyEnvDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, []string{"PYTHONPATH", "HOST", "PORT"})
+	proc, err := startChild(s.ctx, pyEnvDir, argv, env, io.Discard, io.Discard, s.cfg.StopGrace)
 	if err == nil {
 		err = waitReady(ctx, "unix", sock, proc.Done())
 	}
@@ -70,13 +80,13 @@ func (s *Supervisor) spawnApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir 
 		proc.Stop()
 		_ = os.Remove(sock)
 		if ctx.Err() != nil {
-			return nil, "", err
+			return err
 		}
 		s.actor.zygote = &pyZygote{pyEnv: pyEnvDir}
-		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+		return nil
 	}
 	s.actor.zygote = &pyZygote{proc: proc, pyEnv: pyEnvDir, sock: sock}
-	return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
+	return nil
 }
 
 func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, appEnv []string, output *outputTail) (*child, string, error) {
@@ -117,21 +127,25 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 	_ = outW.Close()
 	_ = errW.Close()
 
-	var pid int
-	if err == nil && n == len(payload) {
-		_, err = fmt.Fscan(conn, &pid)
-	} else if err == nil {
+	if err == nil && n < len(payload) {
 		err = io.ErrShortWrite
+	}
+	var pid int
+	if err == nil {
+		_, err = fmt.Fscan(conn, &pid)
+	}
+	if err == nil && pid <= 1 {
+		err = errors.New("invalid pid")
 	}
 	fail := func(err error) (*child, string, error) {
 		drainPipes()
 		_, _ = io.WriteString(output, startBuf.String())
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("exited before ready: %w", err))
 	}
-	if err != nil || pid <= 1 {
+	if err != nil {
 		_ = conn.Close()
 		s.stopZygote()
-		return fail(cmp.Or(err, errors.New("invalid pid")))
+		return fail(err)
 	}
 	fd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
@@ -153,22 +167,17 @@ func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, app
 }
 
 func watchWorker(ctx context.Context, pid, fd int, grace time.Duration, drainPipes func()) *child {
-	waited := make(chan struct{})
-	c := newChild(ctx, pid, waited, grace)
-	go func() {
+	return newChild(ctx, pid, grace, drainPipes, func() error {
+		defer func() { _ = unix.Close(fd) }()
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		for _, err := unix.Poll(pfd, -1); err == syscall.EINTR || err == syscall.ENOMEM; _, err = unix.Poll(pfd, -1) {
-			if err == syscall.ENOMEM {
+		for {
+			switch _, err := unix.Poll(pfd, -1); err {
+			case syscall.EINTR:
+			case syscall.ENOMEM:
 				time.Sleep(10 * time.Millisecond)
+			default:
+				return errors.New("exited")
 			}
 		}
-		close(waited)
-		killPGID(pid)
-		_ = unix.Close(fd)
-		drainPipes()
-		c.done <- errors.New("exited")
-		close(c.done)
-		close(c.exited)
-	}()
-	return c
+	})
 }
