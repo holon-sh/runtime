@@ -693,8 +693,8 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			return stepFailure(meta.Digest, err, output.String())
 		}
 		if runHook {
-			if err := runSteps("pre-deploy hook", rec.Hook); err != nil {
-				return stepFailure(meta.Digest, err, output.String())
+			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, newDetachWriter(&output, os.Stdout), s.cfg.StepGrace); err != nil {
+				return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
 			}
 		}
 
