@@ -808,11 +808,78 @@ func TestSecurityValidation(t *testing.T) {
 		{"escaping symlink", map[string]tarEntry{"escape": {symlink: "../../etc/passwd"}}},
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
+		{"root whiteout", map[string]tarEntry{".wh.secret": {content: "x"}}},
+		{"nested whiteout", map[string]tarEntry{"dir/.wh.deleted": {content: "x"}}},
+		{"opaque whiteout", map[string]tarEntry{"dir/.wh..wh..opq": {content: ""}}},
 	} {
 		arc, _ := makeArchive(t, tc.files, nil)
 		if code, _ := postSync(t, srv.URL, "", arc); code != http.StatusBadRequest {
 			t.Fatalf("%s -> %d, want 400", tc.name, code)
 		}
+	}
+
+	zeros := make([]byte, 4<<20)
+	makeRawZstd := func(write func(w io.Writer)) []byte {
+		var buf bytes.Buffer
+		enc, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(enc)
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	// 65 concatenated 4 MiB zero frames = 260 MiB decompressed (~11 KiB compressed).
+	zeroBomb := bytes.Repeat(makeRawZstd(func(w io.Writer) { _, _ = w.Write(zeros) }), 65)
+	for _, tc := range []struct {
+		name, wantErr string
+		body          []byte
+	}{
+		{
+			name:    "non-regular metadata bomb",
+			wantErr: "archive exceeds 256 MiB limit",
+			body: append(makeRawZstd(func(w io.Writer) {
+				_ = tar.NewWriter(w).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * int64(len(zeros))})
+			}), zeroBomb...),
+		},
+		{
+			name:    "trailing zstd bomb after tar EOF",
+			wantErr: "archive exceeds 256 MiB limit",
+			body: append(makeRawZstd(func(w io.Writer) {
+				tw := tar.NewWriter(w)
+				_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
+				_, _ = tw.Write([]byte("ok"))
+				_ = tw.Close()
+			}), zeroBomb...),
+		},
+		{
+			name:    "oversized zstd window",
+			wantErr: "window size exceeded",
+			// RFC 8878 §3.1.1.1.2: 128 MiB window descriptor (0x88) + empty last raw block.
+			body: []byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, reply := postSync(t, srv.URL, "", tc.body); code != http.StatusBadRequest || !strings.Contains(reply.Error, tc.wantErr) {
+				t.Fatalf("%s -> %d %+v, want 400 containing %q", tc.name, code, reply, tc.wantErr)
+			}
+		})
+	}
+
+	// Valid archive with mid-name ".wh." and trailing POSIX tar padding still computes exact digest after errors.
+	validPadded := makeRawZstd(func(w io.Writer) {
+		tw := tar.NewWriter(w)
+		_ = tw.WriteHeader(&tar.Header{Name: "foo.wh.bar", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
+		_, _ = tw.Write([]byte("ok"))
+		_ = tw.Close()
+		_, _ = w.Write(zeros[:10<<10])
+	})
+	wantSum := sha256.Sum256(validPadded)
+	wantDigest := "sha256:" + hex.EncodeToString(wantSum[:])
+	if code, reply := postSync(t, srv.URL, "", validPadded); code != http.StatusUnprocessableEntity || reply.Digest != wantDigest {
+		t.Fatalf("valid padded archive -> %d %+v, want 422 with digest %s", code, reply, wantDigest)
 	}
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+runtimecontract.SyncPath, strings.NewReader("x"))
