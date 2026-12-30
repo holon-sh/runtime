@@ -63,20 +63,24 @@ func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtime
 	return fault{fmt.Errorf("verify checkpoint claim: HTTP %d", resp.StatusCode), code}
 }
 
-// fetchCheckpoint pulls the single-layer tar+zstd checkpoint using the pod's
-// read-only pull token and extracts it into dst.
-func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontract.CheckpointRecord, dst string) (meta treeMeta, page bool, mount string, found bool, err error) {
+// fetchCheckpoint reads the checkpoint record, pulls its single-layer tar+zstd
+// blob using the pod's read-only pull token, and extracts it into dst.
+func fetchCheckpoint(ctx context.Context, client *http.Client, filePath, dst string) (meta treeMeta, flags syncFlags, found bool, err error) {
+	rec, err := readCheckpointRecord(filePath)
+	if err != nil {
+		return treeMeta{}, syncFlags{}, false, err
+	}
 	resp, err := checkpointRequest(ctx, client, http.MethodGet, rec, ociManifestAccept, "manifests", rec.Tag)
 	if err != nil {
-		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint manifest: %w", err)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint manifest: %w", err)
 	}
 	manifestBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return treeMeta{}, false, "", false, nil
+		return treeMeta{}, syncFlags{}, false, nil
 	}
 	if readErr != nil || resp.StatusCode != http.StatusOK {
-		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint manifest: HTTP %d", resp.StatusCode)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint manifest: HTTP %d", resp.StatusCode)
 	}
 
 	var manifest struct {
@@ -84,27 +88,31 @@ func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontra
 		Annotations map[string]string         `json:"annotations"`
 	}
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return treeMeta{}, false, "", false, fmt.Errorf("parse checkpoint manifest: %w", err)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("parse checkpoint manifest: %w", err)
 	}
 	if len(manifest.Layers) != 1 || !strings.HasPrefix(manifest.Layers[0].Digest, "sha256:") {
-		return treeMeta{}, false, "", false, fmt.Errorf("invalid checkpoint manifest layers (%d)", len(manifest.Layers))
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("invalid checkpoint manifest layers (%d)", len(manifest.Layers))
 	}
 	wantDigest := manifest.Layers[0].Digest
 
 	blobResp, err := checkpointRequest(ctx, client, http.MethodGet, rec, "*/*", "blobs", wantDigest)
 	if err != nil {
-		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint blob: %w", err)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint blob: %w", err)
 	}
-	defer blobResp.Body.Close()
+	defer func() { _ = blobResp.Body.Close() }()
 	if blobResp.StatusCode != http.StatusOK {
-		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint blob: HTTP %d", blobResp.StatusCode)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint blob: HTTP %d", blobResp.StatusCode)
 	}
 	meta, err = extractTarZstd(blobResp.Body, dst)
 	if err != nil {
-		return treeMeta{}, false, "", false, err
+		return treeMeta{}, syncFlags{}, false, err
 	}
 	if meta.Digest != wantDigest {
-		return treeMeta{}, false, "", false, fmt.Errorf("checkpoint digest mismatch: got %s, want %s", meta.Digest, wantDigest)
+		return treeMeta{}, syncFlags{}, false, fmt.Errorf("checkpoint digest mismatch: got %s, want %s", meta.Digest, wantDigest)
 	}
-	return meta, manifest.Annotations[runtimecontract.PageAnnotation] == "true", manifest.Annotations[runtimecontract.MountAnnotation], true, nil
+	flags = syncFlags{
+		page:  manifest.Annotations[runtimecontract.PageAnnotation] == "true",
+		mount: manifest.Annotations[runtimecontract.MountAnnotation],
+	}
+	return meta, flags, true, nil
 }
