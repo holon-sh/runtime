@@ -3,17 +3,20 @@ package host_test
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,31 +35,33 @@ type tarEntry struct {
 	mode             int64
 }
 
-func makeArchive(t *testing.T, files map[string]tarEntry, generated []string) ([]byte, string) {
+func writeTar(t *testing.T, w io.Writer, files map[string]tarEntry, generated []string) {
 	t.Helper()
-	var buf bytes.Buffer
-	enc, _ := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
-	tw := tar.NewWriter(enc)
+	tw := tar.NewWriter(w)
 	if len(generated) > 0 {
 		b, _ := json.Marshal(runtimecontract.SourcePlan{Generated: generated})
 		_ = tw.WriteHeader(&tar.Header{Name: runtimecontract.SourcePlanPath, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(b))})
 		_, _ = tw.Write(b)
 	}
-	for name, e := range files {
-		mode := e.mode
-		if mode == 0 {
-			mode = 0o644
-		}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		e := files[name]
 		if e.symlink != "" {
 			_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Mode: 0o777, Linkname: e.symlink})
-		} else {
-			_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(e.content))})
-			_, _ = tw.Write([]byte(e.content))
+			continue
 		}
+		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: cmp.Or(e.mode, 0o644), Size: int64(len(e.content))})
+		_, _ = tw.Write([]byte(e.content))
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeArchive(t *testing.T, files map[string]tarEntry, generated []string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, _ := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+	writeTar(t, enc, files, generated)
 	if err := enc.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -813,7 +818,7 @@ func TestSecurityValidation(t *testing.T) {
 	}{
 		{"escaping symlink", map[string]tarEntry{"escape": {symlink: "../../etc/passwd"}}},
 		{"dangling escaping symlink", map[string]tarEntry{"escape": {symlink: "missing/../../etc/passwd"}}},
-		{"absolute dangling symlink", map[string]tarEntry{"sub/abs": {symlink: "/etc/nonexistent_holon_xyz"}}},
+		{"chained dangling escaping symlink", map[string]tarEntry{"a/b": {symlink: ".."}, "c": {symlink: "a/b"}, "d": {symlink: "c/missing/../../etc/passwd"}}},
 		{"symlink through directory alias", map[string]tarEntry{"loop": {symlink: "."}, "loop/evil": {symlink: "other"}}},
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
@@ -830,10 +835,13 @@ func TestSecurityValidation(t *testing.T) {
 	defer func() { _ = enc.Close() }()
 	var metaHdr, okTar bytes.Buffer
 	_ = tar.NewWriter(&metaHdr).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * 4 << 20})
-	tw := tar.NewWriter(&okTar)
-	_ = tw.WriteHeader(&tar.Header{Name: "foo.wh.bar", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
-	_, _ = tw.Write([]byte("ok"))
-	_ = tw.Close()
+	writeTar(t, &okTar, map[string]tarEntry{
+		"foo.wh.bar": {content: "ok"},
+		"x/y/z":      {content: "ok"},
+		"deep":       {symlink: "x/y"},
+		"link":       {symlink: "deep/../../foo.wh.bar"},
+		"dangling":   {symlink: "deep/../../missing"},
+	}, nil)
 
 	zeros := make([]byte, 4<<20)
 	zeroBomb := bytes.Repeat(enc.EncodeAll(zeros, nil), 65)
@@ -853,7 +861,8 @@ func TestSecurityValidation(t *testing.T) {
 		}
 	}
 
-	// Valid archive with mid-name ".wh." and trailing tar padding still computes exact digest after pooled decoder errors.
+	// Valid archive with mid-name ".wh.", confined symlinks through a directory symlink,
+	// and trailing tar padding still computes exact digest after pooled decoder errors.
 	validPadded := enc.EncodeAll(append(okTar.Bytes(), zeros[:10<<10]...), nil)
 	sum := sha256.Sum256(validPadded)
 	if code, reply := postSync(t, srv.URL, "", validPadded); code != http.StatusUnprocessableEntity || reply.Digest != "sha256:"+hex.EncodeToString(sum[:]) {

@@ -27,6 +27,7 @@ const (
 	maxCompressedBytes = maxArchiveBytes + (1 << 20)
 	maxZstdMemory      = 64 << 20
 	maxPlanBytes       = 4 << 20
+	maxSymlinkHops     = 40 // Linux MAXSYMLINKS
 )
 
 var errArchiveTooLarge = fmt.Errorf("archive exceeds %d MiB limit", maxArchiveBytes>>20)
@@ -83,9 +84,35 @@ func mkdirParent(root *os.Root, rel string) error {
 	return nil
 }
 
+func checkSymlink(entries map[string]treeEntry, rel string) error {
+	var stack []string
+	for hops, queue := 0, strings.Split(rel, "/"); len(queue) > 0; {
+		seg := queue[0]
+		queue = queue[1:]
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(stack) == 0 {
+				return fmt.Errorf("symlink %q escapes root", rel)
+			}
+			stack = stack[:len(stack)-1]
+		default:
+			stack = append(stack, seg)
+			if e := entries[strings.Join(stack, "/")]; e.kind == kindSymlink {
+				if hops++; hops > maxSymlinkHops {
+					return fmt.Errorf("symlink %q: too many links", rel)
+				}
+				stack = stack[:len(stack)-1]
+				queue = append(strings.Split(e.target, "/"), queue...)
+			}
+		}
+	}
+	return nil
+}
+
 // extractTarZstd streams a flat tar+zstd archive into dst via os.OpenRoot,
-// normalizing permissions, parsing .holon/plan.json, verifying symlink confinement
-// via root.Stat, and computing per-file and archive SHA-256 digests.
+// normalizing permissions, parsing .holon/plan.json, verifying symlink confinement,
+// and computing per-file and archive SHA-256 digests.
 func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return treeMeta{}, err
@@ -210,7 +237,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			}
 			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
-			if !fs.ValidPath(path.Join(path.Dir(clean), hdr.Linkname)) || hasBadByte(hdr.Linkname) {
+			if hdr.Linkname == "" || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
 				return treeMeta{}, fmt.Errorf("disallowed symlink target %q at %q", hdr.Linkname, clean)
 			}
 			if err := mkdirParent(root, clean); err != nil {
@@ -231,8 +258,11 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			return treeMeta{}, err
 		}
 	}
-	// os.Root.Stat natively rejects escaping symlinks and ELOOP cycles while allowing in-root dangling links.
+	// checkSymlink catches dangling escapes and cycles in memory; root.Stat enforces OS confinement and rejects ENOTDIR.
 	for _, rel := range syms {
+		if err := checkSymlink(meta.Entries, rel); err != nil {
+			return treeMeta{}, err
+		}
 		if _, err := root.Stat(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return treeMeta{}, fmt.Errorf("symlink %q: %w", rel, err)
 		}
