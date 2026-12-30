@@ -54,10 +54,10 @@ type Config struct {
 }
 
 type Service struct {
-	Name, Addr, Mount, WorkDir, Socket string
-	PageClient                         *http.Client
-	Proc                               *child
-	Handler                            http.Handler
+	Name, Addr, Mount, Socket string
+	PageClient                *http.Client
+	Proc                      *child
+	Handler                   http.Handler
 
 	restart func(context.Context) (*Service, error)
 	alive   atomic.Bool
@@ -138,23 +138,22 @@ type syncOutcome struct {
 }
 
 type actorState struct {
-	genCounter                       uint64
-	meta                             treeMeta
-	pageMeta                         *treeMeta
-	pageEnvDir                       string
-	nonPageDigest, mount             string
-	pyEnvDir, nodeEnvDir, nodeDepKey string
-	nodeNeedsLocal                   bool
-	pageFlag, servesPage             bool
-	app, page                        *Service
-	genDir                           string
+	genCounter           uint64
+	meta                 treeMeta
+	pageMeta             *treeMeta
+	pageEnvDir           string
+	nonPageDigest, mount string
+	pyEnvDir, nodeEnvDir string
+	nodeNeedsLocal       bool
+	pageFlag             bool
+	app, page            *Service
+	genDir               string
 }
 
 type Supervisor struct {
 	cfg           Config
 	root          string
 	httpTransport http.RoundTripper
-	httpClient    *http.Client
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -182,8 +181,6 @@ func (s *Supervisor) dir(parts ...string) string {
 
 func Run(ctx context.Context) error {
 	sup, err := NewSupervisor(ctx, Config{
-		RootDir:        cmp.Or(strings.TrimSpace(os.Getenv(runtimecontract.RootDirEnv)), defaultRootDir),
-		ListenAddr:     ":" + cmp.Or(os.Getenv("PORT"), "3000"),
 		CheckpointFile: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
 	})
 	if err != nil {
@@ -242,7 +239,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
-		cfg: cfg, root: root, httpTransport: transport, httpClient: &http.Client{Transport: transport},
+		cfg: cfg, root: root, httpTransport: transport,
 		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
 		actorBusy: cfg.CheckpointFile != "",
 	}
@@ -422,18 +419,14 @@ func (s *Supervisor) restoreCheckpoint(delay time.Duration) error {
 	case <-time.After(delay):
 	}
 	s.setBusy(true, false)
-	rec, err := readCheckpointRecord(s.cfg.CheckpointFile)
-	if err != nil {
-		return err
-	}
 	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
-	meta, page, mount, found, err := fetchCheckpoint(ctx, s.httpClient, rec, stagedDir)
+	meta, flags, found, err := fetchCheckpoint(ctx, s.httpTransport, s.cfg.CheckpointFile, stagedDir)
 	if err != nil || !found {
 		_ = removeTree(stagedDir)
 		return cmp.Or(ctx.Err(), err)
 	}
 	// Never re-run pre-deploy hooks on pod restart.
-	if out := s.applySync(ctx, stagedDir, meta, syncFlags{page: page, mount: mount}); out.status != http.StatusOK {
+	if out := s.applySync(ctx, stagedDir, meta, flags); out.status != http.StatusOK {
 		return cmp.Or(ctx.Err(), fmt.Errorf("apply (%d): %s", out.status, out.reply.Error))
 	}
 	return nil
@@ -501,7 +494,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 
 	if s.actor.app.Alive() && s.actor.meta.Digest == meta.Digest &&
 		s.actor.pageFlag == flags.page && s.actor.mount == flags.mount && !flags.hook &&
-		(!s.actor.servesPage || s.actor.page.Alive()) {
+		(s.actor.page == nil || s.actor.page.Alive()) {
 		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest}}
 	}
 
@@ -511,18 +504,21 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 	var pyInstall, nodeInstall []string
 	for _, cmd := range rec.Install {
-		if len(cmd) > 0 && cmd[0] == "uv" {
+		if len(cmd) == 0 {
+			continue
+		}
+		if cmd[0] == "uv" {
 			pyInstall = cmd
-		} else if len(cmd) > 0 {
+		} else {
 			nodeInstall = cmd
 		}
 	}
-	var pyKey, nodeKey string
+	var pyEnvDir, nodeEnvDir string
 	if len(pyInstall) > 0 {
-		pyKey = pythonDepKey(meta)
+		pyEnvDir = s.dir("envs", "py-"+pythonDepKey(meta))
 	}
 	if len(nodeInstall) > 0 {
-		nodeKey = nodeDepKey(meta, rec.NodeManager)
+		nodeEnvDir = s.dir("envs", "node-"+nodeDepKey(meta, rec.NodeManager))
 	}
 
 	wantsPage, npDigest := flags.page && flags.mount != "" && len(rec.Serve) > 0, nonPageDigest(meta, rec.Page)
@@ -539,7 +535,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	if wantsPage && s.actor.app.Alive() && s.actor.page.Alive() &&
 		s.actor.mount == flags.mount && !flags.hook &&
 		s.actor.pageMeta != nil && s.actor.pageEnvDir == s.actor.nodeEnvDir &&
-		s.actor.nodeDepKey == nodeKey && s.actor.nonPageDigest == npDigest {
+		s.actor.nodeEnvDir == nodeEnvDir && s.actor.nonPageDigest == npDigest {
 		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec, flags.mount, s.actor.nodeNeedsLocal, baseEnv, &output)
 		if err != nil {
 			return stepFailure(meta.Digest, err, output.String())
@@ -549,7 +545,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
 		}
 		prevMeta := s.actor.meta
-		if _, _, err := syncPageDir(stagedDir, s.actor.genDir, &prevMeta, meta, pagePreserve); err != nil {
+		if _, _, err := syncPageDir(stagedDir, s.actor.genDir, &prevMeta, meta); err != nil {
 			spawned.drainAndStop(s.ctx.Done(), 0)
 			return stepFailure(meta.Digest, fmt.Errorf("sync gen page files: %w", err), output.String())
 		}
@@ -563,25 +559,22 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
 	}
 
-	var pyTargetDir, nodeTargetDir string
-	if len(pyInstall) > 0 {
-		pyTargetDir = filepath.Join(s.dir("envs"), "py-"+pyKey)
-	}
-	if len(nodeInstall) > 0 {
-		nodeTargetDir = filepath.Join(s.dir("envs"), "node-"+nodeKey)
-	}
-	s.retainEnvs(pyTargetDir, nodeTargetDir)
-	defer func() { s.releaseAndPruneEnvs(pyTargetDir, nodeTargetDir) }()
+	s.retainEnvs(pyEnvDir, nodeEnvDir)
+	committedEnvs := false
+	defer func() {
+		if !committedEnvs {
+			s.releaseAndPruneEnvs(pyEnvDir, nodeEnvDir)
+		}
+	}()
 
-	var pyEnvDir string
-	var nEnv nodeEnv
+	var nodeNeedsLocal bool
 	if len(pyInstall) > 0 {
-		if pyEnvDir, err = ensurePython(stepCtx, s.dir("envs"), pyKey, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+		if err := ensurePython(stepCtx, pyEnvDir, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
 			return stepFailure(meta.Digest, fmt.Errorf("python install: %w", err), output.String())
 		}
 	}
 	if len(nodeInstall) > 0 {
-		if nEnv, err = ensureNode(stepCtx, s.dir("envs"), nodeKey, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+		if nodeNeedsLocal, err = ensureNode(stepCtx, nodeEnvDir, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
 			return stepFailure(meta.Digest, fmt.Errorf("node install: %w", err), output.String())
 		}
 	}
@@ -589,8 +582,8 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	s.actor.genCounter++
 	seq := strconv.FormatUint(s.actor.genCounter, 10)
 	genDir := s.dir("gen", seq)
-	if nEnv.dir != "" {
-		genDir = filepath.Join(nEnv.dir, ".gen", seq)
+	if nodeEnvDir != "" {
+		genDir = filepath.Join(nodeEnvDir, ".gen", seq)
 	}
 	if err := os.MkdirAll(filepath.Dir(genDir), 0o755); err != nil {
 		return stepFailure(meta.Digest, err, output.String())
@@ -612,18 +605,18 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			return stepFailure(meta.Digest, fmt.Errorf("attach python: %w", err), output.String())
 		}
 	}
-	if nEnv.dir != "" {
-		if nEnv.needsLocalInstall {
+	if nodeEnvDir != "" {
+		if nodeNeedsLocal {
 			if err := installNodeOffline(stepCtx, genDir, rec.NodeManager, rec.NodeLocked, baseEnv, &output, s.cfg.StepGrace); err != nil {
 				return stepFailure(meta.Digest, fmt.Errorf("offline node workspace install: %w", err), output.String())
 			}
 			genEnv = prependPath(genEnv, filepath.Join(genDir, "node_modules", ".bin"))
 		} else {
-			genEnv = prependPath(genEnv, filepath.Join(nEnv.dir, "node_modules", ".bin"))
+			genEnv = prependPath(genEnv, filepath.Join(nodeEnvDir, "node_modules", ".bin"))
 		}
 	}
 
-	servesPage := wantsPage && nEnv.dir != "" && fileExistsIn(nEnv.dir, rec.Serve[0])
+	servesPage := wantsPage && nodeEnvDir != "" && fileExistsIn(nodeEnvDir, rec.Serve[0])
 	origPageMeta, origPageEnvDir := s.actor.pageMeta, s.actor.pageEnvDir
 	var nextPage, spawnedPage, newApp *Service
 	pageMutated := false
@@ -636,19 +629,19 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		if !pageMutated {
 			return
 		}
-		if s.actor.nodeEnvDir != nEnv.dir {
+		if s.actor.nodeEnvDir != nodeEnvDir {
 			s.actor.pageMeta, s.actor.pageEnvDir = origPageMeta, origPageEnvDir
 			return
 		}
-		if s.actor.app != nil && s.actor.servesPage && s.actor.genDir != "" {
+		if s.actor.app != nil && s.actor.page != nil && s.actor.genDir != "" {
 			prev := s.actor.pageMeta
-			if s.actor.pageEnvDir != nEnv.dir {
+			if s.actor.pageEnvDir != nodeEnvDir {
 				prev = nil
 			}
 			s.actor.pageMeta = nil
-			if changed, removed, rbErr := syncPageDir(s.actor.genDir, nEnv.dir, prev, s.actor.meta, pagePreserve); rbErr == nil {
+			if changed, removed, rbErr := syncPageDir(s.actor.genDir, nodeEnvDir, prev, s.actor.meta); rbErr == nil {
 				m := s.actor.meta
-				s.actor.pageMeta, s.actor.pageEnvDir = &m, nEnv.dir
+				s.actor.pageMeta, s.actor.pageEnvDir = &m, nodeEnvDir
 				if s.actor.page.Alive() {
 					_ = tellPage(s.ctx, s.actor.page.PageClient, changed, removed)
 				}
@@ -658,23 +651,23 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	runHook := flags.hook && len(rec.Hook) > 0
 	if servesPage && len(rec.Compile) == 0 && !runHook {
 		pageMutated = true
-		if nextPage, spawnedPage, newApp, err = s.startAppAndPage(stepCtx, genDir, nEnv, meta, rec, flags.mount, baseEnv, genEnv, &output); err != nil {
+		if nextPage, spawnedPage, newApp, err = s.startAppAndPage(stepCtx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, genEnv, &output); err != nil {
 			return stepFailure(meta.Digest, err, output.String())
 		}
 	} else {
 		if servesPage {
 			pageMutated = true
-			if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nEnv.dir, meta, rec, flags.mount, nEnv.needsLocalInstall, baseEnv, &output); err != nil {
+			if nextPage, spawnedPage, err = s.reconcilePage(stepCtx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, &output); err != nil {
 				return stepFailure(meta.Digest, err, output.String())
 			}
-			if err := syncDistMCP(nEnv.dir, genDir); err != nil {
+			if err := syncDistMCP(nodeEnvDir, genDir); err != nil {
 				return stepFailure(meta.Digest, fmt.Errorf("sync dist/mcp: %w", err), output.String())
 			}
 		}
 
 		runSteps := func(label string, cmds ...[]string) error {
 			for _, cmd := range cmds {
-				if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
+				if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, cmd), genEnv, &output, s.cfg.StepGrace); err != nil {
 					return fmt.Errorf("%s: %w", label, err)
 				}
 			}
@@ -689,27 +682,26 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			return stepFailure(meta.Digest, err, output.String())
 		}
 		if runHook {
-			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, newDetachWriter(&output, os.Stdout), s.cfg.StepGrace); err != nil {
+			if err := runStep(stepCtx, genDir, resolveArgv(genDir, nodeEnvDir, rec.Hook), genEnv, io.MultiWriter(&output, os.Stdout), s.cfg.StepGrace); err != nil {
 				return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
 			}
 		}
 
-		newApp, err = s.startApp(stepCtx, genDir, nEnv.dir, rec.Start, genEnv, &output)
+		newApp, err = s.startApp(stepCtx, genDir, nodeEnvDir, rec.Start, genEnv, &output)
 		if err != nil {
 			return stepFailure(meta.Digest, err, output.String())
 		}
 	}
 
 	keepGenDir = true
-	pyTargetDir, nodeTargetDir = "", ""
+	committedEnvs = true
 	oldApp, oldPage, oldGenDir := s.actor.app, s.actor.page, s.actor.genDir
 	oldPyEnv, oldNodeEnv := s.actor.pyEnvDir, s.actor.nodeEnvDir
-	cleanOldPageFiles := s.actor.pageMeta != nil && !servesPage && s.actor.pageEnvDir == nEnv.dir && nEnv.dir != ""
+	cleanOldPageFiles := s.actor.pageMeta != nil && !servesPage && s.actor.pageEnvDir == nodeEnvDir && nodeEnvDir != ""
 
 	s.actor.meta, s.actor.nonPageDigest = meta, npDigest
-	s.actor.pageFlag, s.actor.servesPage, s.actor.mount = flags.page, servesPage, flags.mount
-	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeDepKey = pyEnvDir, nEnv.dir, nodeKey
-	s.actor.nodeNeedsLocal = nEnv.needsLocalInstall
+	s.actor.pageFlag, s.actor.mount = flags.page, flags.mount
+	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeNeedsLocal = pyEnvDir, nodeEnvDir, nodeNeedsLocal
 	if !servesPage {
 		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
 	}
@@ -724,7 +716,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		oldPage = nil
 	}
 	if cleanOldPageFiles {
-		cleanNonPreserved(nEnv.dir, pagePreserve)
+		cleanNonPreserved(nodeEnvDir)
 	}
 	s.retireAsync(oldApp, oldPage, oldGenDir, oldPyEnv, oldNodeEnv)
 	return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
@@ -782,7 +774,7 @@ func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, 
 		prev = nil
 	}
 	s.actor.pageMeta = nil
-	changed, removed, err := syncPageDir(srcDir, pageDir, prev, meta, pagePreserve)
+	changed, removed, err := syncPageDir(srcDir, pageDir, prev, meta)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sync page dir: %w", err)
 	}
@@ -815,7 +807,7 @@ func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, oldPyEnv, 
 	})
 }
 
-func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv nodeEnv, meta treeMeta, rec recipe.Recipe, mount string, baseEnv, genEnv []string, output *outputTail) (nextPage, spawnedPage, newApp *Service, err error) {
+func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, nodeEnvDir string, meta treeMeta, rec recipe.Recipe, mount string, nodeNeedsLocal bool, baseEnv, genEnv []string, output *outputTail) (nextPage, spawnedPage, newApp *Service, err error) {
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var pageOut, appOut outputTail
@@ -849,11 +841,11 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv no
 	}
 	pageReady, appReady := make(chan struct{}), make(chan struct{})
 	launch("page server", &pageOut, pageReady, appReady, func() (_ *Service, e error) {
-		nextPage, spawnedPage, e = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
+		nextPage, spawnedPage, e = s.reconcilePage(startCtx, genDir, nodeEnvDir, meta, rec, mount, nodeNeedsLocal, baseEnv, &pageOut)
 		return spawnedPage, e
 	})
 	launch("application", &appOut, appReady, pageReady, func() (_ *Service, e error) {
-		newApp, e = s.startApp(startCtx, genDir, nEnv.dir, rec.Start, genEnv, &appOut)
+		newApp, e = s.startApp(startCtx, genDir, nodeEnvDir, rec.Start, genEnv, &appOut)
 		return newApp, e
 	})
 	wg.Wait()
@@ -864,7 +856,7 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir string, nEnv no
 		return nextPage, spawnedPage, newApp, err
 	}
 	_, _ = io.WriteString(output, pageOut.String()+appOut.String())
-	if err = syncDistMCP(nEnv.dir, genDir); err != nil {
+	if err = syncDistMCP(nodeEnvDir, genDir); err != nil {
 		return nextPage, spawnedPage, newApp, fmt.Errorf("sync dist/mcp: %w", err)
 	}
 	return nextPage, spawnedPage, newApp, nil
@@ -900,7 +892,7 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	var startBuf outputTail
 	outCap := newDetachWriter(&startBuf, os.Stdout)
 	errCap := newDetachWriter(&startBuf, os.Stderr)
-	proc, err := startChild(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace)
+	proc, err := startProc(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace, false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -940,7 +932,7 @@ func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, ar
 			http.Error(w, "Application unavailable", http.StatusBadGateway)
 		},
 	}
-	svc := &Service{Name: "application", Addr: addr, WorkDir: genDir, Proc: proc, Handler: proxy}
+	svc := &Service{Name: "application", Addr: addr, Proc: proc, Handler: proxy}
 	svc.restart = func(ctx context.Context) (*Service, error) {
 		return s.startApp(ctx, genDir, nodeEnvDir, argv, genEnv, output)
 	}

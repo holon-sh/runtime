@@ -77,7 +77,7 @@ func (s *Supervisor) awaitSnapshot(ctx context.Context) *RouterSnapshot {
 func routeDirectToApp(r *http.Request) bool {
 	return r.URL.Path == protocol.MCPPath ||
 		strings.HasPrefix(r.URL.Path, protocol.MCPPathPrefix) ||
-		strings.HasPrefix(r.URL.Path, "/.well-known/") ||
+		strings.HasPrefix(r.URL.Path, protocol.WellKnownPrefix) ||
 		(r.Method != http.MethodGet && r.Method != http.MethodHead) ||
 		r.ContentLength != 0 || len(r.TransferEncoding) > 0
 }
