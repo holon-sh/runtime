@@ -2,9 +2,8 @@ package host
 
 import (
 	"context"
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -21,28 +20,11 @@ const (
 	envLocalMarker = ".holon-local"
 )
 
-type nodeEnv struct {
-	dir               string
-	needsLocalInstall bool
-}
-
 func depKey(meta treeMeta, tag string, want func(rel, base string) bool) string {
-	h := sha256.New()
-	_, _ = io.WriteString(h, tag+"\n")
-	for _, rel := range slices.Sorted(maps.Keys(meta.Entries)) {
-		if !meta.Generated[rel] && want(rel, path.Base(rel)) {
-			e := meta.Entries[rel]
-			_, _ = fmt.Fprintf(h, "%s\x00%d\x00%o\x00%s\x00%s\n", rel, e.kind, e.mode, e.digest, e.target)
-		}
-	}
-	const hexDigits = "0123456789abcdef"
-	sum := h.Sum(nil)
-	var out [16]byte
-	for i := range 8 {
-		out[2*i] = hexDigits[sum[i]>>4]
-		out[2*i+1] = hexDigits[sum[i]&0x0f]
-	}
-	return string(out[:])
+	sum := hashEntries(meta, tag, func(rel string) bool {
+		return !meta.Generated[rel] && want(rel, path.Base(rel))
+	})
+	return hex.EncodeToString(sum[:8])
 }
 
 func pythonDepKey(meta treeMeta) string {
@@ -76,32 +58,31 @@ func stageUserDir(envsDir, pattern, srcGenDir string, meta treeMeta) (string, er
 	return dir, nil
 }
 
-// ensurePython installs directly to /app/envs/py-<16hex> via UV_PROJECT_ENVIRONMENT.
-func ensurePython(ctx context.Context, envsDir, key, srcGenDir string, meta treeMeta, install, baseEnv []string, out io.Writer, grace time.Duration) (string, error) {
-	finalDir := filepath.Join(envsDir, "py-"+key)
+// ensurePython installs directly to finalDir (/app/envs/py-<16hex>) via UV_PROJECT_ENVIRONMENT.
+func ensurePython(ctx context.Context, finalDir, srcGenDir string, meta treeMeta, install, baseEnv []string, out io.Writer, grace time.Duration) error {
 	if fileExists(filepath.Join(finalDir, envReadyMarker)) {
-		return finalDir, nil
+		return nil
 	}
 	_ = removeTree(finalDir)
-	stageDir, err := stageUserDir(envsDir, ".stage-py-*", srcGenDir, meta)
+	stageDir, err := stageUserDir(filepath.Dir(finalDir), ".stage-py-*", srcGenDir, meta)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer func() { _ = removeTree(stageDir) }()
 
 	stepEnv := setEnvMap(baseEnv, map[string]string{"UV_PROJECT_ENVIRONMENT": finalDir}, []string{"VIRTUAL_ENV"})
 	if err := runStep(ctx, stageDir, install, stepEnv, out, grace); err != nil {
 		_ = removeTree(finalDir)
-		return "", err
+		return err
 	}
 	if !isDir(finalDir) {
-		return "", errors.New("python install did not create environment")
+		return errors.New("python install did not create environment")
 	}
 	if err := os.WriteFile(filepath.Join(finalDir, envReadyMarker), []byte("ok\n"), 0o644); err != nil {
 		_ = removeTree(finalDir)
-		return "", err
+		return err
 	}
-	return finalDir, nil
+	return nil
 }
 
 func attachPython(genDir, pyEnvDir string, meta treeMeta, baseEnv []string) ([]string, error) {
@@ -130,25 +111,24 @@ func attachPython(genDir, pyEnvDir string, meta treeMeta, baseEnv []string) ([]s
 	return prependPath(env, filepath.Join(pyEnvDir, "bin")), nil
 }
 
-// ensureNode stages install and renames only node_modules into /app/envs/node-<16hex>/node_modules.
-func ensureNode(ctx context.Context, envsDir, key, srcGenDir string, meta treeMeta, install, baseEnv []string, out io.Writer, grace time.Duration) (nodeEnv, error) {
-	finalDir := filepath.Join(envsDir, "node-"+key)
+// ensureNode stages install and renames only node_modules into finalDir/node_modules.
+func ensureNode(ctx context.Context, finalDir, srcGenDir string, meta treeMeta, install, baseEnv []string, out io.Writer, grace time.Duration) (bool, error) {
 	if fileExists(filepath.Join(finalDir, envReadyMarker)) {
-		return nodeEnv{dir: finalDir, needsLocalInstall: fileExists(filepath.Join(finalDir, envLocalMarker))}, nil
+		return fileExists(filepath.Join(finalDir, envLocalMarker)), nil
 	}
 	_ = removeTree(finalDir)
-	stageDir, err := stageUserDir(envsDir, ".stage-node-*", srcGenDir, meta)
+	stageDir, err := stageUserDir(filepath.Dir(finalDir), ".stage-node-*", srcGenDir, meta)
 	if err != nil {
-		return nodeEnv{}, err
+		return false, err
 	}
 	defer func() { _ = removeTree(stageDir) }()
 
 	if err := runStep(ctx, stageDir, install, baseEnv, out, grace); err != nil {
-		return nodeEnv{}, err
+		return false, err
 	}
 	needsLocal := hasWorkspaceOrExternalLinks(stageDir)
 	if err := os.MkdirAll(finalDir, 0o755); err != nil {
-		return nodeEnv{}, err
+		return false, err
 	}
 	stagedNM, finalNM := filepath.Join(stageDir, "node_modules"), filepath.Join(finalDir, "node_modules")
 	if isDir(stagedNM) {
@@ -164,9 +144,9 @@ func ensureNode(ctx context.Context, envsDir, key, srcGenDir string, meta treeMe
 	}
 	if err != nil {
 		_ = removeTree(finalDir)
-		return nodeEnv{}, err
+		return false, err
 	}
-	return nodeEnv{dir: finalDir, needsLocalInstall: needsLocal}, nil
+	return needsLocal, nil
 }
 
 func hasWorkspaceOrExternalLinks(stageDir string) bool {
@@ -199,7 +179,7 @@ func hasWorkspaceOrExternalLinks(stageDir string) bool {
 				if !filepath.IsAbs(target) {
 					target = filepath.Join(dir, target)
 				}
-				if rel, err := filepath.Rel(nmDir, filepath.Clean(target)); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if rel, err := filepath.Rel(nmDir, filepath.Clean(target)); err != nil || !filepath.IsLocal(rel) {
 					return true
 				}
 			}
@@ -219,20 +199,20 @@ func installNodeOffline(ctx context.Context, genDir, manager string, locked bool
 	return runStep(ctx, genDir, argv, baseEnv, out, grace)
 }
 
-func cleanNonPreserved(dir string, preserve map[string]bool) {
-	cleanDirPreserving(dir, preserve, true)
+func cleanNonPreserved(dir string) {
+	cleanDirPreserving(dir, true)
 }
 
-func cleanDirPreserving(dir string, preserve map[string]bool, top bool) bool {
+func cleanDirPreserving(dir string, top bool) bool {
 	kept := false
 	for _, e := range readDir(dir) {
 		name := e.Name()
-		if name == "node_modules" || (top && preserve[name]) {
+		if name == "node_modules" || (top && pagePreserve[name]) {
 			kept = true
 			continue
 		}
 		p := filepath.Join(dir, name)
-		if e.IsDir() && cleanDirPreserving(p, preserve, false) {
+		if e.IsDir() && cleanDirPreserving(p, false) {
 			kept = true
 			continue
 		}
@@ -250,7 +230,7 @@ func fileExistsIn(rootDir, rel string) bool {
 	if err != nil {
 		return false
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	info, err := root.Stat(rel)
 	return err == nil && info.Mode().IsRegular()
 }
