@@ -1,4 +1,4 @@
-ARG SDK_GO_VERSION=v0.0.1-dev.32
+ARG SDK_GO_VERSION=v0.0.1-dev.33
 
 FROM ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 AS uv
 FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node24
