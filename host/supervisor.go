@@ -302,6 +302,7 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 // runActor applies syncs one at a time. Between them it restarts an app that exits, at once and then after doubling
 // delays. After restartLimit restarts in a row it waits for the next sync.
 func (s *Supervisor) runActor() {
+	seedGoCache(s.root)
 	if s.cfg.CheckpointFile != "" {
 		s.runBootRestore()
 	}
@@ -943,14 +944,12 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 
 func (s *Supervisor) baseEnv() []string {
 	npmCache, pnpmStore := s.dir("cache", "npm"), s.dir("cache", "pnpm")
+	goMod, goBuild := goCacheDirs(s.root)
 	overrides := map[string]string{
 		"TMPDIR": s.dir("tmp"), "HOME": s.dir("home"),
-		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOCACHE": s.dir("cache", "go-build"),
+		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOMODCACHE": goMod, "GOCACHE": goBuild,
 		"NPM_CONFIG_CACHE": npmCache, "npm_config_cache": npmCache,
 		"PNPM_STORE_DIR": pnpmStore, "npm_config_store_dir": pnpmStore,
-	}
-	if os.Getenv("GOMODCACHE") == "" {
-		overrides["GOMODCACHE"] = s.dir("cache", "go")
 	}
 	return setEnvMap(os.Environ(), overrides, nil)
 }
