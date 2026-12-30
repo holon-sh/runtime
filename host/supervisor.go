@@ -689,11 +689,6 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 			return stepFailure(meta.Digest, err, output.String())
 		}
 		if runHook {
-			oldApp, oldGen := s.actor.app, s.actor.genDir
-			s.actor.app, s.actor.genDir = nil, ""
-			s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
-			oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
-			_ = removeTree(oldGen)
 			if err := runSteps("pre-deploy hook", rec.Hook); err != nil {
 				return stepFailure(meta.Digest, err, output.String())
 			}
