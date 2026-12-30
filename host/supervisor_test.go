@@ -977,7 +977,7 @@ def wait_for(p, sec):
 def serve_entry():
     cfg = json.loads(Path("plan.json").read_text())
     if cfg.get("mode") == "crash":
-        put(cfg.get("touch"), "1"); wait_for(cfg.get("wait"), 2.0); say(cfg.get("say", "boom\n")); os._exit(1)
+        put(cfg.get("touch"), "1"); wait_for(cfg.get("wait"), 2.0); say(cfg.get("say", "boom\n")); os.kill(os.getpid(), cfg.get("signal", 0)); os._exit(3)
     if cfg.get("mode") == "hang":
         gc = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
         put(cfg.get("pidFile"), f"{os.getpid()} {gc.pid}"); time.sleep(60); os._exit(0)
@@ -1001,11 +1001,11 @@ if (Path(sys.argv[0]).resolve().parent.parent / "legacy").exists():
     sys.exit(2)
 sock_path = sys.argv[sys.argv.index("--zygote") + 1]
 if p := os.environ.get("ZYGOTE_LOG"): open(p, "a").write(f"{os.getpid()}\n")
-in_handoff = False
+workers = {}
 def reap(*_):
-    if not in_handoff:
-        with suppress(ChildProcessError):
-            while os.waitpid(-1, os.WNOHANG)[0] > 0: pass
+    with suppress(ChildProcessError):
+        while (ended := os.waitpid(-1, os.WNOHANG))[0]:
+            with workers.pop(ended[0]) as conn, suppress(OSError): conn.sendall(f"exit {ended[1]}\n".encode())
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 signal.signal(signal.SIGCHLD, reap)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1013,38 +1013,31 @@ srv.bind(sock_path); srv.listen(16)
 try:
     while True:
         conn, _ = srv.accept()
-        with conn:
-            raw, fds, _, _ = socket.recv_fds(conn, 65536, 2)
-            if not raw:
-                for fd in fds: os.close(fd)
-                continue
-            req = json.loads(raw)
-            if json.loads((Path(req["cwd"]) / "plan.json").read_text()).get("mode") == "badpid":
-                for fd in fds: os.close(fd)
-                conn.sendall(b"999999999\n"); conn.recv(1); continue
-            in_handoff = True
-            try:
-                if (pid := os.fork()) == 0:
-                    srv.close(); conn.close()
-                    with suppress(OSError): os.setsid()
-                    signal.signal(signal.SIGTERM, signal.SIG_DFL); signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                    for tgt, fd in enumerate(fds[:2], 1): os.dup2(fd, tgt)
-                    for fd in set(fds) - {1, 2}: os.close(fd)
-                    os.environ.update(req.get("env") or {}); os.chdir(req["cwd"])
-                    if pp := (req.get("env") or {}).get("PYTHONPATH"): sys.path[0:0] = [p for p in pp.split(os.pathsep) if p]
-                    importlib.invalidate_caches()
-                    try: serve_entry()
-                    finally: os._exit(1)
-            finally:
-                for fd in fds: os.close(fd)
-            acked = False
-            try:
-                with suppress(OSError): os.setpgid(pid, pid)
-                conn.sendall(f"{pid}\n".encode()); acked = conn.recv(1) == b"\x01"
-            finally:
-                if not acked:
-                    with suppress(OSError): os.killpg(pid, signal.SIGKILL)
-                in_handoff = False; reap()
+        raw, fds, _, _ = socket.recv_fds(conn, 65536, 2)
+        req = json.loads(raw or "null")
+        if not req or json.loads((Path(req["cwd"]) / "plan.json").read_text()).get("mode") == "badpid":
+            for fd in fds: os.close(fd)
+            with conn:
+                if req: conn.sendall(b"999999999\n"); conn.recv(1)
+            continue
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+        if (pid := os.fork()) == 0:
+            srv.close(); os.setpgid(0, 0)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL); signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+            with conn:
+                conn.sendall(f"{os.getpid()}\n".encode())
+                if conn.recv(1) != b"\x01": os._exit(1)
+            for tgt, fd in enumerate(fds[:2], 1): os.dup2(fd, tgt)
+            for fd in set(fds) - {1, 2}: os.close(fd)
+            os.environ.update(req.get("env") or {}); os.chdir(req["cwd"])
+            if pp := (req.get("env") or {}).get("PYTHONPATH"): sys.path[0:0] = [p for p in pp.split(os.pathsep) if p]
+            importlib.invalidate_caches()
+            try: serve_entry()
+            finally: os._exit(1)
+        workers[pid] = conn
+        for fd in fds: os.close(fd)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
 finally:
     srv.close()
     with suppress(OSError): os.unlink(sock_path)
@@ -1087,11 +1080,11 @@ finally:
 		zLog := filepath.Join(t.TempDir(), "z.log")
 		installPy(t, zLog, "")
 		srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
-		fail422 := func(lock, val string, plan map[string]any) string {
+		fail422 := func(lock, val, exit string, plan map[string]any) string {
 			t.Helper()
 			code, reply := postSync(t, srv.URL, "", pyArc(t, lock, stdProj, val, plan))
-			if code != http.StatusUnprocessableEntity {
-				t.Fatalf("sync %s = %d %+v, want 422", val, code, reply)
+			if code != http.StatusUnprocessableEntity || !strings.HasSuffix(reply.Error, "exited before ready: "+exit) {
+				t.Fatalf("sync %s = %d %+v, want 422 and %q", val, code, reply, exit)
 			}
 			return reply.Output
 		}
@@ -1115,7 +1108,7 @@ finally:
 		waitPIDDead(t, r1.PID)
 
 		r3 := mustSync(t, srv.URL, lock1, stdProj, "v3", nil)
-		if out := fail422(lock1, "v4", map[string]any{"mode": "crash", "touch": v4Hit, "wait": drainMark, "say": "Traceback: broken\n"}); out != "Traceback: broken\n" {
+		if out := fail422(lock1, "v4", "exit status 3", map[string]any{"mode": "crash", "touch": v4Hit, "wait": drainMark, "say": "Traceback: broken\n"}); out != "Traceback: broken\n" {
 			t.Fatalf("overlap crash output = %q, want %q", out, "Traceback: broken\n")
 		}
 		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r3.PID {
@@ -1161,7 +1154,7 @@ finally:
 			t.Fatalf("expected warm zygote %d after cancel, got %+v n=%d", z1, r6, n)
 		}
 
-		fail422(lock2, "bad-env", map[string]any{"mode": "crash", "say": "env-boom\n"})
+		fail422(lock2, "bad-env", "signal: killed", map[string]any{"mode": "crash", "signal": syscall.SIGKILL})
 		zUncommitted, _ := lastZ()
 		waitPIDDead(t, z1)
 		waitPIDDead(t, zUncommitted)
@@ -1173,11 +1166,15 @@ finally:
 			t.Fatalf("expected new zygote for lock2: r7=%+v z1=%d z2=%d", r7, z1, z2)
 		}
 
-		// A zygote that breaks the handshake or has died costs a cold start, not the reload.
-		for _, plan := range []map[string]any{{"mode": "badpid"}, nil} {
+		// A zygote that breaks the handshake, has died or is stuck costs a cold start, not the reload.
+		for _, sig := range []syscall.Signal{0, syscall.SIGKILL, syscall.SIGSTOP} {
+			var plan map[string]any
 			broken, _ := lastZ()
-			if plan == nil {
-				_ = syscall.Kill(broken, syscall.SIGKILL)
+			_ = syscall.Kill(broken, sig)
+			switch sig {
+			case 0:
+				plan = map[string]any{"mode": "badpid"}
+			case syscall.SIGKILL:
 				waitPIDDead(t, broken)
 			}
 			if cold := mustSync(t, srv.URL, lock2, stdProj, "cold", plan); cold.Val != "cold" || cold.PPID != os.Getpid() {
@@ -1209,9 +1206,15 @@ finally:
 		if probes := len(strings.Fields(mustRead(pLog))); probes != 1 {
 			t.Fatalf("expected 1 legacy probe, got %d", probes)
 		}
+		// A zygote that cannot fork its first worker is not tried again in that environment either.
+		mustSync(t, srv.URL, "version = 3\n", stdProj, "nofork", map[string]any{"mode": "badpid"})
+		if cold := mustSync(t, srv.URL, "version = 3\n", stdProj, "cold", nil); cold.PPID != os.Getpid() {
+			t.Fatalf("expected a cold start after the first fork failed, got %+v", cold)
+		}
 		up := mustSync(t, srv.URL, lock2, stdProj, "up1", nil)
-		zPID, _ := strconv.Atoi(strings.TrimSpace(mustRead(zLog)))
-		if zPID <= 0 || up.PPID != zPID {
+		zygotes := strings.Fields(mustRead(zLog))
+		zPID, _ := strconv.Atoi(zygotes[len(zygotes)-1])
+		if len(zygotes) != 2 || up.PPID != zPID {
 			t.Fatalf("upgrade did not enable zygote: up=%+v zPID=%d", up, zPID)
 		}
 		srv.Close()

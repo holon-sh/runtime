@@ -24,6 +24,9 @@ var (
 	workerVars = []string{"HOST", "PORT", "PWD", "PATH", "PYTHONPATH"}
 )
 
+// forkTimeout bounds the wait for a zygote that does not answer. The app then starts cold.
+const forkTimeout = 3 * time.Second
+
 type pyZygote struct {
 	proc  *child
 	pyEnv string
@@ -45,7 +48,8 @@ func (s *Supervisor) startZygote(ctx context.Context, pyEnv string, env []string
 	s.actor.zygote = z
 	argv := []string{filepath.Join(pyEnv, "bin", "python"), "-m", "holon.serve", "--zygote", z.sock}
 	var err error
-	z.proc, err = startProc(s.ctx, pyEnv, argv, setEnvMap(env, nil, []string{"PYTHONPATH"}), io.Discard, io.Discard, s.cfg.StopGrace, false)
+	// The zygote has no grace to stop, because it may be stuck and has nothing to finish.
+	z.proc, err = startProc(s.ctx, pyEnv, argv, setEnvMap(env, nil, []string{"PYTHONPATH"}), io.Discard, io.Discard, 0, false)
 	if err == nil {
 		err = waitReady(ctx, "unix", z.sock, z.proc.Done())
 	}
@@ -65,7 +69,8 @@ func (s *Supervisor) forkWorker(ctx context.Context, pyEnv, dir string, argv, en
 		return nil
 	}
 	s.keepZygote(pyEnv)
-	if s.actor.zygote == nil && !s.startZygote(ctx, pyEnv, env) {
+	started := s.actor.zygote == nil
+	if started && !s.startZygote(ctx, pyEnv, env) {
 		return nil
 	}
 	outW, errW, drainPipes, err := openPipes(stdout, stderr)
@@ -79,47 +84,73 @@ func (s *Supervisor) forkWorker(ctx context.Context, pyEnv, dir string, argv, en
 		}
 	}
 	request, _ := json.Marshal(map[string]any{"entry": argv[len(argv)-1], "cwd": dir, "env": workerEnv})
-	pid, fd, err := s.actor.zygote.fork(ctx, request, outW, errW)
+	pid, wait, err := s.actor.zygote.fork(ctx, request, outW, errW)
 	_ = outW.Close()
 	_ = errW.Close()
 	if err != nil {
 		s.keepZygote("")
 		drainPipes()
+		if started && ctx.Err() == nil {
+			s.actor.coldPyEnv = pyEnv
+		}
 		return nil
 	}
-	return newChild(s.ctx, pid, s.cfg.StopGrace, drainPipes, func() error {
-		defer func() { _ = unix.Close(fd) }()
+	return newChild(s.ctx, pid, s.cfg.StopGrace, drainPipes, wait)
+}
+
+// fork returns a new worker and a function that waits for it to end. The worker runs no app code until the last byte
+// tells it that its pidfd is open, and exits if the connection closes first.
+func (z *pyZygote) fork(ctx context.Context, request []byte, stdout, stderr *os.File) (pid int, wait func() error, err error) {
+	ctx, cancel := context.WithTimeout(ctx, forkTimeout)
+	defer cancel()
+	rawConn, err := new(net.Dialer).DialContext(ctx, "unix", z.sock)
+	if err != nil {
+		return 0, nil, err
+	}
+	conn, fd := rawConn.(*net.UnixConn), -1
+	release := func() { _, _ = conn.Close(), unix.Close(fd) }
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	if _, _, err = conn.WriteMsgUnix(request, unix.UnixRights(int(stdout.Fd()), int(stderr.Fd())), nil); err != nil {
+		return 0, nil, err
+	}
+	if _, err = fmt.Fscanf(conn, "%d\n", &pid); err != nil {
+		return 0, nil, err
+	}
+	if fd, err = unix.PidfdOpen(pid, 0); err != nil {
+		return 0, nil, err
+	}
+	if _, err = conn.Write([]byte{1}); err != nil {
+		return 0, nil, err
+	}
+	return pid, func() error {
+		defer release()
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		for {
 			if _, err := unix.Poll(pfd, -1); err == nil {
-				return errors.New("exited")
+				return exitError(conn)
 			}
 			time.Sleep(10 * time.Millisecond) // EINTR or ENOMEM
 		}
-	})
+	}, nil
 }
 
-// fork returns a new worker and a pidfd for it. The worker runs no app code until the last byte tells it that the pidfd
-// is open, and exits if the connection closes first.
-func (z *pyZygote) fork(ctx context.Context, request []byte, stdout, stderr *os.File) (pid, fd int, err error) {
-	rawConn, err := new(net.Dialer).DialContext(ctx, "unix", z.sock)
-	if err != nil {
-		return 0, 0, err
+// exitError describes how a worker ended as exec.Cmd.Wait does. Only the zygote, its parent, can read the wait status.
+func exitError(conn net.Conn) error {
+	var status unix.WaitStatus
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := fmt.Fscanf(conn, "exit %d\n", &status); err != nil {
+		return errors.New("exited") // the zygote has ended or is stuck
 	}
-	defer rawConn.Close()
-	defer context.AfterFunc(ctx, func() { _ = rawConn.Close() })()
-	conn := rawConn.(*net.UnixConn)
-	if _, _, err = conn.WriteMsgUnix(request, unix.UnixRights(int(stdout.Fd()), int(stderr.Fd())), nil); err != nil {
-		return 0, 0, err
+	switch {
+	case status.Signaled():
+		return fmt.Errorf("signal: %s", status.Signal())
+	case status.ExitStatus() != 0:
+		return fmt.Errorf("exit status %d", status.ExitStatus())
 	}
-	if _, err = fmt.Fscan(conn, &pid); err != nil {
-		return 0, 0, err
-	}
-	if fd, err = unix.PidfdOpen(pid, 0); err != nil {
-		return 0, 0, err
-	}
-	if _, err = conn.Write([]byte{1}); err != nil {
-		_ = unix.Close(fd)
-	}
-	return pid, fd, err
+	return nil
 }
