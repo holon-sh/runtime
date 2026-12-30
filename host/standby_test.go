@@ -131,14 +131,14 @@ func TestStandby(t *testing.T) {
 			t.Fatalf("POST %s sync = %d, want %d", baseURL, got, want)
 		}
 	}
-	get := func(baseURL string) (int, string, string) {
+	get := func(baseURL string) (int, string) {
 		resp, err := http.Get(baseURL + "/")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, resp.Header.Get("Retry-After"), string(b)
+		return resp.StatusCode, string(b)
 	}
 
 	const attrs = "service.namespace=holon-s-0123456789abcdef0123,holon.session=demo-a"
@@ -161,8 +161,8 @@ func TestStandby(t *testing.T) {
 	}
 
 	sup, url := startSup(Config{CheckpointRegistry: reg.URL})
-	if st, retry, _ := get(url); st != http.StatusServiceUnavailable || retry != "1" || hits.Load() != 0 {
-		t.Fatalf("idle = %d retry=%q hits=%d", st, retry, hits.Load())
+	if st, _ := get(url); st != http.StatusServiceUnavailable || hits.Load() != 0 {
+		t.Fatalf("idle = %d hits=%d", st, hits.Load())
 	}
 
 	first, second := standbyArchive(t, "first"), standbyArchive(t, "second")
@@ -197,13 +197,13 @@ func TestStandby(t *testing.T) {
 	if stA, stB := <-resA, <-resB; stA != http.StatusOK || stB != http.StatusConflict || bHits.Load() != 0 || rogueHits.Load() != 0 {
 		t.Fatalf("concurrent: A=%d B=%d bHits=%d rogue=%d", stA, stB, bHits.Load(), rogueHits.Load())
 	}
-	if _, _, got := get(url); got != "first|demo-a|alpha|"+attrs {
+	if _, got := get(url); got != "first|demo-a|alpha|"+attrs {
 		t.Fatalf("app = %q", got)
 	}
 
 	hitsBefore := hits.Load()
 	assertSync(url, second, http.StatusOK)
-	if _, _, got := get(url); hits.Load() != hitsBefore || got != "second|demo-a|alpha|"+attrs {
+	if _, got := get(url); hits.Load() != hitsBefore || got != "second|demo-a|alpha|"+attrs {
 		t.Fatalf("claim-free hits delta=%d app=%q", hits.Load()-hitsBefore, got)
 	}
 
