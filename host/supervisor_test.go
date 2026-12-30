@@ -3,17 +3,20 @@ package host_test
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,31 +35,33 @@ type tarEntry struct {
 	mode             int64
 }
 
-func makeArchive(t *testing.T, files map[string]tarEntry, generated []string) ([]byte, string) {
+func writeTar(t *testing.T, w io.Writer, files map[string]tarEntry, generated []string) {
 	t.Helper()
-	var buf bytes.Buffer
-	enc, _ := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
-	tw := tar.NewWriter(enc)
+	tw := tar.NewWriter(w)
 	if len(generated) > 0 {
 		b, _ := json.Marshal(runtimecontract.SourcePlan{Generated: generated})
 		_ = tw.WriteHeader(&tar.Header{Name: runtimecontract.SourcePlanPath, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(b))})
 		_, _ = tw.Write(b)
 	}
-	for name, e := range files {
-		mode := e.mode
-		if mode == 0 {
-			mode = 0o644
-		}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		e := files[name]
 		if e.symlink != "" {
 			_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Mode: 0o777, Linkname: e.symlink})
-		} else {
-			_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(e.content))})
-			_, _ = tw.Write([]byte(e.content))
+			continue
 		}
+		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: cmp.Or(e.mode, 0o644), Size: int64(len(e.content))})
+		_, _ = tw.Write([]byte(e.content))
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeArchive(t *testing.T, files map[string]tarEntry, generated []string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, _ := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+	writeTar(t, enc, files, generated)
 	if err := enc.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +96,16 @@ func startSupervisor(t *testing.T, cfg host.Config) *httptest.Server {
 
 func postSync(t *testing.T, baseURL, query string, body []byte) (int, runtimecontract.SyncReply) {
 	t.Helper()
+	return postSyncReader(t, baseURL, query, bytes.NewReader(body))
+}
+
+func postSyncReader(t *testing.T, baseURL, query string, body io.Reader) (int, runtimecontract.SyncReply) {
+	t.Helper()
 	u := baseURL + runtimecontract.SyncPath
 	if query != "" {
 		u += "?" + query
 	}
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, u, body)
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -807,13 +817,68 @@ func TestSecurityValidation(t *testing.T) {
 		files map[string]tarEntry
 	}{
 		{"escaping symlink", map[string]tarEntry{"escape": {symlink: "../../etc/passwd"}}},
+		{"dangling escaping symlink", map[string]tarEntry{"escape": {symlink: "missing/../../etc/passwd"}}},
+		{"chained dangling escaping symlink", map[string]tarEntry{"a/b": {symlink: ".."}, "c": {symlink: "a/b"}, "d": {symlink: "c/missing/../../etc/passwd"}}},
+		{"dangling symlink hop overflow", map[string]tarEntry{"s0": {symlink: "missing/.."}, "s1": {symlink: "s0/s0"}, "s2": {symlink: "s1/s1"}, "s3": {symlink: "s2/s2"}, "s4": {symlink: "s3/s3"}, "s5": {symlink: "s4/s4"}}},
+		{"symlink through directory alias", map[string]tarEntry{"loop": {symlink: "."}, "loop/evil": {symlink: "other"}}},
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
+		{"root whiteout", map[string]tarEntry{".wh.secret": {content: "x"}}},
+		{"nested whiteout", map[string]tarEntry{"dir/.wh..wh..opq": {content: ""}}},
 	} {
 		arc, _ := makeArchive(t, tc.files, nil)
 		if code, _ := postSync(t, srv.URL, "", arc); code != http.StatusBadRequest {
 			t.Fatalf("%s -> %d, want 400", tc.name, code)
 		}
+	}
+
+	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	defer func() { _ = enc.Close() }()
+	var metaHdr, okTar bytes.Buffer
+	_ = tar.NewWriter(&metaHdr).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * 4 << 20})
+	okFiles := map[string]tarEntry{
+		"foo.wh.bar": {content: "ok"},
+		"x/y/z":      {content: "ok"},
+		"deep":       {symlink: "x/y"},
+		"link":       {symlink: "deep/../../foo.wh.bar"},
+		"dangling":   {symlink: "deep/../../missing"},
+		"chain0":     {symlink: "foo.wh.bar"},
+	}
+	for i := 1; i <= 7; i++ {
+		okFiles[fmt.Sprintf("chain%d", i)] = tarEntry{symlink: fmt.Sprintf("chain%d", i-1)}
+	}
+	deepTarget := strings.Repeat("a/", 450) + "x"
+	for i := range 256 {
+		okFiles[fmt.Sprintf("leaf%d", i)] = tarEntry{symlink: deepTarget}
+	}
+	writeTar(t, &okTar, okFiles, nil)
+
+	bigLinkArc, _ := makeArchive(t, map[string]tarEntry{"big": {symlink: strings.Repeat("a", 4096)}}, nil)
+	zeros := make([]byte, 4<<20)
+	zeroBomb := bytes.Repeat(enc.EncodeAll(zeros, nil), 65)
+	for _, tc := range []struct {
+		name, wantErr string
+		body          io.Reader
+	}{
+		{"oversized symlink target", "disallowed symlink target", bytes.NewReader(bigLinkArc)},
+		{"metadata bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(metaHdr.Bytes(), nil), zeroBomb...))},
+		{"trailing zstd bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(okTar.Bytes(), nil), zeroBomb...))},
+		// RFC 8878 §3.1.1.1.2: 128 MiB window descriptor (0x88) + empty last raw block.
+		{"oversized zstd window", "window size exceeded", bytes.NewReader([]byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00})},
+		// RFC 8878 §3.1.2: 257 MiB + 1 byte skippable frame exceeds compressed byte cap.
+		{"oversized compressed frame", "archive exceeds 256 MiB limit", io.MultiReader(bytes.NewReader([]byte{0x50, 0x2A, 0x4D, 0x18, 0xf9, 0xff, 0x0f, 0x10}), io.LimitReader(zeroReader{}, 257<<20-7))},
+	} {
+		if code, reply := postSyncReader(t, srv.URL, "", tc.body); code != http.StatusBadRequest || !strings.Contains(reply.Error, tc.wantErr) {
+			t.Fatalf("%s -> %d %+v, want 400 containing %q", tc.name, code, reply, tc.wantErr)
+		}
+	}
+
+	// Valid archive with mid-name ".wh.", confined symlinks through a directory symlink,
+	// and trailing tar padding still computes exact digest after pooled decoder errors.
+	validPadded := enc.EncodeAll(append(okTar.Bytes(), zeros[:10<<10]...), nil)
+	sum := sha256.Sum256(validPadded)
+	if code, reply := postSync(t, srv.URL, "", validPadded); code != http.StatusUnprocessableEntity || reply.Digest != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Fatalf("valid padded archive -> %d %+v, want 422 with digest %x", code, reply, sum)
 	}
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+runtimecontract.SyncPath, strings.NewReader("x"))
@@ -824,6 +889,10 @@ func TestSecurityValidation(t *testing.T) {
 		t.Fatalf("wrong Content-Type -> %d, want 415", resp.StatusCode)
 	}
 }
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 func mustRead(p string) string { b, _ := os.ReadFile(p); return string(b) }
 
