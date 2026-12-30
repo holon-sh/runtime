@@ -9,40 +9,68 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-// fetchCheckpoint reads the checkpoint record, pulls its single-layer tar+zstd
-// blob using the pod's read-only pull token, and extracts it into dst.
-func fetchCheckpoint(ctx context.Context, transport http.RoundTripper, filePath, dst string) (meta treeMeta, flags syncFlags, found bool, err error) {
+func readCheckpointRecord(filePath string) (runtimecontract.CheckpointRecord, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return treeMeta{}, syncFlags{}, false, fmt.Errorf("read checkpoint file: %w", err)
+		return runtimecontract.CheckpointRecord{}, fmt.Errorf("read checkpoint file: %w", err)
 	}
 	var rec runtimecontract.CheckpointRecord
 	if err := protocol.DecodeJSONNonNull(data, &rec); err != nil {
-		return treeMeta{}, syncFlags{}, false, fmt.Errorf("decode checkpoint file: %w", err)
+		return runtimecontract.CheckpointRecord{}, fmt.Errorf("decode checkpoint file: %w", err)
 	}
-	loc := rec.Location()
-	if loc == nil {
-		return treeMeta{}, syncFlags{}, false, errors.New("invalid checkpoint record")
+	if rec.Location() == nil {
+		return runtimecontract.CheckpointRecord{}, errors.New("invalid checkpoint record")
 	}
-	checkpointClient := &http.Client{Transport: transport, CheckRedirect: noRedirect}
-	doGET := func(u, accept string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return nil, err
-		}
-		if accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-		req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+rec.Token)
-		return checkpointClient.Do(req)
-	}
+	return rec, nil
+}
 
-	resp, err := doGET(loc.JoinPath("manifests", rec.Tag).String(), "application/vnd.oci.image.manifest.v1+json")
+const ociManifestAccept = "application/vnd.oci.image.manifest.v1+json"
+
+var claimVerifyTimeout = 30 * time.Second
+
+func checkpointRequest(ctx context.Context, client *http.Client, method string, rec runtimecontract.CheckpointRecord, accept string, elem ...string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rec.Location().JoinPath(elem...).String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+rec.Token)
+	return client.Do(req)
+}
+
+func verifyCheckpointClaim(ctx context.Context, client *http.Client, rec runtimecontract.CheckpointRecord) error {
+	ctx, cancel := context.WithTimeout(ctx, claimVerifyTimeout)
+	defer cancel()
+	resp, err := checkpointRequest(ctx, client, http.MethodHead, rec, ociManifestAccept, "manifests", rec.Tag)
+	if err != nil {
+		return fault{fmt.Errorf("verify checkpoint claim: %w", err), http.StatusBadGateway}
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	code := http.StatusBadGateway
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNotFound:
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		code = resp.StatusCode
+	}
+	return fault{fmt.Errorf("verify checkpoint claim: HTTP %d", resp.StatusCode), code}
+}
+
+// fetchCheckpoint reads the checkpoint record, pulls its single-layer tar+zstd
+// blob using the pod's read-only pull token, and extracts it into dst.
+func fetchCheckpoint(ctx context.Context, client *http.Client, filePath, dst string) (meta treeMeta, flags syncFlags, found bool, err error) {
+	rec, err := readCheckpointRecord(filePath)
+	if err != nil {
+		return treeMeta{}, syncFlags{}, false, err
+	}
+	resp, err := checkpointRequest(ctx, client, http.MethodGet, rec, ociManifestAccept, "manifests", rec.Tag)
 	if err != nil {
 		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint manifest: %w", err)
 	}
@@ -67,7 +95,7 @@ func fetchCheckpoint(ctx context.Context, transport http.RoundTripper, filePath,
 	}
 	wantDigest := manifest.Layers[0].Digest
 
-	blobResp, err := doGET(loc.JoinPath("blobs", wantDigest).String(), "")
+	blobResp, err := checkpointRequest(ctx, client, http.MethodGet, rec, "*/*", "blobs", wantDigest)
 	if err != nil {
 		return treeMeta{}, syncFlags{}, false, fmt.Errorf("fetch checkpoint blob: %w", err)
 	}

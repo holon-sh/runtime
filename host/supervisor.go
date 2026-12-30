@@ -44,11 +44,13 @@ const (
 	restartLimit        = 5
 )
 
+var syncReadTimeout = 5 * time.Minute
+
 type Config struct {
-	RootDir, ListenAddr, CheckpointFile string
-	AppArgs                             []string
-	HTTPTransport                       http.RoundTripper
-	StepGrace, StopGrace                time.Duration
+	RootDir, ListenAddr, CheckpointFile, CheckpointRegistry string
+	AppArgs                                                 []string
+	HTTPTransport                                           http.RoundTripper
+	StepGrace, StopGrace                                    time.Duration
 	// RestartDelay is the wait before the second restart in a row. Each further one doubles it.
 	// RestartReset is how long a restarted app must run before the next exit counts as the first.
 	RestartDelay, RestartReset time.Duration
@@ -174,6 +176,7 @@ type Supervisor struct {
 	closeOnce sync.Once
 	actorDone chan struct{}
 	bgWG      sync.WaitGroup
+	standby   *standby
 }
 
 func (s *Supervisor) dir(parts ...string) string {
@@ -182,8 +185,9 @@ func (s *Supervisor) dir(parts ...string) string {
 
 func Run(ctx context.Context) error {
 	sup, err := NewSupervisor(ctx, Config{
-		CheckpointFile: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
-		AppArgs:        os.Args[1:],
+		CheckpointFile:     strings.TrimSpace(os.Getenv(runtimecontract.CheckpointFileEnv)),
+		CheckpointRegistry: strings.TrimSpace(os.Getenv(runtimecontract.CheckpointRegistryEnv)),
+		AppArgs:            os.Args[1:],
 	})
 	if err != nil {
 		return err
@@ -229,6 +233,10 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		t.Proxy = nil
 		transport = t
 	}
+	standby, err := newStandby(cfg.CheckpointFile, cfg.CheckpointRegistry, &http.Client{Transport: transport, CheckRedirect: noRedirect})
+	if err != nil {
+		return nil, err
+	}
 	for _, sub := range []string{"envs", "gen", "cache", ".cache", "run", "tmp", "home"} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("host: mkdir %s: %w", sub, err)
@@ -241,7 +249,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
-		cfg: cfg, root: root, httpTransport: transport,
+		cfg: cfg, root: root, httpTransport: transport, standby: standby,
 		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
 		actorBusy: cfg.CheckpointFile != "",
 	}
@@ -422,7 +430,7 @@ func (s *Supervisor) restoreCheckpoint(delay time.Duration) error {
 	}
 	s.setBusy(true, false)
 	stagedDir := s.dir("gen", fmt.Sprintf("restore-%d", s.stageSeq.Add(1)))
-	meta, flags, found, err := fetchCheckpoint(ctx, s.httpTransport, s.cfg.CheckpointFile, stagedDir)
+	meta, flags, found, err := fetchCheckpoint(ctx, s.standby.client, s.cfg.CheckpointFile, stagedDir)
 	if err != nil || !found {
 		_ = removeTree(stagedDir)
 		return cmp.Or(ctx.Err(), err)
@@ -445,6 +453,11 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	claim, err := s.standby.accept(r.Header)
+	if err != nil {
+		writeJSON(w, claimStatus(r.Context(), err), runtimecontract.SyncReply{Error: err.Error()})
+		return
+	}
 	s.updateSnapshot(func(*RouterSnapshot) bool {
 		if s.restoreCancel != nil {
 			s.restoreCancel()
@@ -455,14 +468,22 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
 
 	stagedDir := s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
-	meta, err := extractTarZstd(r.Body, stagedDir)
-	if err != nil {
-		_ = removeTree(stagedDir)
-		code := http.StatusBadRequest
-		if errors.Is(err, syscall.ENOSPC) {
-			code = http.StatusInsufficientStorage
+	defer func() { _ = removeTree(stagedDir) }()
+	var meta treeMeta
+	if err := s.standby.latch(r.Context(), claim, func() (err error) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(syncReadTimeout))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		if meta, err = extractTarZstd(r.Body, stagedDir); err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, syscall.ENOSPC) {
+				code = http.StatusInsufficientStorage
+			}
+			return fault{err, code}
 		}
-		writeJSON(w, code, runtimecontract.SyncReply{Error: err.Error()})
+		return r.Context().Err()
+	}); err != nil {
+		writeJSON(w, claimStatus(r.Context(), err), runtimecontract.SyncReply{Error: err.Error()})
 		return
 	}
 
@@ -473,12 +494,11 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case s.requests <- req:
+		stagedDir = ""
 	case <-r.Context().Done():
-		_ = removeTree(stagedDir)
 		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: r.Context().Err().Error()})
 		return
 	case <-s.ctx.Done():
-		_ = removeTree(stagedDir)
 		writeJSON(w, http.StatusServiceUnavailable, runtimecontract.SyncReply{Error: "supervisor is stopping"})
 		return
 	}
@@ -952,6 +972,7 @@ func (s *Supervisor) baseEnv() []string {
 	if os.Getenv("GOMODCACHE") == "" {
 		overrides["GOMODCACHE"] = s.dir("cache", "go")
 	}
+	maps.Copy(overrides, s.standby.env())
 	return setEnvMap(os.Environ(), overrides, nil)
 }
 
