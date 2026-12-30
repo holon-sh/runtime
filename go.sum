@@ -1,4 +1,4 @@
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261229194629-c5d0e101a51d h1:ufRiheqnFGLwwizgyUHoY8vKui42DklBe3gPXOLtAuw=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261229194629-c5d0e101a51d/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261230004700-17158e12368b h1:BtecihCSmyaIMJe/26Cef7ixIGQvTb/Lk2IPOsm6GME=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261230004700-17158e12368b/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
