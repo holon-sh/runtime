@@ -74,7 +74,7 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	if err != nil {
 		return treeMeta{}, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	archiveHash := sha256.New()
 	tee := io.TeeReader(r, archiveHash)
@@ -210,9 +210,9 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	return meta, nil
 }
 
-func isPagePreserved(rel string, preserve map[string]bool) bool {
+func isPagePreserved(rel string) bool {
 	top, _, _ := strings.Cut(rel, "/")
-	if preserve[top] {
+	if pagePreserve[top] {
 		return true
 	}
 	for seg := range strings.SplitSeq(rel, "/") {
@@ -224,13 +224,13 @@ func isPagePreserved(rel string, preserve map[string]bool) bool {
 }
 
 // syncPageDir incrementally syncs non-preserved entries from srcGenDir into dstPageDir via atomic renames.
-func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, preserve map[string]bool) (changed, removed []string, err error) {
+func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta) (changed, removed []string, err error) {
 	if err := os.MkdirAll(dstPageDir, 0o755); err != nil {
 		return nil, nil, err
 	}
 	var prevEntries map[string]treeEntry
 	if prev == nil {
-		cleanNonPreserved(dstPageDir, preserve)
+		cleanNonPreserved(dstPageDir)
 	} else {
 		prevEntries = prev.Entries
 	}
@@ -238,12 +238,12 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 	if err != nil {
 		return nil, nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	toWrite := map[string]treeEntry{}
 	var delDirs []string
 	for rel, pe := range prevEntries {
-		if isPagePreserved(rel, preserve) {
+		if isPagePreserved(rel) {
 			continue
 		}
 		if ne, ok := next.Entries[rel]; !ok {
@@ -258,7 +258,6 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 				_ = root.RemoveAll(rel)
 			}
 			toWrite[rel] = ne
-			changed = append(changed, rel)
 		}
 	}
 	slices.SortFunc(delDirs, func(a, b string) int { return strings.Count(b, "/") - strings.Count(a, "/") })
@@ -266,17 +265,15 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta, pr
 		_ = root.Remove(rel)
 	}
 	for rel, ne := range next.Entries {
-		if _, ok := prevEntries[rel]; !ok && !isPagePreserved(rel, preserve) {
+		if _, ok := prevEntries[rel]; !ok && !isPagePreserved(rel) {
 			toWrite[rel] = ne
-			changed = append(changed, rel)
 		}
 	}
 	if err := copyEntriesAtomic(root, srcGenDir, toWrite, nil); err != nil {
 		return nil, nil, err
 	}
-	slices.Sort(changed)
 	slices.Sort(removed)
-	return changed, removed, nil
+	return slices.Sorted(maps.Keys(toWrite)), removed, nil
 }
 
 func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntry, skip map[string]bool) error {
@@ -290,12 +287,14 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 		if err := mkdirParent(root, rel); err != nil {
 			return err
 		}
-		tmp := path.Join(path.Dir(rel), fmt.Sprintf(".holon-tmp-%d", syncTempSeq.Add(1)))
-		switch e.kind {
-		case kindDir:
+		if e.kind == kindDir {
 			if err := root.MkdirAll(rel, e.mode); err != nil {
 				return err
 			}
+			continue
+		}
+		tmp := path.Join(path.Dir(rel), fmt.Sprintf(".holon-tmp-%d", syncTempSeq.Add(1)))
+		switch e.kind {
 		case kindFile:
 			src, err := os.Open(filepath.Join(srcDir, filepath.FromSlash(rel)))
 			if err != nil {
@@ -328,15 +327,27 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 	return nil
 }
 
-func nonPageDigest(meta treeMeta, pageInputs []string) string {
+func hashEntries(meta treeMeta, tag string, want func(rel string) bool) [sha256.Size]byte {
 	h := sha256.New()
+	if tag != "" {
+		_, _ = io.WriteString(h, tag+"\n")
+	}
 	for _, rel := range slices.Sorted(maps.Keys(meta.Entries)) {
-		if !slices.ContainsFunc(pageInputs, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") }) {
+		if want(rel) {
 			e := meta.Entries[rel]
 			_, _ = fmt.Fprintf(h, "%s\x00%d\x00%o\x00%s\x00%s\n", rel, e.kind, e.mode, e.digest, e.target)
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func nonPageDigest(meta treeMeta, pageInputs []string) string {
+	sum := hashEntries(meta, "", func(rel string) bool {
+		return !slices.ContainsFunc(pageInputs, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") })
+	})
+	return hex.EncodeToString(sum[:])
 }
 
 type userFS struct {
