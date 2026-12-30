@@ -39,9 +39,7 @@ func checkpointRequest(ctx context.Context, client *http.Client, method string, 
 	if err != nil {
 		return nil, err
 	}
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
+	req.Header.Set("Accept", accept)
 	req.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+rec.Token)
 	return client.Do(req)
 }
@@ -93,7 +91,7 @@ func fetchCheckpoint(ctx context.Context, client *http.Client, rec runtimecontra
 	}
 	wantDigest := manifest.Layers[0].Digest
 
-	blobResp, err := checkpointRequest(ctx, client, http.MethodGet, rec, "", "blobs", wantDigest)
+	blobResp, err := checkpointRequest(ctx, client, http.MethodGet, rec, "*/*", "blobs", wantDigest)
 	if err != nil {
 		return treeMeta{}, false, "", false, fmt.Errorf("fetch checkpoint blob: %w", err)
 	}

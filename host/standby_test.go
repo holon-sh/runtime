@@ -193,9 +193,25 @@ func TestStandby(t *testing.T) {
 		resB <- post(ctx, url, bytes.NewReader(second), rawConflict)
 	}()
 	<-sentB
+	waiting, sentGet := make(chan int, 1), make(chan struct{})
+	go func() {
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { close(sentGet) }})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url+"/", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			waiting <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		waiting <- resp.StatusCode
+	}()
+	<-sentGet
 	close(gate)
 	if stA, stB := <-resA, <-resB; stA != http.StatusOK || stB != http.StatusConflict || bHits.Load() != 0 || rogueHits.Load() != 0 {
 		t.Fatalf("concurrent: A=%d B=%d bHits=%d rogue=%d", stA, stB, bHits.Load(), rogueHits.Load())
+	}
+	if st := <-waiting; st != http.StatusOK {
+		t.Fatalf("request during the first upload = %d, want it to wait for the app", st)
 	}
 	if _, got := get(url); got != "first|demo-a|alpha|"+attrs {
 		t.Fatalf("app = %q", got)

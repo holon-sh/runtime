@@ -232,7 +232,11 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		t.Proxy = nil
 		transport = t
 	}
-	standby, err := newStandby(cfg.CheckpointFile, cfg.CheckpointRegistry)
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	standby, err := newStandby(cfg.CheckpointFile, cfg.CheckpointRegistry, client)
 	if err != nil {
 		return nil, err
 	}
@@ -248,11 +252,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
-		cfg: cfg, root: root, httpTransport: transport, standby: standby,
-		httpClient: &http.Client{
-			Transport:     transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		cfg: cfg, root: root, httpTransport: transport, httpClient: client, standby: standby,
 		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
 		actorBusy: cfg.CheckpointFile != "",
 	}
@@ -460,20 +460,27 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var stagedDir string
-	var meta treeMeta
-	defer func() { _ = removeTree(stagedDir) }()
-	if err := s.standby.claim(r, func(rec runtimecontract.CheckpointRecord) error {
-		if rec.Registry != "" {
-			if err := verifyCheckpointClaim(r.Context(), s.httpClient, rec); err != nil {
-				return err
-			}
+	claim, err := s.standby.accept(r.Header)
+	if err != nil {
+		writeJSON(w, claimStatus(r.Context(), err), runtimecontract.SyncReply{Error: err.Error()})
+		return
+	}
+	s.updateSnapshot(func(*RouterSnapshot) bool {
+		if s.restoreCancel != nil {
+			s.restoreCancel()
 		}
+		s.pendingSyncs++
+		return false
+	})
+	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
+
+	stagedDir := s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
+	defer func() { _ = removeTree(stagedDir) }()
+	var meta treeMeta
+	if err := s.standby.latch(r.Context(), claim, func() (err error) {
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(syncReadTimeout))
 		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
-		stagedDir = s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
-		var err error
 		if meta, err = extractTarZstd(r.Body, stagedDir); err != nil {
 			code := http.StatusBadRequest
 			if errors.Is(err, syscall.ENOSPC) {
@@ -486,15 +493,6 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, claimStatus(r.Context(), err), runtimecontract.SyncReply{Error: err.Error()})
 		return
 	}
-
-	s.updateSnapshot(func(*RouterSnapshot) bool {
-		if s.restoreCancel != nil {
-			s.restoreCancel()
-		}
-		s.pendingSyncs++
-		return false
-	})
-	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
 
 	q := r.URL.Query()
 	req := &syncRequest{

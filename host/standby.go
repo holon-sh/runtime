@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -30,21 +31,20 @@ func claimStatus(ctx context.Context, err error) int {
 	if ctx.Err() != nil {
 		return http.StatusServiceUnavailable
 	}
-	if f, ok := errors.AsType[fault](err); ok {
-		return f.status
-	}
-	return http.StatusInternalServerError
+	f, _ := errors.AsType[fault](err)
+	return cmp.Or(f.status, http.StatusInternalServerError)
 }
 
 type standby struct {
 	file     string
 	registry *url.URL
+	client   *http.Client
 	claiming chan struct{}
 	latched  atomic.Pointer[runtimecontract.CheckpointClaim]
 }
 
-func newStandby(file, rawRegistry string) (*standby, error) {
-	b := &standby{file: file, claiming: make(chan struct{}, 1)}
+func newStandby(file, rawRegistry string, client *http.Client) (*standby, error) {
+	b := &standby{file: file, client: client, claiming: make(chan struct{}, 1)}
 	b.latched.Store(&runtimecontract.CheckpointClaim{})
 	if rawRegistry == "" {
 		return b, nil
@@ -60,73 +60,71 @@ func newStandby(file, rawRegistry string) (*standby, error) {
 
 func (b *standby) env() map[string]string { return b.latched.Load().Env }
 
-func (b *standby) claim(r *http.Request, verify func(runtimecontract.CheckpointRecord) error) error {
-	incoming, err := parseClaimHeader(r.Header)
-	if err != nil {
-		return err
+// accept returns the claim in header, or nil if there is none. It refuses one that conflicts with the pod's configuration.
+func (b *standby) accept(header http.Header) (*runtimecontract.CheckpointClaim, error) {
+	claims := header.Values(runtimecontract.CheckpointClaimHeader)
+	if len(claims) == 0 {
+		return nil, nil
 	}
-	if b.registry == nil {
-		if incoming != nil {
-			if b.file == "" {
-				return errConfigConflict
-			}
-			rec, err := readCheckpointRecord(b.file)
-			if err != nil {
-				return err
-			}
-			if !matchesFileBinding(rec, *incoming) {
-				return errConfigConflict
-			}
+	if len(claims) > 1 {
+		return nil, fault{errors.New("duplicate " + runtimecontract.CheckpointClaimHeader), http.StatusBadRequest}
+	}
+	claim, err := runtimecontract.ParseCheckpointClaim(claims[0])
+	if err != nil {
+		return nil, fault{err, http.StatusBadRequest}
+	}
+	if b.registry != nil {
+		if *runtimecontract.CheckpointRegistryOrigin(claim.Checkpoint.Registry) != *b.registry {
+			return nil, fault{errors.New("claim registry does not match " + runtimecontract.CheckpointRegistryEnv), http.StatusForbidden}
 		}
-		return verify(runtimecontract.CheckpointRecord{})
+		return &claim, nil
+	}
+	if b.file == "" {
+		return nil, errConfigConflict
+	}
+	rec, err := readCheckpointRecord(b.file)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesFileBinding(rec, claim) {
+		return nil, errConfigConflict
+	}
+	return &claim, nil
+}
+
+// latch runs stage if the pod may serve claim. The first claim whose stage succeeds binds a standby pod for good.
+func (b *standby) latch(ctx context.Context, claim *runtimecontract.CheckpointClaim, stage func() error) error {
+	if b.registry == nil {
+		return stage()
 	}
 	select {
 	case b.claiming <- struct{}{}:
-	case <-r.Context().Done():
-		return r.Context().Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	cur := b.latched.Load()
 	if cur.Checkpoint.Registry == "" {
 		defer func() { <-b.claiming }()
-		if incoming == nil {
+		if claim == nil {
 			return fault{errors.New("standby pod requires " + runtimecontract.CheckpointClaimHeader), http.StatusConflict}
 		}
-		if *runtimecontract.CheckpointRegistryOrigin(incoming.Checkpoint.Registry) != *b.registry {
-			return fault{errors.New("claim registry does not match " + runtimecontract.CheckpointRegistryEnv), http.StatusForbidden}
+	} else {
+		<-b.claiming
+		if claim == nil {
+			return stage()
 		}
-		return b.commit(cur, incoming, verify)
+		if !cur.SameBinding(*claim) {
+			return errClaimConflict
+		}
 	}
-	<-b.claiming
-	if incoming == nil {
-		return verify(runtimecontract.CheckpointRecord{})
-	}
-	if !cur.SameBinding(*incoming) {
-		return errClaimConflict
-	}
-	return b.commit(cur, incoming, verify)
-}
-
-func (b *standby) commit(before, claim *runtimecontract.CheckpointClaim, verify func(runtimecontract.CheckpointRecord) error) error {
-	if err := verify(claim.Checkpoint); err != nil {
+	if err := verifyCheckpointClaim(ctx, b.client, claim.Checkpoint); err != nil {
 		return err
 	}
-	b.latched.CompareAndSwap(before, claim)
+	if err := stage(); err != nil {
+		return err
+	}
+	b.latched.CompareAndSwap(cur, claim)
 	return nil
-}
-
-func parseClaimHeader(header http.Header) (*runtimecontract.CheckpointClaim, error) {
-	claims := header.Values(runtimecontract.CheckpointClaimHeader)
-	if len(claims) > 1 {
-		return nil, fault{errors.New("duplicate " + runtimecontract.CheckpointClaimHeader), http.StatusBadRequest}
-	}
-	if len(claims) == 0 {
-		return nil, nil
-	}
-	parsed, err := runtimecontract.ParseCheckpointClaim(claims[0])
-	if err != nil {
-		return nil, fault{err, http.StatusBadRequest}
-	}
-	return &parsed, nil
 }
 
 func matchesFileBinding(rec runtimecontract.CheckpointRecord, claim runtimecontract.CheckpointClaim) bool {
