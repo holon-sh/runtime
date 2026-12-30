@@ -206,7 +206,14 @@ func getJSON[T any](t *testing.T, url string) T {
 
 func TestSyncSwapFailureIsolationAndEnvReuse(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "npm.log")
-	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(counter, false)})
+	installFakeToolchain(t, map[string]string{"npm": "echo INSTALLED\n" + fakeNPMScript(counter, false)})
+	podLog, err := os.Create(filepath.Join(t.TempDir(), "pod.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	t.Cleanup(func() { os.Stdout = stdout })
+	os.Stdout = podLog
 	root := shortTempDir(t)
 	srv := startSupervisor(t, host.Config{RootDir: root})
 
@@ -259,6 +266,9 @@ func TestSyncSwapFailureIsolationAndEnvReuse(t *testing.T) {
 		if rAfter := getJSON[appReply](t, srv.URL+"/hello"); rAfter.PID != r1.PID {
 			t.Fatalf("save with %s disturbed v1: %+v", fail.output, rAfter)
 		}
+	}
+	if log := mustRead(podLog.Name()); log != "BOOM_HOOK\n" {
+		t.Fatalf("pod log = %q, want only what the hook printed", log)
 	}
 
 	// Changed Generated + source reuses cached node env; changed package.json installs new env and prunes old.
