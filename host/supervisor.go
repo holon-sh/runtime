@@ -710,11 +710,6 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 	if flags.hook && len(rec.Hook) > 0 {
-		oldApp, oldGen := s.actor.app, s.actor.genDir
-		s.actor.app, s.actor.genDir = nil, ""
-		s.updateSnapshot(func(next *RouterSnapshot) bool { prev := next.App != nil; next.App = nil; return prev })
-		oldApp.drainAndStop(s.ctx.Done(), s.cfg.StopGrace)
-		_ = removeTree(oldGen)
 		if err := runStep(stepCtx, genDir, resolveArgv(genDir, nEnv.dir, rec.Hook), genEnv, &output, s.cfg.StepGrace); err != nil {
 			return stepFailure(meta.Digest, fmt.Errorf("pre-deploy hook: %w", err), output.String())
 		}
