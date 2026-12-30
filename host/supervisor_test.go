@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -519,6 +520,7 @@ func TestPythonEnvAndColdStartRestore(t *testing.T) {
 mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
 cat <<'EOF' > "$UV_PROJECT_ENVIRONMENT/bin/python"
 #!/usr/bin/env node
+if (process.argv.includes("--zygote")) process.exit(2);
 const http = require("node:http");
 const s = http.createServer((req, res) => { res.writeHead(200); res.end(JSON.stringify({ venv: process.env.VIRTUAL_ENV, pyPath: process.env.PYTHONPATH })); });
 s.listen(Number(process.env.PORT), process.env.HOST);
@@ -940,6 +942,290 @@ func TestSecurityValidation(t *testing.T) {
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func waitUntil(t *testing.T, msg string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatal(msg)
+}
+
+func waitPIDDead(t *testing.T, pid int) {
+	t.Helper()
+	waitUntil(t, fmt.Sprintf("leaked process pid %d", pid), func() bool { return pid > 0 && syscall.Kill(pid, 0) != nil })
+}
+
+func TestPythonZygote(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux pidfd required")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	const fakePy = `#!/usr/bin/env python3
+import http.server, importlib, json, os, signal, socket, subprocess, sys, time
+from contextlib import suppress
+from pathlib import Path
+
+put = lambda p, s: p and (Path(p + ".tmp").write_text(s), os.replace(p + ".tmp", p))
+say = lambda s: s and (sys.stderr.write(s), sys.stderr.flush())
+def wait_for(p, sec):
+    dl = time.monotonic() + sec
+    while p and not os.path.exists(p) and time.monotonic() < dl: time.sleep(0.005)
+
+def serve_entry():
+    cfg = json.loads(Path("plan.json").read_text())
+    if cfg.get("mode") == "crash":
+        put(cfg.get("touch"), "1"); wait_for(cfg.get("wait"), 2.0); say(cfg.get("say", "boom\n")); os.kill(os.getpid(), cfg.get("signal", 0)); os._exit(3)
+    if cfg.get("mode") == "hang":
+        gc = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+        put(cfg.get("pidFile"), f"{os.getpid()} {gc.pid}"); time.sleep(60); os._exit(0)
+    import helper
+    def on_term(*_):
+        say(cfg.get("onTermSay")); put(cfg.get("onTermMark"), "1")
+        if w := cfg.get("onTermWait"): wait_for(w, 0.15); say("old-drain-2\n")
+        os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+    body = json.dumps({"val": helper.VAL, "pid": os.getpid(), "ppid": os.getppid(), "cwd": os.getcwd()}).encode()
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), H).serve_forever()
+
+if "--zygote" not in sys.argv:
+    serve_entry(); sys.exit(0)
+if (Path(sys.argv[0]).resolve().parent.parent / "legacy").exists():
+    if p := os.environ.get("PROBE_LOG"): open(p, "a").write("1\n")
+    sys.exit(2)
+sock_path = sys.argv[sys.argv.index("--zygote") + 1]
+if p := os.environ.get("ZYGOTE_LOG"): open(p, "a").write(f"{os.getpid()}\n")
+workers = {}
+def reap(*_):
+    with suppress(ChildProcessError):
+        while (ended := os.waitpid(-1, os.WNOHANG))[0]:
+            with workers.pop(ended[0]) as conn, suppress(OSError): conn.sendall(f"exit {ended[1]}\n".encode())
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGCHLD, reap)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path); srv.listen(16)
+try:
+    while True:
+        conn, _ = srv.accept()
+        raw, fds, _, _ = socket.recv_fds(conn, 65536, 2)
+        req = json.loads(raw or "null")
+        if not req or json.loads((Path(req["cwd"]) / "plan.json").read_text()).get("mode") == "badpid":
+            for fd in fds: os.close(fd)
+            with conn:
+                if req: conn.sendall(b"999999999\n"); conn.recv(1)
+            continue
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+        if (pid := os.fork()) == 0:
+            srv.close(); os.setpgid(0, 0)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL); signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+            with conn:
+                conn.sendall(f"{os.getpid()}\n".encode())
+                if conn.recv(1) != b"\x01": os._exit(1)
+            for tgt, fd in enumerate(fds[:2], 1): os.dup2(fd, tgt)
+            for fd in set(fds) - {1, 2}: os.close(fd)
+            os.environ.update(req.get("env") or {}); os.chdir(req["cwd"])
+            if pp := (req.get("env") or {}).get("PYTHONPATH"): sys.path[0:0] = [p for p in pp.split(os.pathsep) if p]
+            importlib.invalidate_caches()
+            try: serve_entry()
+            finally: os._exit(1)
+        workers[pid] = conn
+        for fd in fds: os.close(fd)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+finally:
+    srv.close()
+    with suppress(OSError): os.unlink(sock_path)
+`
+	installPy := func(t *testing.T, zLog, pLog string) {
+		t.Helper()
+		t.Setenv("ZYGOTE_LOG", zLog)
+		t.Setenv("PROBE_LOG", pLog)
+		installFakeToolchain(t, map[string]string{"uv": fmt.Sprintf("mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\ngrep -q 'legacy = true' pyproject.toml && touch \"$UV_PROJECT_ENVIRONMENT/legacy\"\ncat <<'EOF' > \"$UV_PROJECT_ENVIRONMENT/bin/python\"\n%s\nEOF\nchmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python\"", fakePy)})
+	}
+
+	type pyReply struct {
+		Val, CWD  string
+		PID, PPID int
+	}
+	pyArc := func(t *testing.T, lock, pyproj, val string, plan map[string]any) []byte {
+		t.Helper()
+		if plan == nil {
+			plan = map[string]any{}
+		}
+		b, _ := json.Marshal(plan)
+		files := map[string]tarEntry{
+			"pyproject.toml": {content: pyproj}, "uv.lock": {content: lock},
+			"server.py": {content: "# entry\n"}, "src/helper.py": {content: fmt.Sprintf("VAL = %q\n", val)},
+			"plan.json": {content: string(b)},
+		}
+		arc, _ := makeArchive(t, files, nil)
+		return arc
+	}
+	mustSync := func(t *testing.T, url, lock, pyproj, val string, plan map[string]any) pyReply {
+		t.Helper()
+		if code, reply := postSync(t, url, "", pyArc(t, lock, pyproj, val, plan)); code != http.StatusOK {
+			t.Fatalf("sync %s: %d %+v", val, code, reply)
+		}
+		return getJSON[pyReply](t, url+"/")
+	}
+	const stdProj, lock1, lock2 = "[project]\nname='pyapp'\n", "version = 1\n", "version = 2\n"
+
+	t.Run("warm reuse, overlap isolation, pidfd tracking, cancel, and env swap", func(t *testing.T) {
+		zLog := filepath.Join(t.TempDir(), "z.log")
+		installPy(t, zLog, "")
+		srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
+		fail422 := func(lock, val, exit string, plan map[string]any) string {
+			t.Helper()
+			code, reply := postSync(t, srv.URL, "", pyArc(t, lock, stdProj, val, plan))
+			if code != http.StatusUnprocessableEntity || !strings.HasSuffix(reply.Error, "exited before ready: "+exit) {
+				t.Fatalf("sync %s = %d %+v, want 422 and %q", val, code, reply, exit)
+			}
+			return reply.Output
+		}
+		lastZ := func() (int, int) {
+			fs := strings.Fields(mustRead(zLog))
+			p, _ := strconv.Atoi(fs[len(fs)-1])
+			return p, len(fs)
+		}
+
+		r1 := mustSync(t, srv.URL, lock1, stdProj, "v1", nil)
+		z1, n := lastZ()
+		if n != 1 || r1.Val != "v1" || r1.PPID != z1 || !strings.HasSuffix(r1.CWD, filepath.Join("gen", "1")) {
+			t.Fatalf("unexpected v1: %+v z1=%d n=%d", r1, z1, n)
+		}
+
+		drainMark, v4Hit := filepath.Join(t.TempDir(), "drain"), filepath.Join(t.TempDir(), "v4")
+		r2 := mustSync(t, srv.URL, lock1, stdProj, "v2", map[string]any{"onTermSay": "old-drain\n", "onTermMark": drainMark, "onTermWait": v4Hit})
+		if r2.Val != "v2" || r2.PPID != z1 || r2.PID == r1.PID || !strings.HasSuffix(r2.CWD, filepath.Join("gen", "2")) {
+			t.Fatalf("unexpected v2: %+v", r2)
+		}
+		waitPIDDead(t, r1.PID)
+
+		r3 := mustSync(t, srv.URL, lock1, stdProj, "v3", nil)
+		if out := fail422(lock1, "v4", "exit status 3", map[string]any{"mode": "crash", "touch": v4Hit, "wait": drainMark, "say": "Traceback: broken\n"}); out != "Traceback: broken\n" {
+			t.Fatalf("overlap crash output = %q, want %q", out, "Traceback: broken\n")
+		}
+		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r3.PID {
+			t.Fatalf("v3 disturbed: %+v", cur)
+		}
+
+		_ = syscall.Kill(r3.PID, syscall.SIGKILL)
+		waitPIDDead(t, r3.PID)
+		var restarted pyReply
+		waitUntil(t, "crashed worker was not restarted", func() bool {
+			resp, err := http.Get(srv.URL + "/")
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&restarted) == nil
+		})
+		if restarted.Val != "v3" || restarted.PID == r3.PID || restarted.PPID != z1 {
+			t.Fatalf("expected v3 restarted from warm zygote %d, got %+v", z1, restarted)
+		}
+
+		hangPIDs := filepath.Join(t.TempDir(), "hang.pids")
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			req, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, srv.URL+runtimecontract.SyncPath, bytes.NewReader(pyArc(t, lock1, stdProj, "hang", map[string]any{"mode": "hang", "pidFile": hangPIDs})))
+			req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
+			if resp, _ := http.DefaultClient.Do(req); resp != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		var hpids []string
+		waitUntil(t, "hanging worker never wrote pids", func() bool { hpids = strings.Fields(mustRead(hangPIDs)); return len(hpids) == 2 })
+		cancel()
+		<-reqDone
+		for _, f := range hpids {
+			p, _ := strconv.Atoi(f)
+			waitPIDDead(t, p)
+		}
+		r6 := mustSync(t, srv.URL, lock1, stdProj, "v6", nil)
+		if _, n := lastZ(); r6.PPID != z1 || n != 1 {
+			t.Fatalf("expected warm zygote %d after cancel, got %+v n=%d", z1, r6, n)
+		}
+
+		fail422(lock2, "bad-env", "signal: killed", map[string]any{"mode": "crash", "signal": syscall.SIGKILL})
+		zUncommitted, _ := lastZ()
+		waitPIDDead(t, z1)
+		waitPIDDead(t, zUncommitted)
+		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r6.PID {
+			t.Fatalf("previous worker died on failed env change: got %+v want %d", cur, r6.PID)
+		}
+		r7 := mustSync(t, srv.URL, lock2, stdProj, "v7", nil)
+		if z2, _ := lastZ(); r7.PPID != z2 || z2 == z1 {
+			t.Fatalf("expected new zygote for lock2: r7=%+v z1=%d z2=%d", r7, z1, z2)
+		}
+
+		// A zygote that breaks the handshake, has died or is stuck costs a cold start, not the reload.
+		for _, sig := range []syscall.Signal{0, syscall.SIGKILL, syscall.SIGSTOP} {
+			var plan map[string]any
+			broken, _ := lastZ()
+			_ = syscall.Kill(broken, sig)
+			switch sig {
+			case 0:
+				plan = map[string]any{"mode": "badpid"}
+			case syscall.SIGKILL:
+				waitPIDDead(t, broken)
+			}
+			if cold := mustSync(t, srv.URL, lock2, stdProj, "cold", plan); cold.Val != "cold" || cold.PPID != os.Getpid() {
+				t.Fatalf("expected a cold start after losing zygote %d, got %+v", broken, cold)
+			}
+			waitPIDDead(t, broken)
+			warm := mustSync(t, srv.URL, lock2, stdProj, "warm", nil)
+			if z, _ := lastZ(); warm.Val != "warm" || warm.PPID != z || z == broken {
+				t.Fatalf("expected a new zygote after losing %d, got %+v from %d", broken, warm, z)
+			}
+		}
+	})
+
+	t.Run("legacy fallback, upgrade re-enable, and Close cleanup", func(t *testing.T) {
+		dir := t.TempDir()
+		zLog, pLog := filepath.Join(dir, "z.log"), filepath.Join(dir, "p.log")
+		installPy(t, zLog, pLog)
+		sup, err := host.NewSupervisor(context.Background(), host.Config{RootDir: shortTempDir(t), StepGrace: 200 * time.Millisecond, StopGrace: 200 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sup.Close)
+		srv := httptest.NewServer(sup)
+		defer srv.Close()
+
+		const legacyProj = "[project]\nname='pyapp'\nlegacy = true\n"
+		mustSync(t, srv.URL, lock1, legacyProj, "l1", nil)
+		mustSync(t, srv.URL, lock1, legacyProj, "l2", nil)
+		if probes := len(strings.Fields(mustRead(pLog))); probes != 1 {
+			t.Fatalf("expected 1 legacy probe, got %d", probes)
+		}
+		// A zygote that cannot fork its first worker is not tried again in that environment either.
+		mustSync(t, srv.URL, "version = 3\n", stdProj, "nofork", map[string]any{"mode": "badpid"})
+		if cold := mustSync(t, srv.URL, "version = 3\n", stdProj, "cold", nil); cold.PPID != os.Getpid() {
+			t.Fatalf("expected a cold start after the first fork failed, got %+v", cold)
+		}
+		up := mustSync(t, srv.URL, lock2, stdProj, "up1", nil)
+		zygotes := strings.Fields(mustRead(zLog))
+		zPID, _ := strconv.Atoi(zygotes[len(zygotes)-1])
+		if len(zygotes) != 2 || up.PPID != zPID {
+			t.Fatalf("upgrade did not enable zygote: up=%+v zPID=%d", up, zPID)
+		}
+		srv.Close()
+		sup.Close()
+		waitPIDDead(t, zPID)
+		waitPIDDead(t, up.PID)
+	})
+}
 
 func mustRead(p string) string { b, _ := os.ReadFile(p); return string(b) }
 

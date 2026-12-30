@@ -35,121 +35,112 @@ func (c *child) Stop() {
 	}
 }
 
-func startProc(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration, waitGroup bool) (*child, error) {
-	if len(argv) == 0 {
-		return nil, errors.New("empty command")
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+func openPipes(stdout, stderr io.Writer) (outW, errW *os.File, wait func(), err error) {
 	outR, outW, err := os.Pipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	var errR, errW *os.File
-	if stderr != nil && stderr != stdout {
+	var errR *os.File
+	if stderr != stdout {
 		errR, errW, err = os.Pipe()
 		if err != nil {
 			_ = outR.Close()
 			_ = outW.Close()
-			return nil, err
+			return nil, nil, nil, err
 		}
 	} else {
 		errW = outW
 	}
-
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, outW, errW
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		_ = outR.Close()
-		_ = outW.Close()
-		if errR != nil {
-			_ = errR.Close()
-			_ = errW.Close()
-		}
-		return nil, err
-	}
-	_ = outW.Close()
-	if errR != nil {
-		_ = errW.Close()
-	}
-
 	var ioWG sync.WaitGroup
 	pump := func(r *os.File, w io.Writer) {
-		ioWG.Add(1)
-		go func() {
-			defer ioWG.Done()
+		ioWG.Go(func() {
 			defer func() { _ = r.Close() }()
-			if w == nil {
-				w = io.Discard
-			}
 			_, _ = io.Copy(w, r)
-		}()
+		})
 	}
 	pump(outR, stdout)
 	if errR != nil {
 		pump(errR, stderr)
 	}
+	return outW, errW, ioWG.Wait, nil
+}
 
-	pgid, waited := cmd.Process.Pid, make(chan struct{})
+func newChild(ctx context.Context, pgid int, grace time.Duration, drainPipes func(), wait func() error) *child {
 	c := &child{done: make(chan error, 1), exited: make(chan struct{})}
+	waited := make(chan struct{})
 	c.stopFn = func() {
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-		if grace > 0 {
-			timer := time.NewTimer(grace)
-			defer timer.Stop()
-			select {
-			case <-waited:
-			case <-timer.C:
-			}
+		select {
+		case <-waited:
+		case <-time.After(grace):
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		drainPGID(pgid)
+		killPGID(pgid)
 	}
-
-	var stopCancel func() bool
-	if ctx != nil && ctx.Done() != nil {
-		stopCancel = context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
-	}
+	stopCancel := context.AfterFunc(ctx, func() { c.stopOnce.Do(c.stopFn) })
 	go func() {
-		err := cmd.Wait()
+		err := wait()
 		close(waited)
-		if waitGroup && grace > 0 && (ctx == nil || ctx.Err() == nil) {
-			deadline := time.Now().Add(grace)
-			for pgidAlive(pgid) && time.Now().Before(deadline) {
-				if ctx != nil && ctx.Err() != nil {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if err == nil && pgidAlive(pgid) {
-				err = errors.New("step left descendant processes running past grace period")
-			}
-		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		drainPGID(pgid)
-		ioWG.Wait()
-		if stopCancel != nil {
-			stopCancel()
-		}
+		killPGID(pgid)
+		drainPipes()
+		stopCancel()
 		if err != nil {
 			c.done <- err
 		}
 		close(c.done)
 		close(c.exited)
 	}()
-	return c, nil
+	return c
+}
+
+func startProc(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration, waitGroup bool) (*child, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("empty command")
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	outW, errW, drainPipes, err := openPipes(stdout, stderr)
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, outW, errW
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	startErr := cmd.Start()
+	_ = outW.Close()
+	if errW != outW {
+		_ = errW.Close()
+	}
+	if startErr != nil {
+		drainPipes()
+		return nil, startErr
+	}
+
+	pgid := cmd.Process.Pid
+	return newChild(ctx, pgid, grace, drainPipes, func() error {
+		err := cmd.Wait()
+		if !waitGroup {
+			return err
+		}
+		deadline := time.Now().Add(grace)
+		for pgidAlive(pgid) && ctx.Err() == nil && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err == nil && pgidAlive(pgid) {
+			err = errors.New("step left descendant processes running past grace period")
+		}
+		return err
+	}), nil
 }
 
 func runStep(ctx context.Context, dir string, argv, env []string, out io.Writer, grace time.Duration) error {
 	c, err := startProc(ctx, dir, argv, env, out, out, grace, true)
-	if err != nil {
-		return fmt.Errorf("%s failed: %w", commandLine(argv), err)
-	}
-	err = <-c.Done()
-	if ctx != nil && ctx.Err() != nil {
-		err = ctx.Err()
+	if err == nil {
+		err = <-c.Done()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("%s failed: %w", commandLine(argv), err)
@@ -169,7 +160,8 @@ func commandLine(argv []string) string {
 	return strings.Join(words, " ")
 }
 
-func drainPGID(pgid int) {
+func killPGID(pgid int) {
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	for deadline := time.Now().Add(2 * time.Second); pgidAlive(pgid) && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}

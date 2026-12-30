@@ -149,6 +149,8 @@ type actorState struct {
 	pageFlag             bool
 	app, page            *Service
 	genDir               string
+	zygote               *pyZygote
+	coldPyEnv            string
 }
 
 type Supervisor struct {
@@ -279,6 +281,7 @@ func (s *Supervisor) Close() {
 		<-s.actorDone
 		s.actor.app.drainAndStop(s.ctx.Done(), 0)
 		s.actor.page.drainAndStop(s.ctx.Done(), 0)
+		s.keepZygote("")
 		s.bgWG.Wait()
 	})
 }
@@ -621,6 +624,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	servesPage := wantsPage && nodeEnvDir != "" && fileExistsIn(nodeEnvDir, rec.Serve[0])
 	origPageMeta, origPageEnvDir := s.actor.pageMeta, s.actor.pageEnvDir
 	var nextPage, spawnedPage, newApp *Service
+	defer func() { s.keepZygote(s.actor.pyEnvDir) }()
 	defer func() {
 		if keepGenDir {
 			return
@@ -659,7 +663,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		return spawnedPage, nil
 	}
 	startApp := func(ctx context.Context) (_ *Service, err error) {
-		newApp, err = s.startApp(ctx, genDir, nodeEnvDir, rec.Start, genEnv, &output)
+		newApp, err = s.startApp(ctx, genDir, pyEnvDir, nodeEnvDir, rec.Start, genEnv, &output)
 		return newApp, err
 	}
 
@@ -858,7 +862,7 @@ func (s *Supervisor) allocAddr() (string, error) {
 	}
 }
 
-func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
+func (s *Supervisor) spawnService(ctx context.Context, workDir, pyEnvDir, nodeEnvDir string, argv, env []string, extraUnixSock string, output *outputTail) (*child, string, error) {
 	addr, err := s.allocAddr()
 	if err != nil {
 		return nil, "", err
@@ -869,9 +873,15 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	var startBuf outputTail
 	outCap := newDetachWriter(&startBuf, os.Stdout)
 	errCap := newDetachWriter(&startBuf, os.Stderr)
-	proc, err := startProc(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace, false)
-	if err != nil {
-		return nil, "", err
+	proc := s.forkWorker(ctx, pyEnvDir, workDir, argv, fullEnv, outCap, errCap)
+	if proc == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		proc, err = startProc(s.ctx, workDir, resolveArgv(workDir, nodeEnvDir, argv), fullEnv, outCap, errCap, s.cfg.StopGrace, false)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	readyErr := waitReady(ctx, "tcp", addr, proc.Done())
 	if readyErr == nil && extraUnixSock != "" {
@@ -889,10 +899,10 @@ func (s *Supervisor) spawnService(ctx context.Context, workDir, nodeEnvDir strin
 	return proc, addr, nil
 }
 
-func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, argv, genEnv []string, output *outputTail) (*Service, error) {
+func (s *Supervisor) startApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir string, argv, genEnv []string, output *outputTail) (*Service, error) {
 	// Never expose HOLON_PAGE_SOCKET or HOLON_PAGE_DEV_URL to untrusted user App processes.
 	appEnv := setEnvMap(genEnv, nil, []string{pageSocketEnv, pageBaseEnv, "HOLON_PAGE_DEV_URL"})
-	proc, addr, err := s.spawnService(ctx, genDir, nodeEnvDir, slices.Concat(argv, s.cfg.AppArgs), appEnv, "", output)
+	proc, addr, err := s.spawnService(ctx, genDir, pyEnvDir, nodeEnvDir, slices.Concat(argv, s.cfg.AppArgs), appEnv, "", output)
 	if err != nil {
 		return nil, fmt.Errorf("application: %w", err)
 	}
@@ -913,7 +923,7 @@ func (s *Supervisor) startApp(ctx context.Context, genDir, nodeEnvDir string, ar
 	}
 	svc := &Service{Name: "application", Addr: addr, Proc: proc, Handler: proxy}
 	svc.restart = func(ctx context.Context) (*Service, error) {
-		return s.startApp(ctx, genDir, nodeEnvDir, argv, genEnv, output)
+		return s.startApp(ctx, genDir, pyEnvDir, nodeEnvDir, argv, genEnv, output)
 	}
 	svc.alive.Store(true)
 	return svc, nil

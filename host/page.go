@@ -188,7 +188,7 @@ func (s *Supervisor) startPage(ctx context.Context, workDir, socketPath string, 
 	pageEnv := prependPath(setEnvMap(baseEnv, map[string]string{
 		pageBaseEnv: mount, pageSocketEnv: socketPath,
 	}, nil), filepath.Join(workDir, "node_modules", ".bin"))
-	proc, addr, err := s.spawnService(ctx, workDir, "", argv, pageEnv, socketPath, output)
+	proc, addr, err := s.spawnService(ctx, workDir, "", "", argv, pageEnv, socketPath, output)
 	if err != nil {
 		_ = os.Remove(socketPath)
 		return nil, fmt.Errorf("page server: %w", err)
