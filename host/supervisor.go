@@ -844,16 +844,14 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 		if svc == nil {
 			return
 		}
-		report := func(e error) { fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out) }
+		select {
+		case <-svc.Proc.exited:
+		case <-sibling:
+		}
 		select {
 		case e := <-svc.Proc.Done():
-			report(e)
-		case <-sibling:
-			select {
-			case e := <-svc.Proc.Done():
-				report(e)
-			default:
-			}
+			fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out)
+		default:
 		}
 	}
 	pageDone, appDone := make(chan struct{}), make(chan struct{})
@@ -889,22 +887,17 @@ func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir strin
 func (s *Supervisor) allocAddr() (string, error) {
 	s.addrMu.Lock()
 	defer s.addrMu.Unlock()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	defer ln.Close()
-	addr := ln.Addr().String()
-	if addr == s.lastAddr {
-		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return "", err
 		}
-		defer ln2.Close()
-		addr = ln2.Addr().String()
+		defer ln.Close()
+		if addr := ln.Addr().String(); addr != s.lastAddr {
+			s.lastAddr = addr
+			return addr, nil
+		}
 	}
-	s.lastAddr = addr
-	return addr, nil
 }
 
 func finishStart(ctx context.Context, proc *child, addr, extraUnixSock string, outCap, errCap *detachWriter, startBuf, output *outputTail) (*child, string, error) {
