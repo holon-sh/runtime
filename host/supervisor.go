@@ -827,50 +827,46 @@ func (s *Supervisor) retireAsync(oldApp, oldPage *Service, oldGenDir, oldPyEnv, 
 func (s *Supervisor) startAppAndPage(ctx context.Context, genDir, pyEnvDir string, nEnv nodeEnv, meta treeMeta, rec recipe.Recipe, mount string, baseEnv, genEnv []string, output *outputTail) (nextPage, spawnedPage, newApp *Service, err error) {
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var (
-		pageOut, appOut outputTail
-		firstOut        *outputTail
-		errOnce         sync.Once
-		wg              sync.WaitGroup
-	)
+	var pageOut, appOut outputTail
+	var errOnce sync.Once
+	var wg sync.WaitGroup
 	fail := func(e error, out *outputTail) {
 		if e != nil {
-			errOnce.Do(func() { err, firstOut = e, out })
+			errOnce.Do(func() { err = e; _, _ = io.WriteString(output, out.String()) })
 			cancel()
 		}
 	}
-	watch := func(svc *Service, sibling <-chan struct{}, label string, out *outputTail) {
-		if svc == nil {
-			return
-		}
-		select {
-		case <-svc.Proc.exited:
-		case <-sibling:
-		}
-		select {
-		case e := <-svc.Proc.Done():
-			fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out)
-		default:
-		}
+	// launch starts one of the two and, once it is ready, watches it until the sibling is ready too.
+	launch := func(label string, out *outputTail, ready chan<- struct{}, sibling <-chan struct{}, start func() (*Service, error)) {
+		wg.Go(func() {
+			svc, e := start()
+			fail(e, out)
+			close(ready)
+			if svc == nil {
+				return
+			}
+			select {
+			case <-svc.Proc.exited:
+			case <-sibling:
+			}
+			select {
+			case e := <-svc.Proc.Done():
+				fail(fmt.Errorf("%s: exited before sibling ready: %w", label, cmp.Or(e, errors.New("exited"))), out)
+			default:
+			}
+		})
 	}
-	pageDone, appDone := make(chan struct{}), make(chan struct{})
-	wg.Go(func() {
-		var pErr error
-		nextPage, spawnedPage, pErr = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
-		fail(pErr, &pageOut)
-		close(pageDone)
-		watch(spawnedPage, appDone, "page server", &pageOut)
+	pageReady, appReady := make(chan struct{}), make(chan struct{})
+	launch("page server", &pageOut, pageReady, appReady, func() (_ *Service, e error) {
+		nextPage, spawnedPage, e = s.reconcilePage(startCtx, genDir, nEnv.dir, meta, rec, mount, nEnv.needsLocalInstall, baseEnv, &pageOut)
+		return spawnedPage, e
 	})
-	wg.Go(func() {
-		var aErr error
-		newApp, aErr = s.startApp(startCtx, genDir, pyEnvDir, nEnv.dir, rec.Start, genEnv, &appOut)
-		fail(aErr, &appOut)
-		close(appDone)
-		watch(newApp, pageDone, "application", &appOut)
+	launch("application", &appOut, appReady, pageReady, func() (_ *Service, e error) {
+		newApp, e = s.startApp(startCtx, genDir, pyEnvDir, nEnv.dir, rec.Start, genEnv, &appOut)
+		return newApp, e
 	})
 	wg.Wait()
 	if err != nil {
-		_, _ = io.WriteString(output, firstOut.String())
 		return nextPage, spawnedPage, newApp, err
 	}
 	if err = ctx.Err(); err != nil {
