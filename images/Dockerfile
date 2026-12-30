@@ -19,8 +19,9 @@ ARG TARGETARCH
 ARG SDK_GO_VERSION=v0.0.1-dev.33
 WORKDIR /tmp/warm
 RUN printf 'module warm\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > go.mod \
- && GOMODCACHE=/out/go-cache/mod GOCACHE=/out/go-cache/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
+ && GOMODCACHE=/app/cache/go/pkg/mod GOCACHE=/out/go-cache/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
     go build -mod=mod -trimpath -pkgdir=/out/pkg/linux_$TARGETARCH github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files \
+ && mv /app/cache/go/pkg/mod /out/go-cache/mod \
  && find /out/go-cache/mod/cache/download -type f ! \( -name '*.info' -o -name '*.mod' -o -name '*.ziphash' \) -delete
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS os-base

@@ -222,7 +222,6 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 		}
 	}
 	sweepStartup(filepath.Join(root, "gen"), filepath.Join(root, "envs"), filepath.Join(root, "run"), filepath.Join(root, "tmp"))
-	seedGoCache(root)
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -288,6 +287,7 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 }
 
 func (s *Supervisor) runActor() {
+	seedGoCache(s.root)
 	if s.cfg.CheckpointFile != "" {
 		s.runBootRestore()
 	}
