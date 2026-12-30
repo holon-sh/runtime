@@ -19,18 +19,13 @@ func seedGoCache(root string) {
 
 func seedTree(src, dst string) {
 	dst = filepath.Clean(dst)
-	if !filepath.IsAbs(dst) || !isDir(src) {
-		return
-	}
-	if entries, err := os.ReadDir(dst); err == nil && len(entries) > 0 {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if !filepath.IsAbs(dst) || len(readDir(dst)) > 0 {
 		return
 	}
 	stage := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".seed")
 	_ = os.RemoveAll(stage)
-	if err := os.CopyFS(stage, os.DirFS(src)); err != nil || os.Rename(stage, dst) != nil {
-		_ = os.RemoveAll(stage)
+	if os.CopyFS(stage, os.DirFS(src)) == nil {
+		_ = os.Rename(stage, dst)
 	}
+	_ = os.RemoveAll(stage)
 }

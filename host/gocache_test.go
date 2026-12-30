@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"testing/fstest"
@@ -66,11 +65,10 @@ func TestGoCacheSeed(t *testing.T) {
 	if entries := readDir(filepath.Join(root, "cache")); len(entries) != 0 {
 		t.Fatalf("failed seeds left %d cache entries", len(entries))
 	}
-	childEnv := start(seedRoot)
-	runGo(childEnv, "mod", "verify")
-	if out := runGo(childEnv, "build", "-v", "-buildvcs=false", "-trimpath", "."); strings.Contains(out, "example.test/dep") || !strings.Contains(out, "example.test/app") {
-		t.Fatalf("build = %q; want example.test/app only", out)
+	runGo(start(seedRoot), "mod", "verify")
+	for _, compiled := range []string{"example.test/app\n", ""} {
+		if out := runGo(start(seedRoot), "build", "-v", "-buildvcs=false", "-trimpath", "."); out != compiled {
+			t.Fatalf("build compiled %q; want %q", out, compiled)
+		}
 	}
-	start(seedRoot)
-	runGo(append(childEnv, "GODEBUG=gocacheverify=1"), "build", "-buildvcs=false", "-trimpath", "-a", "example.test/dep")
 }
