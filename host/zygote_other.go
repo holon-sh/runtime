@@ -2,14 +2,15 @@
 
 package host
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
-type pyZygote struct {
-	pyEnv string
-}
+type pyZygote struct{}
 
-func (s *Supervisor) stopZygote() {}
+func (s *Supervisor) keepZygote(string) {}
 
-func (s *Supervisor) spawnApp(ctx context.Context, genDir, _, nodeEnvDir string, argv, appEnv []string, output *outputTail) (*child, string, error) {
-	return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+func (s *Supervisor) forkWorker(context.Context, string, string, []string, []string, io.Writer, io.Writer) *child {
+	return nil
 }

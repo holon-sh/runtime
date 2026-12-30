@@ -3,7 +3,6 @@
 package host
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,13 +13,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-var pythonServe = []string{".venv/bin/python", "-m", "holon.serve"}
+var (
+	pythonServe = []string{".venv/bin/python", "-m", "holon.serve"}
+	// workerVars differ between workers of one zygote. They inherit the rest of its environment.
+	workerVars = []string{"HOST", "PORT", "PWD", "PATH", "PYTHONPATH"}
+)
 
 type pyZygote struct {
 	proc  *child
@@ -28,156 +30,96 @@ type pyZygote struct {
 	sock  string
 }
 
-func (s *Supervisor) stopZygote() {
-	if z := s.actor.zygote; z != nil {
+// keepZygote stops the zygote unless it runs in pyEnv.
+func (s *Supervisor) keepZygote(pyEnv string) {
+	if z := s.actor.zygote; z != nil && z.pyEnv != pyEnv {
 		s.actor.zygote = nil
 		z.proc.Stop()
 		_ = os.Remove(z.sock)
 	}
 }
 
-func (s *Supervisor) spawnApp(ctx context.Context, genDir, pyEnvDir, nodeEnvDir string, argv, appEnv []string, output *outputTail) (*child, string, error) {
-	if pyEnvDir == "" || len(argv) != 4 || !slices.Equal(argv[:3], pythonServe) {
-		s.stopZygote()
-		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
+// startZygote reports whether a zygote now runs in pyEnv, and remembers an SDK that has none.
+func (s *Supervisor) startZygote(ctx context.Context, pyEnv string, env []string) bool {
+	z := &pyZygote{pyEnv: pyEnv, sock: s.dir("run", fmt.Sprintf("zygote-%d.sock", s.stageSeq.Add(1)))}
+	s.actor.zygote = z
+	argv := []string{filepath.Join(pyEnv, "bin", "python"), "-m", "holon.serve", "--zygote", z.sock}
+	var err error
+	z.proc, err = startChild(s.ctx, pyEnv, argv, setEnvMap(env, nil, []string{"PYTHONPATH"}), io.Discard, io.Discard, s.cfg.StopGrace)
+	if err == nil {
+		err = waitReady(ctx, "unix", z.sock, z.proc.Done())
 	}
-	if z := s.actor.zygote; z != nil {
-		stale := z.pyEnv != pyEnvDir
-		if z.proc != nil {
-			select {
-			case <-z.proc.exited:
-				stale = true
-			default:
-			}
-		}
-		if stale {
-			s.stopZygote()
-		}
+	if err == nil {
+		return true
 	}
-	if s.actor.zygote == nil {
-		if err := s.startZygote(ctx, pyEnvDir, appEnv); err != nil {
-			return nil, "", err
-		}
+	s.keepZygote("")
+	if ctx.Err() == nil {
+		s.actor.coldPyEnv = pyEnv
 	}
-	if s.actor.zygote.proc == nil {
-		return s.spawnService(ctx, genDir, nodeEnvDir, argv, appEnv, "", output)
-	}
-	return s.reloadZygote(ctx, genDir, argv[3], appEnv, output)
+	return false
 }
 
-func (s *Supervisor) startZygote(ctx context.Context, pyEnvDir string, appEnv []string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	sock := s.dir("run", fmt.Sprintf("zygote-%d.sock", s.stageSeq.Add(1)))
-	argv := []string{filepath.Join(pyEnvDir, "bin", "python"), "-m", "holon.serve", "--zygote", sock}
-	env := setEnvMap(appEnv, map[string]string{"PWD": pyEnvDir, "TMPDIR": s.dir("tmp"), "HOME": s.dir("home")}, []string{"PYTHONPATH", "HOST", "PORT"})
-	proc, err := startChild(s.ctx, pyEnvDir, argv, env, io.Discard, io.Discard, s.cfg.StopGrace)
-	if err == nil {
-		err = waitReady(ctx, "unix", sock, proc.Done())
-	}
-	if err != nil {
-		proc.Stop()
-		_ = os.Remove(sock)
-		if ctx.Err() != nil {
-			return err
-		}
-		s.actor.zygote = &pyZygote{pyEnv: pyEnvDir}
+// forkWorker starts a holon.serve command from the zygote of pyEnv. It returns nil when the command needs a cold start.
+func (s *Supervisor) forkWorker(ctx context.Context, pyEnv, dir string, argv, env []string, stdout, stderr io.Writer) *child {
+	if pyEnv == "" || pyEnv == s.actor.coldPyEnv || !slices.Equal(argv[:len(argv)-1], pythonServe) {
 		return nil
 	}
-	s.actor.zygote = &pyZygote{proc: proc, pyEnv: pyEnvDir, sock: sock}
-	return nil
-}
-
-func (s *Supervisor) reloadZygote(ctx context.Context, genDir, entry string, appEnv []string, output *outputTail) (*child, string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, "", err
+	s.keepZygote(pyEnv)
+	if s.actor.zygote == nil && !s.startZygote(ctx, pyEnv, env) {
+		return nil
 	}
-	addr, err := s.allocAddr()
+	outW, errW, drainPipes, err := openPipes(stdout, stderr)
 	if err != nil {
-		return nil, "", err
+		return nil
 	}
-	rawConn, err := new(net.Dialer).DialContext(ctx, "unix", s.actor.zygote.sock)
-	if err != nil {
-		s.stopZygote()
-		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("exited before ready: %w", err))
-	}
-	conn := rawConn.(*net.UnixConn)
-	defer conn.Close()
-	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopConn()
-
-	var startBuf outputTail
-	outCap := newDetachWriter(&startBuf, os.Stdout)
-	errCap := newDetachWriter(&startBuf, os.Stderr)
-	outW, errW, drainPipes, err := openPipes(outCap, errCap)
-	if err != nil {
-		return nil, "", err
-	}
-
-	host, port, _ := net.SplitHostPort(addr)
-	workerEnv := map[string]string{"HOST": host, "PORT": port, "PWD": genDir}
-	for _, kv := range appEnv {
-		if k, v, ok := strings.Cut(kv, "="); ok && (k == "PYTHONPATH" || k == "PATH") {
+	workerEnv := map[string]string{}
+	for _, kv := range env {
+		if k, v, _ := strings.Cut(kv, "="); slices.Contains(workerVars, k) {
 			workerEnv[k] = v
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"entry": entry, "cwd": genDir, "env": workerEnv})
-	n, _, err := conn.WriteMsgUnix(payload, unix.UnixRights(int(outW.Fd()), int(errW.Fd())), nil)
+	request, _ := json.Marshal(map[string]any{"entry": argv[len(argv)-1], "cwd": dir, "env": workerEnv})
+	pid, fd, err := s.actor.zygote.fork(ctx, request, outW, errW)
 	_ = outW.Close()
 	_ = errW.Close()
-
-	if err == nil && n < len(payload) {
-		err = io.ErrShortWrite
-	}
-	var pid int
-	if err == nil {
-		_, err = fmt.Fscan(conn, &pid)
-	}
-	if err == nil && pid <= 1 {
-		err = errors.New("invalid pid")
-	}
-	fail := func(err error) (*child, string, error) {
+	if err != nil {
+		s.keepZygote("")
 		drainPipes()
-		_, _ = io.WriteString(output, startBuf.String())
-		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("exited before ready: %w", err))
+		return nil
 	}
-	if err != nil {
-		_ = conn.Close()
-		s.stopZygote()
-		return fail(err)
-	}
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		_ = conn.Close()
-		killPGID(pid)
-		return fail(err)
-	}
-	if _, err := conn.Write([]byte{1}); err != nil {
-		_ = conn.Close()
-		killPGID(pid)
-		_ = unix.Close(fd)
-		s.stopZygote()
-		return fail(err)
-	}
-	stopConn()
-	_ = conn.Close()
-
-	return finishStart(ctx, watchWorker(s.ctx, pid, fd, s.cfg.StopGrace, drainPipes), addr, "", outCap, errCap, &startBuf, output)
-}
-
-func watchWorker(ctx context.Context, pid, fd int, grace time.Duration, drainPipes func()) *child {
-	return newChild(ctx, pid, grace, drainPipes, func() error {
+	return newChild(s.ctx, pid, s.cfg.StopGrace, drainPipes, func() error {
 		defer func() { _ = unix.Close(fd) }()
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		for {
-			switch _, err := unix.Poll(pfd, -1); err {
-			case syscall.EINTR:
-			case syscall.ENOMEM:
-				time.Sleep(10 * time.Millisecond)
-			default:
+			if _, err := unix.Poll(pfd, -1); err == nil {
 				return errors.New("exited")
 			}
+			time.Sleep(10 * time.Millisecond) // EINTR or ENOMEM
 		}
 	})
+}
+
+// fork returns a new worker and a pidfd for it. The worker runs no app code until the last byte tells it that the pidfd
+// is open, and exits if the connection closes first.
+func (z *pyZygote) fork(ctx context.Context, request []byte, stdout, stderr *os.File) (pid, fd int, err error) {
+	rawConn, err := new(net.Dialer).DialContext(ctx, "unix", z.sock)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rawConn.Close()
+	defer context.AfterFunc(ctx, func() { _ = rawConn.Close() })()
+	conn := rawConn.(*net.UnixConn)
+	if _, _, err = conn.WriteMsgUnix(request, unix.UnixRights(int(stdout.Fd()), int(stderr.Fd())), nil); err != nil {
+		return 0, 0, err
+	}
+	if _, err = fmt.Fscan(conn, &pid); err != nil {
+		return 0, 0, err
+	}
+	if fd, err = unix.PidfdOpen(pid, 0); err != nil {
+		return 0, 0, err
+	}
+	if _, err = conn.Write([]byte{1}); err != nil {
+		_ = unix.Close(fd)
+	}
+	return pid, fd, err
 }

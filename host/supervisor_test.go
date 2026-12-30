@@ -1001,7 +1001,7 @@ try:
                 for fd in fds: os.close(fd)
                 continue
             req = json.loads(raw)
-            if (Path(req["cwd"]) / "badpid").exists():
+            if json.loads((Path(req["cwd"]) / "plan.json").read_text()).get("mode") == "badpid":
                 for fd in fds: os.close(fd)
                 conn.sendall(b"999999999\n"); conn.recv(1); continue
             in_handoff = True
@@ -1042,7 +1042,7 @@ finally:
 		Val, CWD  string
 		PID, PPID int
 	}
-	pyArc := func(t *testing.T, lock, pyproj, val string, plan map[string]any, extra ...string) []byte {
+	pyArc := func(t *testing.T, lock, pyproj, val string, plan map[string]any) []byte {
 		t.Helper()
 		if plan == nil {
 			plan = map[string]any{}
@@ -1052,9 +1052,6 @@ finally:
 			"pyproject.toml": {content: pyproj}, "uv.lock": {content: lock},
 			"server.py": {content: "# entry\n"}, "src/helper.py": {content: fmt.Sprintf("VAL = %q\n", val)},
 			"plan.json": {content: string(b)},
-		}
-		for _, k := range extra {
-			files[k] = tarEntry{content: "1"}
 		}
 		arc, _ := makeArchive(t, files, nil)
 		return arc
@@ -1072,9 +1069,9 @@ finally:
 		zLog := filepath.Join(t.TempDir(), "z.log")
 		installPy(t, zLog, "")
 		srv := startSupervisor(t, host.Config{RootDir: shortTempDir(t)})
-		fail422 := func(lock, val string, plan map[string]any, extra ...string) string {
+		fail422 := func(lock, val string, plan map[string]any) string {
 			t.Helper()
-			code, reply := postSync(t, srv.URL, "", pyArc(t, lock, stdProj, val, plan, extra...))
+			code, reply := postSync(t, srv.URL, "", pyArc(t, lock, stdProj, val, plan))
 			if code != http.StatusUnprocessableEntity {
 				t.Fatalf("sync %s = %d %+v, want 422", val, code, reply)
 			}
@@ -1106,7 +1103,6 @@ finally:
 		if cur := getJSON[pyReply](t, srv.URL+"/"); cur.PID != r3.PID {
 			t.Fatalf("v3 disturbed: %+v", cur)
 		}
-		fail422(lock1, "bad", nil, "badpid")
 
 		_ = syscall.Kill(r3.PID, syscall.SIGKILL)
 		waitPIDDead(t, r3.PID)
@@ -1157,6 +1153,23 @@ finally:
 		r7 := mustSync(t, srv.URL, lock2, stdProj, "v7", nil)
 		if z2, _ := lastZ(); r7.PPID != z2 || z2 == z1 {
 			t.Fatalf("expected new zygote for lock2: r7=%+v z1=%d z2=%d", r7, z1, z2)
+		}
+
+		// A zygote that breaks the handshake or has died costs a cold start, not the reload.
+		for _, plan := range []map[string]any{{"mode": "badpid"}, nil} {
+			broken, _ := lastZ()
+			if plan == nil {
+				_ = syscall.Kill(broken, syscall.SIGKILL)
+				waitPIDDead(t, broken)
+			}
+			if cold := mustSync(t, srv.URL, lock2, stdProj, "cold", plan); cold.Val != "cold" || cold.PPID != os.Getpid() {
+				t.Fatalf("expected a cold start after losing zygote %d, got %+v", broken, cold)
+			}
+			waitPIDDead(t, broken)
+			warm := mustSync(t, srv.URL, lock2, stdProj, "warm", nil)
+			if z, _ := lastZ(); warm.Val != "warm" || warm.PPID != z || z == broken {
+				t.Fatalf("expected a new zygote after losing %d, got %+v from %d", broken, warm, z)
+			}
 		}
 	})
 
