@@ -91,11 +91,16 @@ func startSupervisor(t *testing.T, cfg host.Config) *httptest.Server {
 
 func postSync(t *testing.T, baseURL, query string, body []byte) (int, runtimecontract.SyncReply) {
 	t.Helper()
+	return postSyncReader(t, baseURL, query, bytes.NewReader(body))
+}
+
+func postSyncReader(t *testing.T, baseURL, query string, body io.Reader) (int, runtimecontract.SyncReply) {
+	t.Helper()
 	u := baseURL + runtimecontract.SyncPath
 	if query != "" {
 		u += "?" + query
 	}
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, u, body)
 	req.Header.Set(protocol.HeaderContentType, runtimecontract.SourceMediaType)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -810,8 +815,7 @@ func TestSecurityValidation(t *testing.T) {
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
 		{"root whiteout", map[string]tarEntry{".wh.secret": {content: "x"}}},
-		{"nested whiteout", map[string]tarEntry{"dir/.wh.deleted": {content: "x"}}},
-		{"opaque whiteout", map[string]tarEntry{"dir/.wh..wh..opq": {content: ""}}},
+		{"nested whiteout", map[string]tarEntry{"dir/.wh..wh..opq": {content: ""}}},
 	} {
 		arc, _ := makeArchive(t, tc.files, nil)
 		if code, _ := postSync(t, srv.URL, "", arc); code != http.StatusBadRequest {
@@ -819,68 +823,38 @@ func TestSecurityValidation(t *testing.T) {
 		}
 	}
 
+	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	defer func() { _ = enc.Close() }()
+	var metaHdr, okTar bytes.Buffer
+	_ = tar.NewWriter(&metaHdr).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * 4 << 20})
+	tw := tar.NewWriter(&okTar)
+	_ = tw.WriteHeader(&tar.Header{Name: "foo.wh.bar", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
+	_, _ = tw.Write([]byte("ok"))
+	_ = tw.Close()
+
 	zeros := make([]byte, 4<<20)
-	makeRawZstd := func(write func(w io.Writer)) []byte {
-		var buf bytes.Buffer
-		enc, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(enc)
-		if err := enc.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Bytes()
-	}
-	// 65 concatenated 4 MiB zero frames = 260 MiB decompressed (~11 KiB compressed).
-	zeroBomb := bytes.Repeat(makeRawZstd(func(w io.Writer) { _, _ = w.Write(zeros) }), 65)
+	zeroBomb := bytes.Repeat(enc.EncodeAll(zeros, nil), 65)
 	for _, tc := range []struct {
 		name, wantErr string
-		body          []byte
+		body          io.Reader
 	}{
-		{
-			name:    "non-regular metadata bomb",
-			wantErr: "archive exceeds 256 MiB limit",
-			body: append(makeRawZstd(func(w io.Writer) {
-				_ = tar.NewWriter(w).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * int64(len(zeros))})
-			}), zeroBomb...),
-		},
-		{
-			name:    "trailing zstd bomb after tar EOF",
-			wantErr: "archive exceeds 256 MiB limit",
-			body: append(makeRawZstd(func(w io.Writer) {
-				tw := tar.NewWriter(w)
-				_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
-				_, _ = tw.Write([]byte("ok"))
-				_ = tw.Close()
-			}), zeroBomb...),
-		},
-		{
-			name:    "oversized zstd window",
-			wantErr: "window size exceeded",
-			// RFC 8878 §3.1.1.1.2: 128 MiB window descriptor (0x88) + empty last raw block.
-			body: []byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00},
-		},
+		{"metadata bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(metaHdr.Bytes(), nil), zeroBomb...))},
+		{"trailing zstd bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(okTar.Bytes(), nil), zeroBomb...))},
+		// RFC 8878 §3.1.1.1.2: 128 MiB window descriptor (0x88) + empty last raw block.
+		{"oversized zstd window", "window size exceeded", bytes.NewReader([]byte{0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00})},
+		// RFC 8878 §3.1.2: 257 MiB + 1 byte skippable frame exceeds compressed byte cap.
+		{"oversized compressed frame", "archive exceeds 256 MiB limit", io.MultiReader(bytes.NewReader([]byte{0x50, 0x2A, 0x4D, 0x18, 0xf9, 0xff, 0x0f, 0x10}), io.LimitReader(zeroReader{}, 257<<20-7))},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if code, reply := postSync(t, srv.URL, "", tc.body); code != http.StatusBadRequest || !strings.Contains(reply.Error, tc.wantErr) {
-				t.Fatalf("%s -> %d %+v, want 400 containing %q", tc.name, code, reply, tc.wantErr)
-			}
-		})
+		if code, reply := postSyncReader(t, srv.URL, "", tc.body); code != http.StatusBadRequest || !strings.Contains(reply.Error, tc.wantErr) {
+			t.Fatalf("%s -> %d %+v, want 400 containing %q", tc.name, code, reply, tc.wantErr)
+		}
 	}
 
-	// Valid archive with mid-name ".wh." and trailing POSIX tar padding still computes exact digest after errors.
-	validPadded := makeRawZstd(func(w io.Writer) {
-		tw := tar.NewWriter(w)
-		_ = tw.WriteHeader(&tar.Header{Name: "foo.wh.bar", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
-		_, _ = tw.Write([]byte("ok"))
-		_ = tw.Close()
-		_, _ = w.Write(zeros[:10<<10])
-	})
-	wantSum := sha256.Sum256(validPadded)
-	wantDigest := "sha256:" + hex.EncodeToString(wantSum[:])
-	if code, reply := postSync(t, srv.URL, "", validPadded); code != http.StatusUnprocessableEntity || reply.Digest != wantDigest {
-		t.Fatalf("valid padded archive -> %d %+v, want 422 with digest %s", code, reply, wantDigest)
+	// Valid archive with mid-name ".wh." and trailing tar padding still computes exact digest after pooled decoder errors.
+	validPadded := enc.EncodeAll(append(okTar.Bytes(), zeros[:10<<10]...), nil)
+	sum := sha256.Sum256(validPadded)
+	if code, reply := postSync(t, srv.URL, "", validPadded); code != http.StatusUnprocessableEntity || reply.Digest != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Fatalf("valid padded archive -> %d %+v, want 422 with digest %x", code, reply, sum)
 	}
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+runtimecontract.SyncPath, strings.NewReader("x"))
@@ -891,6 +865,10 @@ func TestSecurityValidation(t *testing.T) {
 		t.Fatalf("wrong Content-Type -> %d, want 415", resp.StatusCode)
 	}
 }
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 func mustRead(p string) string { b, _ := os.ReadFile(p); return string(b) }
 

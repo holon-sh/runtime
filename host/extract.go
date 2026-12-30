@@ -33,6 +33,22 @@ var errArchiveTooLarge = fmt.Errorf("archive exceeds %d MiB limit", maxArchiveBy
 
 type writerOnly struct{ io.Writer }
 
+type limitReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.left < 0 {
+		return 0, errArchiveTooLarge
+	}
+	n, err := l.r.Read(p[:min(int64(len(p)), l.left+1)])
+	if l.left -= int64(n); l.left < 0 {
+		return n - 1, errArchiveTooLarge
+	}
+	return n, err
+}
+
 var (
 	syncTempSeq     atomic.Uint64
 	copyBufPool     = sync.Pool{New: func() any { return new([32 << 10]byte) }}
@@ -70,7 +86,7 @@ func mkdirParent(root *os.Root, rel string) error {
 // extractTarZstd streams a flat tar+zstd archive into dst via os.OpenRoot,
 // normalizing permissions, parsing .holon/plan.json, verifying symlink confinement
 // via root.Stat, and computing per-file and archive SHA-256 digests.
-func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
+func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return treeMeta{}, err
 	}
@@ -81,11 +97,10 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	defer func() { _ = root.Close() }()
 
 	archiveHash := sha256.New()
-	compressed := &io.LimitedReader{R: r, N: maxCompressedBytes + 1}
+	compressed := &limitReader{r: r, left: maxCompressedBytes}
 	tee := io.TeeReader(compressed, archiveHash)
-	var dec *zstd.Decoder
-	if pooled := zstdDecoderPool.Get(); pooled != nil {
-		dec = pooled.(*zstd.Decoder)
+	dec, ok := zstdDecoderPool.Get().(*zstd.Decoder)
+	if ok {
 		err = dec.Reset(tee)
 	} else {
 		// Cap zstd window and frame memory (RFC 8878 §3.1.1.1.2 requires >= 8 MiB).
@@ -111,30 +126,31 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 	fh := sha256.New()
 	var sum [sha256.Size]byte
 
-	meta := treeMeta{Entries: make(map[string]treeEntry)}
+	meta = treeMeta{Entries: make(map[string]treeEntry)}
 	var syms []string
 	var totalBytes int64
-	unpacked := &io.LimitedReader{R: dec, N: maxArchiveBytes + 1}
+	unpacked := &limitReader{r: dec, left: maxArchiveBytes}
+	defer func() {
+		if compressed.left < 0 || unpacked.left < 0 {
+			meta, err = treeMeta{}, errArchiveTooLarge
+		}
+	}()
 	tr := tar.NewReader(unpacked)
 	fileReader := io.TeeReader(tr, fh)
 
 	for {
 		hdr, err := tr.Next()
-		if unpacked.N == 0 || compressed.N == 0 {
-			return treeMeta{}, errArchiveTooLarge
-		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return treeMeta{}, fmt.Errorf("read tar: %w", err)
 		}
-		clean := path.Clean(strings.TrimSuffix(hdr.Name, "/"))
-		if clean == "." || clean == "" {
+		clean := path.Clean(hdr.Name)
+		if clean == "." {
 			continue
 		}
-		if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") ||
-			strings.HasPrefix(clean, ".wh.") || strings.Contains(clean, "/.wh.") || hasBadByte(clean) {
+		if !fs.ValidPath(clean) || strings.HasPrefix(clean, ".wh.") || strings.Contains(clean, "/.wh.") || hasBadByte(clean) {
 			return treeMeta{}, fmt.Errorf("invalid path %q", clean)
 		}
 		if clean == runtimecontract.SourcePlanPath {
@@ -142,9 +158,6 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 				return treeMeta{}, errors.New("plan entry must be a regular file")
 			}
 			data, err := io.ReadAll(io.LimitReader(tr, maxPlanBytes+1))
-			if unpacked.N == 0 || compressed.N == 0 {
-				return treeMeta{}, errArchiveTooLarge
-			}
 			if err != nil || len(data) > maxPlanBytes {
 				return treeMeta{}, errors.New("invalid plan entry")
 			}
@@ -168,21 +181,21 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 			return treeMeta{}, fmt.Errorf("duplicate path %q", clean)
 		}
 
-		perm := fs.FileMode(0o644)
-		if hdr.Typeflag == tar.TypeDir || fs.FileMode(hdr.Mode)&0o111 != 0 {
-			perm = 0o755
-		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := root.MkdirAll(clean, perm); err != nil {
+			if err := root.MkdirAll(clean, 0o755); err != nil {
 				return treeMeta{}, err
 			}
-			meta.Entries[clean] = treeEntry{kind: kindDir, mode: perm}
+			meta.Entries[clean] = treeEntry{kind: kindDir, mode: 0o755}
 		case tar.TypeReg:
-			if hdr.Size < 0 || hdr.Size > maxArchiveBytes-totalBytes {
+			if hdr.Size > maxArchiveBytes-totalBytes {
 				return treeMeta{}, errArchiveTooLarge
 			}
 			totalBytes += hdr.Size
+			perm := fs.FileMode(0o644)
+			if hdr.Mode&0o111 != 0 {
+				perm = 0o755
+			}
 			if err := mkdirParent(root, clean); err != nil {
 				return treeMeta{}, err
 			}
@@ -191,16 +204,9 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 				return treeMeta{}, err
 			}
 			fh.Reset()
-			n, cErr := io.CopyBuffer(writerOnly{f}, fileReader, buf[:])
-			closeErr := errors.Join(f.Chmod(perm), f.Close())
-			if unpacked.N == 0 || compressed.N == 0 {
-				return treeMeta{}, errArchiveTooLarge
-			}
-			if err := errors.Join(cErr, closeErr); err != nil {
+			_, cErr := io.CopyBuffer(writerOnly{f}, fileReader, buf[:])
+			if err := errors.Join(cErr, f.Chmod(perm), f.Close()); err != nil {
 				return treeMeta{}, err
-			}
-			if n != hdr.Size {
-				return treeMeta{}, fmt.Errorf("short read for %q", clean)
 			}
 			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
@@ -214,19 +220,8 @@ func extractTarZstd(r io.Reader, dst string) (treeMeta, error) {
 		}
 	}
 
-	_, drainErr := io.CopyBuffer(io.Discard, unpacked, buf[:])
-	if unpacked.N == 0 || compressed.N == 0 {
-		return treeMeta{}, errArchiveTooLarge
-	}
-	if drainErr != nil {
-		return treeMeta{}, fmt.Errorf("read zstd: %w", drainErr)
-	}
-	_, drainErr = io.CopyBuffer(io.Discard, tee, buf[:])
-	if compressed.N == 0 {
-		return treeMeta{}, errArchiveTooLarge
-	}
-	if drainErr != nil {
-		return treeMeta{}, drainErr
+	if _, err := io.Copy(io.Discard, unpacked); err != nil {
+		return treeMeta{}, fmt.Errorf("read zstd: %w", err)
 	}
 	for _, rel := range syms {
 		if err := mkdirParent(root, rel); err != nil {
