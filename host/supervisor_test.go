@@ -104,9 +104,9 @@ func postSync(t *testing.T, baseURL, query string, body []byte) (int, runtimecon
 	if err != nil {
 		t.Fatalf("POST sync: %v", err)
 	}
-	defer resp.Body.Close()
 	var reply runtimecontract.SyncReply
 	_ = json.NewDecoder(resp.Body).Decode(&reply)
+	_ = resp.Body.Close()
 	return resp.StatusCode, reply
 }
 
@@ -199,9 +199,10 @@ func getJSON[T any](t *testing.T, url string) T {
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s: err=%v resp=%v", url, err, resp)
 	}
-	defer resp.Body.Close()
 	var out T
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if err != nil {
 		t.Fatalf("decode %s: %v", url, err)
 	}
 	return out
@@ -647,8 +648,8 @@ func (a restartingApp) get(path string) string {
 	if err != nil {
 		return err.Error()
 	}
-	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	return fmt.Sprintf("%d %q %s", resp.StatusCode, resp.Header.Get("Retry-After"), bytes.TrimSpace(body))
 }
 
@@ -1228,7 +1229,7 @@ func mustGETText(t *testing.T, u string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Body.Close()
 	b, _ := io.ReadAll(r.Body)
+	_ = r.Body.Close()
 	return string(b)
 }

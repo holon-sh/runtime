@@ -45,7 +45,7 @@ func (s *Supervisor) startZygote(ctx context.Context, pyEnv string, env []string
 	s.actor.zygote = z
 	argv := []string{filepath.Join(pyEnv, "bin", "python"), "-m", "holon.serve", "--zygote", z.sock}
 	var err error
-	z.proc, err = startChild(s.ctx, pyEnv, argv, setEnvMap(env, nil, []string{"PYTHONPATH"}), io.Discard, io.Discard, s.cfg.StopGrace)
+	z.proc, err = startProc(s.ctx, pyEnv, argv, setEnvMap(env, nil, []string{"PYTHONPATH"}), io.Discard, io.Discard, s.cfg.StopGrace, false)
 	if err == nil {
 		err = waitReady(ctx, "unix", z.sock, z.proc.Done())
 	}

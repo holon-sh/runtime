@@ -35,10 +35,6 @@ func (c *child) Stop() {
 	}
 }
 
-func startChild(ctx context.Context, dir string, argv, env []string, stdout, stderr io.Writer, grace time.Duration) (*child, error) {
-	return startProc(ctx, dir, argv, env, stdout, stderr, grace, false)
-}
-
 func openPipes(stdout, stderr io.Writer) (outW, errW *os.File, wait func(), err error) {
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -58,7 +54,7 @@ func openPipes(stdout, stderr io.Writer) (outW, errW *os.File, wait func(), err 
 	var ioWG sync.WaitGroup
 	pump := func(r *os.File, w io.Writer) {
 		ioWG.Go(func() {
-			defer r.Close()
+			defer func() { _ = r.Close() }()
 			_, _ = io.Copy(w, r)
 		})
 	}
