@@ -75,6 +75,7 @@ type treeEntry struct {
 type treeMeta struct {
 	Digest    string
 	Entries   map[string]treeEntry
+	Entry     string
 	Generated map[string]bool
 }
 
@@ -259,6 +260,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			if err := json.Unmarshal(data, &plan); err != nil {
 				return treeMeta{}, fmt.Errorf("parse plan: %w", err)
 			}
+			meta.Entry = plan.Entry
 			if len(plan.Generated) > 0 && meta.Generated == nil {
 				meta.Generated = make(map[string]bool, len(plan.Generated))
 			}
@@ -475,7 +477,7 @@ func nonPageDigest(meta treeMeta, pageInputs []string) string {
 	sum := hashEntries(meta, "", func(rel string) bool {
 		return !slices.ContainsFunc(pageInputs, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") })
 	})
-	return hex.EncodeToString(sum[:])
+	return meta.Entry + hex.EncodeToString(sum[:])
 }
 
 type userFS struct {

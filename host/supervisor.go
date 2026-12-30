@@ -501,7 +501,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest}}
 	}
 
-	rec, err := recipe.Read(userFS{FS: os.DirFS(stagedDir), generated: meta.Generated}, recipe.Development)
+	rec, err := recipe.Read(userFS{FS: os.DirFS(stagedDir), generated: meta.Generated}, meta.Entry, recipe.Development)
 	if err != nil {
 		return stepFailure(meta.Digest, err, "")
 	}
