@@ -819,6 +819,7 @@ func TestSecurityValidation(t *testing.T) {
 		{"escaping symlink", map[string]tarEntry{"escape": {symlink: "../../etc/passwd"}}},
 		{"dangling escaping symlink", map[string]tarEntry{"escape": {symlink: "missing/../../etc/passwd"}}},
 		{"chained dangling escaping symlink", map[string]tarEntry{"a/b": {symlink: ".."}, "c": {symlink: "a/b"}, "d": {symlink: "c/missing/../../etc/passwd"}}},
+		{"dangling symlink hop overflow", map[string]tarEntry{"s0": {symlink: "missing/.."}, "s1": {symlink: "s0/s0"}, "s2": {symlink: "s1/s1"}, "s3": {symlink: "s2/s2"}, "s4": {symlink: "s3/s3"}, "s5": {symlink: "s4/s4"}}},
 		{"symlink through directory alias", map[string]tarEntry{"loop": {symlink: "."}, "loop/evil": {symlink: "other"}}},
 		{"symlink cycle", map[string]tarEntry{"a": {symlink: "b"}, "b": {symlink: "a"}}},
 		{"reserved .gen", map[string]tarEntry{".gen/evil": {content: "x"}}},
@@ -835,20 +836,31 @@ func TestSecurityValidation(t *testing.T) {
 	defer func() { _ = enc.Close() }()
 	var metaHdr, okTar bytes.Buffer
 	_ = tar.NewWriter(&metaHdr).WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 65 * 4 << 20})
-	writeTar(t, &okTar, map[string]tarEntry{
+	okFiles := map[string]tarEntry{
 		"foo.wh.bar": {content: "ok"},
 		"x/y/z":      {content: "ok"},
 		"deep":       {symlink: "x/y"},
 		"link":       {symlink: "deep/../../foo.wh.bar"},
 		"dangling":   {symlink: "deep/../../missing"},
-	}, nil)
+		"chain0":     {symlink: "foo.wh.bar"},
+	}
+	for i := 1; i <= 7; i++ {
+		okFiles[fmt.Sprintf("chain%d", i)] = tarEntry{symlink: fmt.Sprintf("chain%d", i-1)}
+	}
+	deepTarget := strings.Repeat("a/", 450) + "x"
+	for i := range 256 {
+		okFiles[fmt.Sprintf("leaf%d", i)] = tarEntry{symlink: deepTarget}
+	}
+	writeTar(t, &okTar, okFiles, nil)
 
+	bigLinkArc, _ := makeArchive(t, map[string]tarEntry{"big": {symlink: strings.Repeat("a", 4096)}}, nil)
 	zeros := make([]byte, 4<<20)
 	zeroBomb := bytes.Repeat(enc.EncodeAll(zeros, nil), 65)
 	for _, tc := range []struct {
 		name, wantErr string
 		body          io.Reader
 	}{
+		{"oversized symlink target", "disallowed symlink target", bytes.NewReader(bigLinkArc)},
 		{"metadata bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(metaHdr.Bytes(), nil), zeroBomb...))},
 		{"trailing zstd bomb", "archive exceeds 256 MiB limit", bytes.NewReader(append(enc.EncodeAll(okTar.Bytes(), nil), zeroBomb...))},
 		// RFC 8878 §3.1.1.1.2: 128 MiB window descriptor (0x88) + empty last raw block.
