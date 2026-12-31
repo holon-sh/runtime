@@ -108,8 +108,7 @@ ENV HOLON_ROOT=/app \
     npm_config_update_notifier=false \
     PATH=/opt/holon/py/3.14:/opt/holon/py/3.13:/opt/holon/py/3.15:/usr/local/bin:/usr/bin:/bin
 RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp \
-    ln -s /holon-mcp-runtime /holon-runtime \
- && node --version \
+    node --version \
  && case "$(node -p 'require("node:module").getCompileCacheDir()')" in /app/.cache/node-compile-cache/*) ;; *) exit 1 ;; esac \
  && npm --version \
  && pnpm --version \
@@ -125,7 +124,6 @@ RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache -
  && test -d /app/tmp \
  && test -d /app/cache \
  && test -x /holon-mcp-runtime \
- && test -x /holon-runtime \
  && ! command -v yarn \
  && ! command -v yarnpkg \
  && ! command -v corepack \
@@ -156,8 +154,7 @@ ENV HOLON_ROOT=/app \
     npm_config_update_notifier=false \
     PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache --mount=type=tmpfs,target=/app/tmp --mount=from=warm-go,source=/tmp/warm,target=/mnt \
-    ln -s /holon-mcp-runtime /holon-runtime \
- && cp -r "$HOLON_GO_SEED" /app/tmp/seed \
+    cp -r "$HOLON_GO_SEED" /app/tmp/seed \
  && test "$(GOMODCACHE=/app/tmp/seed/mod GOCACHE=/app/tmp/seed/build GOPROXY=off go list -C /mnt -deps -trimpath -f '{{.Stale}}' github.com/holon-sh/sdk-go github.com/holon-sh/sdk-go/files | sort -u)" = false \
  && test "$(GOARCH=amd64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
  && test "$(GOARCH=arm64 go list -trimpath -f '{{.Stale}}' std | sort -u)" = false \
@@ -169,7 +166,6 @@ RUN --mount=type=tmpfs,target=/app/cache --mount=type=tmpfs,target=/app/.cache -
  && test -d /app/tmp \
  && test -d /app/cache \
  && test -x /holon-mcp-runtime \
- && test -x /holon-runtime \
  && ! command -v python3 \
  && ! test -d /opt/python \
  && ! command -v yarn \
