@@ -145,7 +145,6 @@ type actorState struct {
 	pageEnvDir           string
 	nonPageDigest, mount string
 	pyEnvDir, nodeEnvDir string
-	nodeNeedsLocal       bool
 	pageFlag             bool
 	app, page            *Service
 	genDir               string
@@ -539,7 +538,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		s.actor.mount == flags.mount && !flags.hook &&
 		s.actor.pageMeta != nil && s.actor.pageEnvDir == s.actor.nodeEnvDir &&
 		s.actor.nodeEnvDir == nodeEnvDir && s.actor.nonPageDigest == npDigest {
-		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec, flags.mount, s.actor.nodeNeedsLocal, baseEnv, &output)
+		nextPage, spawned, err := s.reconcilePage(stepCtx, stagedDir, s.actor.nodeEnvDir, meta, rec, flags.mount, nil, baseEnv, &output)
 		if err != nil {
 			return stepFailure(meta.Digest, err, output.String())
 		}
@@ -570,15 +569,19 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}()
 
-	var nodeNeedsLocal bool
 	if len(pyInstall) > 0 {
 		if err := ensurePython(stepCtx, pyEnvDir, stagedDir, meta, pyInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
 			return stepFailure(meta.Digest, fmt.Errorf("python install: %w", err), output.String())
 		}
 	}
+	var workspaceInstall []string
 	if len(nodeInstall) > 0 {
-		if nodeNeedsLocal, err = ensureNode(stepCtx, nodeEnvDir, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
+		needsLocal, err := ensureNode(stepCtx, nodeEnvDir, stagedDir, meta, nodeInstall, baseEnv, &output, s.cfg.StepGrace)
+		if err != nil {
 			return stepFailure(meta.Digest, fmt.Errorf("node install: %w", err), output.String())
+		}
+		if needsLocal {
+			workspaceInstall = append(nodeInstall, "--offline")
 		}
 	}
 
@@ -609,8 +612,8 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}
 	if nodeEnvDir != "" {
-		if nodeNeedsLocal {
-			if err := installNodeOffline(stepCtx, genDir, rec.NodeManager, rec.NodeLocked, baseEnv, &output, s.cfg.StepGrace); err != nil {
+		if workspaceInstall != nil {
+			if err := runStep(stepCtx, genDir, workspaceInstall, baseEnv, &output, s.cfg.StepGrace); err != nil {
 				return stepFailure(meta.Digest, fmt.Errorf("offline node workspace install: %w", err), output.String())
 			}
 			genEnv = prependPath(genEnv, filepath.Join(genDir, "node_modules", ".bin"))
@@ -651,7 +654,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 		}
 	}()
 	startPage := func(ctx context.Context) (_ *Service, err error) {
-		if nextPage, spawnedPage, err = s.reconcilePage(ctx, genDir, nodeEnvDir, meta, rec, flags.mount, nodeNeedsLocal, baseEnv, &output); err != nil {
+		if nextPage, spawnedPage, err = s.reconcilePage(ctx, genDir, nodeEnvDir, meta, rec, flags.mount, workspaceInstall, baseEnv, &output); err != nil {
 			return nil, err
 		}
 		if err := syncDistMCP(nodeEnvDir, genDir); err != nil {
@@ -705,7 +708,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 
 	s.actor.meta, s.actor.nonPageDigest = meta, npDigest
 	s.actor.pageFlag, s.actor.mount = flags.page, flags.mount
-	s.actor.pyEnvDir, s.actor.nodeEnvDir, s.actor.nodeNeedsLocal = pyEnvDir, nodeEnvDir, nodeNeedsLocal
+	s.actor.pyEnvDir, s.actor.nodeEnvDir = pyEnvDir, nodeEnvDir
 	if !servesPage {
 		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
 	}
@@ -772,7 +775,7 @@ func (s *Supervisor) releaseAndPruneEnvs(dirs ...string) {
 	}
 }
 
-func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, meta treeMeta, rec recipe.Recipe, mount string, needsLocal bool, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
+func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, meta treeMeta, rec recipe.Recipe, mount string, workspaceInstall, baseEnv []string, output *outputTail) (active, spawned *Service, err error) {
 	prev := s.actor.pageMeta
 	if s.actor.pageEnvDir != pageDir {
 		prev = nil
@@ -782,8 +785,8 @@ func (s *Supervisor) reconcilePage(ctx context.Context, srcDir, pageDir string, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("sync page dir: %w", err)
 	}
-	if needsLocal && prev == nil {
-		if err := installNodeOffline(ctx, pageDir, rec.NodeManager, rec.NodeLocked, baseEnv, output, s.cfg.StepGrace); err != nil {
+	if workspaceInstall != nil && prev == nil {
+		if err := runStep(ctx, pageDir, workspaceInstall, baseEnv, output, s.cfg.StepGrace); err != nil {
 			return nil, nil, fmt.Errorf("offline page workspace install: %w", err)
 		}
 	}
