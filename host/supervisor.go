@@ -45,10 +45,9 @@ const (
 )
 
 type Config struct {
-	RootDir, ListenAddr, CheckpointFile string
-	AppArgs                             []string
-	HTTPTransport                       http.RoundTripper
-	StepGrace, StopGrace                time.Duration
+	RootDir, CheckpointFile string
+	AppArgs                 []string
+	StepGrace, StopGrace    time.Duration
 	// RestartDelay is the wait before the second restart in a row. Each further one doubles it.
 	// RestartReset is how long a restarted app must run before the next exit counts as the first.
 	RestartDelay, RestartReset time.Duration
@@ -147,7 +146,6 @@ type actorState struct {
 
 type Supervisor struct {
 	cfg           Config
-	root          string
 	httpTransport http.RoundTripper
 
 	ctx           context.Context
@@ -171,7 +169,7 @@ type Supervisor struct {
 }
 
 func (s *Supervisor) dir(parts ...string) string {
-	return filepath.Join(append([]string{s.root}, parts...)...)
+	return filepath.Join(append([]string{s.cfg.RootDir}, parts...)...)
 }
 
 func Run(ctx context.Context) error {
@@ -184,7 +182,7 @@ func Run(ctx context.Context) error {
 	}
 	defer sup.Close()
 
-	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", sup.cfg.ListenAddr)
+	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", ":"+cmp.Or(os.Getenv("PORT"), "3000"))
 	if err != nil {
 		return err
 	}
@@ -214,15 +212,11 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	if !filepath.IsAbs(root) {
 		return nil, fmt.Errorf("host: root dir must be absolute (got %q)", root)
 	}
-	cfg.RootDir, cfg.ListenAddr = root, cmp.Or(cfg.ListenAddr, ":"+cmp.Or(os.Getenv("PORT"), "3000"))
+	cfg.RootDir = root
 	cfg.StepGrace, cfg.StopGrace = cmp.Or(cfg.StepGrace, defaultStepGrace), cmp.Or(cfg.StopGrace, defaultStopGrace)
 	cfg.RestartDelay, cfg.RestartReset = cmp.Or(cfg.RestartDelay, defaultRestartDelay), cmp.Or(cfg.RestartReset, defaultRestartReset)
-	transport := cfg.HTTPTransport
-	if transport == nil {
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil
-		transport = t
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	for _, sub := range []string{"envs", "gen", "cache", ".cache", "run", "tmp", "home"} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("host: mkdir %s: %w", sub, err)
@@ -232,7 +226,7 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
-		cfg: cfg, root: root, httpTransport: transport,
+		cfg: cfg, httpTransport: transport,
 		ctx: ctx, cancel: cancel, requests: make(chan *syncRequest), envRefs: make(map[string]int), actorDone: make(chan struct{}),
 		actorBusy: cfg.CheckpointFile != "",
 	}
@@ -293,7 +287,7 @@ func (s *Supervisor) updateSnapshot(mutate func(next *RouterSnapshot) bool) {
 // runActor applies syncs one at a time. Between them it restarts an app that exits, at once and then after doubling
 // delays. After restartLimit restarts in a row it waits for the next sync.
 func (s *Supervisor) runActor() {
-	seedGoCache(s.root)
+	seedGoCache(s.cfg.RootDir)
 	if s.cfg.CheckpointFile != "" {
 		s.runBootRestore()
 	}
@@ -461,7 +455,7 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	req := &syncRequest{
 		ctx: r.Context(), stagedDir: stagedDir, meta: meta, done: make(chan syncOutcome, 1),
-		flags: syncFlags{page: q.Get("page") == "1" || q.Get("page") == "true", mount: q.Get("mount"), hook: q.Get("hook") == "1" || q.Get("hook") == "true"},
+		flags: syncFlags{page: q.Get("page") == "1", mount: q.Get("mount"), hook: q.Get("hook") == "1"},
 	}
 	select {
 	case s.requests <- req:
@@ -927,7 +921,7 @@ func (s *Supervisor) startServiceWatcher(svc *Service) {
 
 func (s *Supervisor) baseEnv() []string {
 	npmCache, pnpmStore := s.dir("cache", "npm"), s.dir("cache", "pnpm")
-	goMod, goBuild := goCacheDirs(s.root)
+	goMod, goBuild := goCacheDirs(s.cfg.RootDir)
 	overrides := map[string]string{
 		"TMPDIR": s.dir("tmp"), "HOME": s.dir("home"),
 		"UV_CACHE_DIR": s.dir("cache", "uv"), "GOMODCACHE": goMod, "GOCACHE": goBuild,
