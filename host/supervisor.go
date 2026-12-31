@@ -745,14 +745,18 @@ func (s *Supervisor) check(ctx context.Context, reply *runtimecontract.SyncReply
 		if ctx.Err() != nil {
 			return
 		}
-		s.actor.checked = runtimecontract.SyncReply{Digest: s.actor.meta.Digest}
-		if err != nil {
-			s.actor.checked.Error, s.actor.checked.Output = fmt.Sprintf("type check: %v", err), output.String()
+		checked := runtimecontract.SyncReply{Digest: s.actor.meta.Digest}
+		if _, refused := errors.AsType[appcheck.Refusal](err); refused {
+			checked.Error, checked.Output = fmt.Sprintf("runs, but holon deploy would refuse it: type check: %v", err), output.String()
+		} else if err != nil {
+			reply.Error = fmt.Sprintf("runs, but could not be checked: %v", err)
+			reply.Output += output.String()
+			return
 		}
+		s.actor.checked = checked
 	}
-	if s.actor.checked.Error != "" {
-		*reply = s.actor.checked
-	}
+	reply.Error = s.actor.checked.Error
+	reply.Output += s.actor.checked.Output
 }
 
 func (s *Supervisor) retainEnvs(dirs ...string) {

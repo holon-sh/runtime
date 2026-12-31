@@ -547,7 +547,7 @@ func main() {
 		return reply
 	}
 	refused := send("v1", "int")
-	if refused.Error != "type check: go vet found errors" || !strings.Contains(refused.Output, "server_test.go:3:") {
+	if refused.Error != "runs, but holon deploy would refuse it: type check: go vet found errors" || !strings.Contains(refused.Output, "server_test.go:3:") {
 		t.Fatalf("reply = %+v, want what is wrong", refused)
 	}
 	if again := send("v1", "int"); again != refused {
@@ -555,6 +555,20 @@ func main() {
 	}
 	if reply := send("v2", "string"); reply.Error != "" {
 		t.Fatalf("reply = %+v, want none of the last source's errors", reply)
+	}
+
+	// A checker that was killed says nothing about the source, which is checked when it is sent again.
+	compiler, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	once := filepath.Join(t.TempDir(), "once")
+	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`if [ "$1" = vet ] && mkdir %q 2>/dev/null; then kill -9 $$; fi; exec %q "$@"`, once, compiler)})
+	if reply := send("v3", "string"); !strings.HasPrefix(reply.Error, "runs, but could not be checked: ") {
+		t.Fatalf("reply = %+v, want that the check was killed", reply)
+	}
+	if reply := send("v3", "string"); reply.Error != "" {
+		t.Fatalf("the same source again: %+v, want it checked", reply)
 	}
 }
 
