@@ -1,0 +1,3 @@
+version: 2
+updates:
+  - {package-ecosystem: docker, directory: /images, schedule: {interval: weekly}, groups: {all-dependencies: {patterns: ["*"]}}, ignore: [{dependency-name: node, update-types: ["version-update:semver-major"]}]}
