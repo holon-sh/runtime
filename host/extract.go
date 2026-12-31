@@ -57,16 +57,7 @@ var (
 	zstdDecoderPool sync.Pool
 )
 
-type entryKind uint8
-
-const (
-	kindFile entryKind = iota + 1
-	kindDir
-	kindSymlink
-)
-
 type treeEntry struct {
-	kind   entryKind
 	mode   fs.FileMode
 	digest string
 	target string
@@ -75,6 +66,7 @@ type treeEntry struct {
 type treeMeta struct {
 	Digest    string
 	Entries   map[string]treeEntry
+	Entry     string
 	Generated map[string]bool
 }
 
@@ -259,6 +251,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			if err := json.Unmarshal(data, &plan); err != nil {
 				return treeMeta{}, fmt.Errorf("parse plan: %w", err)
 			}
+			meta.Entry = plan.Entry
 			if len(plan.Generated) > 0 && meta.Generated == nil {
 				meta.Generated = make(map[string]bool, len(plan.Generated))
 			}
@@ -280,7 +273,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			if err := root.MkdirAll(clean, 0o755); err != nil {
 				return treeMeta{}, err
 			}
-			meta.Entries[clean] = treeEntry{kind: kindDir, mode: 0o755}
+			meta.Entries[clean] = treeEntry{mode: fs.ModeDir | 0o755}
 		case tar.TypeReg:
 			if hdr.Size > maxArchiveBytes-totalBytes {
 				return treeMeta{}, errArchiveTooLarge
@@ -302,7 +295,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			if err := errors.Join(cErr, f.Chmod(perm), f.Close()); err != nil {
 				return treeMeta{}, err
 			}
-			meta.Entries[clean] = treeEntry{kind: kindFile, mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
+			meta.Entries[clean] = treeEntry{mode: perm, digest: hex.EncodeToString(fh.Sum(sum[:0]))}
 		case tar.TypeSymlink:
 			if hdr.Linkname == "" || len(hdr.Linkname) > maxSymlinkTarget || strings.HasPrefix(hdr.Linkname, "/") || hasBadByte(hdr.Linkname) {
 				return treeMeta{}, fmt.Errorf("disallowed symlink target at %q", clean)
@@ -310,7 +303,7 @@ func extractTarZstd(r io.Reader, dst string) (meta treeMeta, err error) {
 			if err := mkdirParent(root, clean); err != nil {
 				return treeMeta{}, err
 			}
-			meta.Entries[clean] = treeEntry{kind: kindSymlink, mode: 0o755, target: hdr.Linkname}
+			meta.Entries[clean] = treeEntry{mode: fs.ModeSymlink, target: hdr.Linkname}
 			syms = append(syms, clean)
 		default:
 			return treeMeta{}, fmt.Errorf("unsupported tar entry %q", clean)
@@ -375,14 +368,14 @@ func syncPageDir(srcGenDir, dstPageDir string, prev *treeMeta, next treeMeta) (c
 			continue
 		}
 		if ne, ok := next.Entries[rel]; !ok {
-			if pe.kind == kindDir {
+			if pe.mode.IsDir() {
 				delDirs = append(delDirs, rel)
 			} else {
 				_ = root.Remove(rel)
 			}
 			removed = append(removed, rel)
 		} else if pe != ne {
-			if pe.kind != ne.kind {
+			if pe.mode.Type() != ne.mode.Type() {
 				_ = root.RemoveAll(rel)
 			}
 			toWrite[rel] = ne
@@ -415,15 +408,14 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 		if err := mkdirParent(root, rel); err != nil {
 			return err
 		}
-		if e.kind == kindDir {
-			if err := root.MkdirAll(rel, e.mode); err != nil {
+		if e.mode.IsDir() {
+			if err := root.MkdirAll(rel, e.mode.Perm()); err != nil {
 				return err
 			}
 			continue
 		}
 		tmp := path.Join(path.Dir(rel), fmt.Sprintf(".holon-tmp-%d", syncTempSeq.Add(1)))
-		switch e.kind {
-		case kindFile:
+		if e.mode.IsRegular() {
 			src, err := os.Open(filepath.Join(srcDir, filepath.FromSlash(rel)))
 			if err != nil {
 				return err
@@ -442,7 +434,7 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 				_ = root.Remove(tmp)
 				return err
 			}
-		case kindSymlink:
+		} else {
 			if err := root.Symlink(e.target, tmp); err != nil {
 				return err
 			}
@@ -457,13 +449,11 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 
 func hashEntries(meta treeMeta, tag string, want func(rel string) bool) [sha256.Size]byte {
 	h := sha256.New()
-	if tag != "" {
-		_, _ = io.WriteString(h, tag+"\n")
-	}
+	_, _ = io.WriteString(h, tag+"\n")
 	for _, rel := range slices.Sorted(maps.Keys(meta.Entries)) {
 		if want(rel) {
 			e := meta.Entries[rel]
-			_, _ = fmt.Fprintf(h, "%s\x00%d\x00%o\x00%s\x00%s\n", rel, e.kind, e.mode, e.digest, e.target)
+			_, _ = fmt.Fprintf(h, "%s\x00%o\x00%s\x00%s\n", rel, e.mode, e.digest, e.target)
 		}
 	}
 	var sum [sha256.Size]byte
@@ -472,7 +462,7 @@ func hashEntries(meta treeMeta, tag string, want func(rel string) bool) [sha256.
 }
 
 func nonPageDigest(meta treeMeta, pageInputs []string) string {
-	sum := hashEntries(meta, "", func(rel string) bool {
+	sum := hashEntries(meta, meta.Entry, func(rel string) bool {
 		return !slices.ContainsFunc(pageInputs, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") })
 	})
 	return hex.EncodeToString(sum[:])
