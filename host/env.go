@@ -188,17 +188,6 @@ func hasWorkspaceOrExternalLinks(stageDir string) bool {
 	return false
 }
 
-func installNodeOffline(ctx context.Context, genDir, manager string, locked bool, baseEnv []string, out io.Writer, grace time.Duration) error {
-	argv := []string{"npm", "install", "--offline"}
-	if manager == "pnpm" {
-		argv = []string{"pnpm", "install", "--offline"}
-		if locked {
-			argv = append(argv, "--frozen-lockfile")
-		}
-	}
-	return runStep(ctx, genDir, argv, baseEnv, out, grace)
-}
-
 func cleanNonPreserved(dir string) {
 	cleanDirPreserving(dir, true)
 }
