@@ -606,17 +606,17 @@ func TestSyncStartsTheEntryThatThePlanNames(t *testing.T) {
 	installFakeToolchain(t, map[string]string{"npm": fakeNPMScript(filepath.Join(t.TempDir(), "npm.log"), true) + `
 printf '#!/bin/sh\nexec node "$@"\n' > node_modules/.bin/holon-serve`})
 	srv := startSupervisor(t, host.Config{})
-	const app = `require("node:http").createServer((_, res) => res.end(JSON.stringify(require("node:path").basename(__filename)))).listen(process.env.PORT, process.env.HOST);`
+	const app = `require("node:http").createServer((_, res) => res.end(JSON.stringify(require("node:path").relative(process.cwd(), __filename)))).listen(process.env.PORT, process.env.HOST);`
 	files := map[string]tarEntry{
 		"package.json":   {content: `{"name":"ui","scripts":{"build":"vite build"}}`},
 		"vite.config.ts": {content: `import ui from "holon-ui/vite"; export default { plugins: [ui()] };`},
-		"app.js":         {content: app}, "server.js": {content: app},
+		"app.js":         {content: app}, "server.js": {content: app}, "tools/main.js": {content: app},
 	}
 	unnamed, _ := makeArchive(t, files, nil)
 	if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", unnamed); code != http.StatusUnprocessableEntity || !strings.Contains(reply.Error, "found app.js and server.js") {
 		t.Fatalf("no entry named: %d %+v", code, reply)
 	}
-	for _, entry := range []string{"server.js", "app.js"} {
+	for _, entry := range []string{"server.js", "app.js", "tools/main.js"} {
 		files[runtimecontract.SourcePlanPath] = tarEntry{content: fmt.Sprintf(`{"entry":%q}`, entry)}
 		archive, _ := makeArchive(t, files, nil)
 		if code, reply := postSync(t, srv.URL, "page=1&mount=/app/", archive); code != http.StatusOK {
