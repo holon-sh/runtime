@@ -561,35 +561,22 @@ func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
 	}
 }
 
-func TestCheckGivesWay(t *testing.T) {
+func TestCheckGivesWayToARestart(t *testing.T) {
 	url, save := checkedApp(t)
-	for name, event := range map[string]func(pid int){
-		"to an app that exits": func(pid int) { _ = syscall.Kill(pid, syscall.SIGKILL) },
-		"to the next save": func(int) {
-			if reply := save("next", "exit 0"); reply.Error != "" {
-				t.Errorf("the next save: %+v", reply)
+	checking := filepath.Join(t.TempDir(), "checking")
+	go func() {
+		for range 400 {
+			if _, err := os.Stat(checking); err == nil {
+				_ = syscall.Kill(getJSON[struct{ PID int }](t, url+"/").PID, syscall.SIGKILL)
+				return
 			}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			checking, over := filepath.Join(t.TempDir(), "checking"), make(chan struct{})
-			go func() {
-				defer close(over)
-				for range 400 {
-					if _, err := os.Stat(checking); err == nil {
-						event(getJSON[struct{ PID int }](t, url+"/").PID)
-						return
-					}
-					time.Sleep(25 * time.Millisecond)
-				}
-			}()
-			if reply := save(name, "touch "+checking+"; sleep 60"); reply.Error != "not checked: the check was interrupted" {
-				t.Errorf("save: %+v, want it to say that it was not checked", reply)
-			}
-			<-over
-			getJSON[struct{}](t, url+"/")
-		})
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	if reply := save("v1", "touch "+checking+"; sleep 60"); reply.Error != "not checked: the check was interrupted" {
+		t.Errorf("save: %+v, want it to say that it was not checked", reply)
 	}
+	getJSON[struct{}](t, url+"/")
 }
 
 func TestPythonEnvAndColdStartRestore(t *testing.T) {

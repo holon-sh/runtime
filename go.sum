@@ -1,5 +1,5 @@
-github.com/holon-sh/cli v0.0.1-dev.165.0.20261231212742-8acf96035554 h1:nY3wTAPjyvo3BzS491Gvw9ERX+/Y2t2/+ZfCpClnm5s=
-github.com/holon-sh/cli v0.0.1-dev.165.0.20261231212742-8acf96035554/go.mod h1:NVSmu4TRgXcwbZqY2n2tAo6Mu/jsgl3D5+yAySXhbAA=
+github.com/holon-sh/cli v0.0.1-dev.165.0.20261231215206-86a51a38ca45 h1:lemVDjknnhAk4n53r2QtcImvDgUQUh8fXJuaCB83mog=
+github.com/holon-sh/cli v0.0.1-dev.165.0.20261231215206-86a51a38ca45/go.mod h1:NVSmu4TRgXcwbZqY2n2tAo6Mu/jsgl3D5+yAySXhbAA=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261231174718-bd76456cc60a h1:sfL9Las6SSMMeTAc9XFpsv7oWG6BHH0LViBoYkd03iE=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261231174718-bd76456cc60a/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=
