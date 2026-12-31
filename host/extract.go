@@ -459,9 +459,7 @@ func copyEntriesAtomic(root *os.Root, srcDir string, entries map[string]treeEntr
 
 func hashEntries(meta treeMeta, tag string, want func(rel string) bool) [sha256.Size]byte {
 	h := sha256.New()
-	if tag != "" {
-		_, _ = io.WriteString(h, tag+"\n")
-	}
+	_, _ = io.WriteString(h, tag+"\n")
 	for _, rel := range slices.Sorted(maps.Keys(meta.Entries)) {
 		if want(rel) {
 			e := meta.Entries[rel]
@@ -474,10 +472,10 @@ func hashEntries(meta treeMeta, tag string, want func(rel string) bool) [sha256.
 }
 
 func nonPageDigest(meta treeMeta, pageInputs []string) string {
-	sum := hashEntries(meta, "", func(rel string) bool {
+	sum := hashEntries(meta, meta.Entry, func(rel string) bool {
 		return !slices.ContainsFunc(pageInputs, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") })
 	})
-	return meta.Entry + hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:])
 }
 
 type userFS struct {
