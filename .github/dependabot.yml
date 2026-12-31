@@ -1,4 +1,3 @@
 version: 2
 updates:
-  # The runtime-node24 image must stay on Node 24, and no build step checks its major version.
   - {package-ecosystem: docker, directory: /images, schedule: {interval: weekly}, groups: {all-dependencies: {patterns: ["*"]}}, ignore: [{dependency-name: node, update-types: ["version-update:semver-major"]}]}

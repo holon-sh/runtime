@@ -36,7 +36,6 @@ WORKDIR /app
 
 FROM os-base AS runtime-go
 ENV HOME=/app TMPDIR=/tmp PATH=/usr/local/bin:/usr/bin:/bin
-WORKDIR /app
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini-static", "-s", "-g", "--"]
 
