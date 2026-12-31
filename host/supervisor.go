@@ -152,7 +152,7 @@ type actorState struct {
 	app, page            *Service
 	genDir               string
 	recipe               recipe.Recipe // of the source in genDir
-	checked              runtimecontract.SyncReply
+	passed               string        // the digest of the last source that the check accepted
 }
 
 type Supervisor struct {
@@ -733,40 +733,41 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
 }
 
-// check adds to reply why holon deploy would refuse the source that runs, which goes on running. A source is checked once,
-// after it has started: the clients that its page needs come from what the app serves. The check gives way to the next sync
-// and to a restart of the app.
+// check adds to reply why holon deploy would refuse the source that runs, which goes on running. It comes after the start:
+// the clients that a page needs are made from what the app serves. It gives way to the next sync and to a restart of the
+// app. A source that passed is not checked again.
 func (s *Supervisor) check(caller context.Context, reply *runtimecontract.SyncReply) {
-	if s.actor.checked.Digest != s.actor.meta.Digest {
-		ctx, done := s.untilSync(1, checkTimeout)
-		defer done()
-		defer context.AfterFunc(caller, done)()
-		go func(exited <-chan struct{}) {
-			select {
-			case <-exited:
-				done()
-			case <-ctx.Done():
-			}
-		}(s.actor.app.exited)
-		var output outputTail
-		env := setEnvMap(s.baseEnv(), map[string]string{"PWD": s.actor.genDir}, nil)
-		err := appcheck.InImage(ctx, s.actor.genDir, s.actor.recipe, s.dir("cache", "mypy"), env, &output)
-		if ctx.Err() != nil {
-			reply.Error = "not checked: the app exited or was saved again first"
-			return
-		}
-		checked := runtimecontract.SyncReply{Digest: s.actor.meta.Digest}
-		if _, refused := errors.AsType[appcheck.Refusal](err); refused {
-			checked.Error, checked.Output = fmt.Sprintf("runs, but holon deploy would refuse it: type check: %v", err), output.String()
-		} else if err != nil {
-			reply.Error = fmt.Sprintf("runs, but could not be checked: %v", err)
-			reply.Output += output.String()
-			return
-		}
-		s.actor.checked = checked
+	if s.actor.passed == s.actor.meta.Digest {
+		return
 	}
-	reply.Error = s.actor.checked.Error
-	reply.Output += s.actor.checked.Output
+	waits, done := s.untilSync(1, checkTimeout)
+	defer done()
+	ctx, cancel := context.WithCancel(waits)
+	defer cancel()
+	defer context.AfterFunc(caller, cancel)()
+	go func(exited <-chan struct{}) {
+		select {
+		case <-exited:
+			cancel()
+		case <-ctx.Done():
+		}
+	}(s.actor.app.exited)
+
+	var output outputTail
+	env := setEnvMap(s.baseEnv(), map[string]string{"PWD": s.actor.genDir}, nil)
+	err := appcheck.InImage(ctx, s.actor.genDir, s.actor.recipe, s.dir("cache", "mypy"), env, &output)
+	_, refused := errors.AsType[appcheck.Refusal](err)
+	switch {
+	case ctx.Err() != nil:
+		reply.Error = "not checked: the check was interrupted"
+	case refused:
+		reply.Error = fmt.Sprintf("runs, but holon deploy would refuse it: type check: %v", err)
+	case err != nil:
+		reply.Error = fmt.Sprintf("runs, but could not be checked: %v", err)
+	default:
+		s.actor.passed = s.actor.meta.Digest
+	}
+	reply.Output += output.String()
 }
 
 func (s *Supervisor) retainEnvs(dirs ...string) {
