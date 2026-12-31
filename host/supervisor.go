@@ -741,7 +741,7 @@ func (s *Supervisor) apply(callerCtx context.Context, stagedDir string, meta tre
 	return nil
 }
 
-// check adds to reply why holon deploy would refuse the source that runs, which goes on running. It comes after the start:
+// check adds to reply what holon deploy would find wrong with the source that runs, which goes on running. It comes after the start:
 // the clients that a page needs are made from what the app serves. It gives way to a restart of the app. A source that
 // passed is not checked again.
 func (s *Supervisor) check(ctx context.Context, reply *runtimecontract.SyncReply) {
@@ -762,14 +762,11 @@ func (s *Supervisor) check(ctx context.Context, reply *runtimecontract.SyncReply
 	var output outputTail
 	env := setEnvMap(s.baseEnv(), map[string]string{"PWD": s.actor.genDir}, nil)
 	err := appcheck.InImage(ctx, s.actor.genDir, s.actor.recipe, s.dir("cache", "mypy"), env, &output)
-	_, refused := errors.AsType[appcheck.Refusal](err)
 	switch {
 	case ctx.Err() != nil:
 		reply.Error = "not checked: the check was interrupted"
-	case refused:
-		reply.Error = fmt.Sprintf("runs, but holon deploy would refuse it: type check: %v", err)
 	case err != nil:
-		reply.Error = fmt.Sprintf("runs, but could not be checked: %v", err)
+		reply.Error = fmt.Sprintf("runs, but fails the type check of holon deploy: %v", err)
 	default:
 		s.actor.passed = s.actor.meta.Digest
 	}

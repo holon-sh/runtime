@@ -545,10 +545,10 @@ func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
 	url, save := checkedApp(t)
 	marker := filepath.Join(t.TempDir(), "marker")
 	for _, tc := range []struct{ version, vet, reason string }{
-		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but holon deploy would refuse it: type check: go vet found errors"},
-		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but holon deploy would refuse it: type check: go vet found errors"},
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but fails the type check of holon deploy: go vet: exit status 1"},
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but fails the type check of holon deploy: go vet: exit status 1"},
 		{"right", "exit 0", ""},
-		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", "runs, but could not be checked: go: signal: killed"},
+		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", "runs, but fails the type check of holon deploy: go vet: signal: killed"},
 		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", ""},
 	} {
 		reply := save(tc.version, tc.vet)
