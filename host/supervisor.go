@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -149,6 +150,8 @@ type actorState struct {
 	pageFlag             bool
 	app, page            *Service
 	genDir               string
+	recipe               recipe.Recipe // of the source in genDir
+	checked              runtimecontract.SyncReply
 }
 
 type Supervisor struct {
@@ -316,6 +319,9 @@ func (s *Supervisor) runActor() {
 			s.setBusy(true, false)
 			out := s.applySync(req.ctx, req.stagedDir, req.meta, req.flags)
 			restarts, restart, exited = 0, nil, s.settle()
+			if out.status == http.StatusOK {
+				s.check(req.ctx, &out.reply)
+			}
 			req.done <- out
 		case <-exited:
 			exited = nil
@@ -709,7 +715,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	if !servesPage {
 		s.actor.pageMeta, s.actor.pageEnvDir = nil, ""
 	}
-	s.actor.app, s.actor.page, s.actor.genDir = newApp, nextPage, genDir
+	s.actor.app, s.actor.page, s.actor.genDir, s.actor.recipe = newApp, nextPage, genDir, rec
 
 	s.updateSnapshot(func(next *RouterSnapshot) bool { next.App, next.Page = newApp, nextPage; return true })
 	s.startServiceWatcher(newApp)
@@ -724,6 +730,29 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 	s.retireAsync(oldApp, oldPage, oldGenDir, oldPyEnv, oldNodeEnv)
 	return syncOutcome{status: http.StatusOK, reply: runtimecontract.SyncReply{Digest: meta.Digest, Output: output.String()}}
+}
+
+// check adds to reply why holon deploy would refuse the source that runs, which goes on running. A source is checked once,
+// after it has started: the clients that its page needs come from what the app serves.
+func (s *Supervisor) check(ctx context.Context, reply *runtimecontract.SyncReply) {
+	if s.actor.checked.Digest != s.actor.meta.Digest {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(s.ctx, cancel)()
+		var output outputTail
+		env := setEnvMap(s.baseEnv(), map[string]string{"PWD": s.actor.genDir}, nil)
+		err := appcheck.InImage(ctx, s.actor.genDir, s.actor.recipe, s.dir("cache", "mypy"), env, &output)
+		if ctx.Err() != nil {
+			return
+		}
+		s.actor.checked = runtimecontract.SyncReply{Digest: s.actor.meta.Digest}
+		if err != nil {
+			s.actor.checked.Error, s.actor.checked.Output = fmt.Sprintf("type check: %v", err), output.String()
+		}
+	}
+	if s.actor.checked.Error != "" {
+		*reply = s.actor.checked
+	}
 }
 
 func (s *Supervisor) retainEnvs(dirs ...string) {

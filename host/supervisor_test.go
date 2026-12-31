@@ -513,6 +513,51 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 	})
 }
 
+// go build leaves out the app's tests, which holon deploy checks too.
+func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
+	srv := startSupervisor(t, host.Config{})
+	send := func(version, test string) runtimecontract.SyncReply {
+		t.Helper()
+		archive, digest := makeArchive(t, map[string]tarEntry{
+			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"},
+			"server.go": {content: `package main
+
+import (
+	"net/http"
+	"os"
+)
+
+func version() string { return "` + version + `" }
+
+func main() {
+	_ = http.ListenAndServe(os.Getenv("HOST")+":"+os.Getenv("PORT"), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("{\"version\":\"" + version() + "\"}"))
+	}))
+}
+`},
+			"server_test.go": {content: "package main\n\nvar _ " + test + " = version()\n"},
+		}, nil)
+		code, reply := postSync(t, srv.URL, "", archive)
+		if code != http.StatusOK || reply.Digest != digest {
+			t.Fatalf("save: %d %+v, want it to run", code, reply)
+		}
+		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != version {
+			t.Fatalf("version %q runs, want %q", got.Version, version)
+		}
+		return reply
+	}
+	refused := send("v1", "int")
+	if refused.Error != "type check: go vet found errors" || !strings.Contains(refused.Output, "server_test.go:3:") {
+		t.Fatalf("reply = %+v, want what is wrong", refused)
+	}
+	if again := send("v1", "int"); again != refused {
+		t.Fatalf("the same source again: %+v, want %+v", again, refused)
+	}
+	if reply := send("v2", "string"); reply.Error != "" {
+		t.Fatalf("reply = %+v, want none of the last source's errors", reply)
+	}
+}
+
 func TestPythonEnvAndColdStartRestore(t *testing.T) {
 	t.Run("python direct UV_PROJECT_ENVIRONMENT", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{"uv": `
