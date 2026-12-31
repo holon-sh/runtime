@@ -42,6 +42,7 @@ const (
 	defaultRestartDelay = time.Second
 	defaultRestartReset = 30 * time.Second
 	restartTimeout      = time.Minute
+	checkTimeout        = 5 * time.Minute
 	restartLimit        = 5
 )
 
@@ -380,7 +381,7 @@ func (s *Supervisor) settle() <-chan struct{} {
 
 // restartApp starts the exited app again in its generation. It returns context.Canceled when it gives way to a sync.
 func (s *Supervisor) restartApp() error {
-	ctx, done := s.untilSync(restartTimeout)
+	ctx, done := s.untilSync(0, restartTimeout)
 	defer done()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -395,12 +396,12 @@ func (s *Supervisor) restartApp() error {
 	return nil
 }
 
-// untilSync returns a context that ends after timeout, or as soon as a sync is pending.
-func (s *Supervisor) untilSync(timeout time.Duration) (context.Context, func()) {
+// untilSync returns a context that ends after timeout, or as soon as more syncs are pending than the ones being applied.
+func (s *Supervisor) untilSync(applied int, timeout time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
-	if s.pendingSyncs > 0 {
+	if s.pendingSyncs > applied {
 		cancel()
 	} else {
 		s.restoreCancel = cancel
@@ -420,7 +421,7 @@ func (s *Supervisor) runBootRestore() {
 }
 
 func (s *Supervisor) restoreCheckpoint(delay time.Duration) error {
-	ctx, done := s.untilSync(delay + restoreTimeout)
+	ctx, done := s.untilSync(0, delay+restoreTimeout)
 	defer done()
 	select {
 	case <-ctx.Done():
@@ -733,16 +734,25 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 }
 
 // check adds to reply why holon deploy would refuse the source that runs, which goes on running. A source is checked once,
-// after it has started: the clients that its page needs come from what the app serves.
-func (s *Supervisor) check(ctx context.Context, reply *runtimecontract.SyncReply) {
+// after it has started: the clients that its page needs come from what the app serves. The check gives way to the next sync
+// and to a restart of the app.
+func (s *Supervisor) check(caller context.Context, reply *runtimecontract.SyncReply) {
 	if s.actor.checked.Digest != s.actor.meta.Digest {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		defer context.AfterFunc(s.ctx, cancel)()
+		ctx, done := s.untilSync(1, checkTimeout)
+		defer done()
+		defer context.AfterFunc(caller, done)()
+		go func(exited <-chan struct{}) {
+			select {
+			case <-exited:
+				done()
+			case <-ctx.Done():
+			}
+		}(s.actor.app.exited)
 		var output outputTail
 		env := setEnvMap(s.baseEnv(), map[string]string{"PWD": s.actor.genDir}, nil)
 		err := appcheck.InImage(ctx, s.actor.genDir, s.actor.recipe, s.dir("cache", "mypy"), env, &output)
 		if ctx.Err() != nil {
+			reply.Error = "not checked: the app exited or was saved again first"
 			return
 		}
 		checked := runtimecontract.SyncReply{Digest: s.actor.meta.Digest}

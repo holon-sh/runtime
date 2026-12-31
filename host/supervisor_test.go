@@ -572,6 +572,72 @@ func main() {
 	}
 }
 
+func TestCheckGivesWay(t *testing.T) {
+	compiler, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checking := filepath.Join(t.TempDir(), "checking")
+	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`if [ "$1" = vet ] && mkdir %q 2>/dev/null; then sleep 60; fi; exec %q "$@"`, checking, compiler)})
+	srv := startSupervisor(t, host.Config{})
+	send := func(version string) (int, runtimecontract.SyncReply) {
+		archive, _ := makeArchive(t, map[string]tarEntry{
+			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"},
+			"server.go": {content: `package main
+
+import (
+	"net/http"
+	"os"
+)
+
+func main() {
+	_ = http.ListenAndServe(os.Getenv("HOST")+":"+os.Getenv("PORT"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/exit" {
+			os.Exit(1)
+		}
+		_, _ = w.Write([]byte("{\"version\":\"` + version + `\"}"))
+	}))
+}
+`},
+		}, nil)
+		return postSync(t, srv.URL, "", archive)
+	}
+	for _, tc := range []struct {
+		name  string
+		event func()
+	}{
+		{"to an app that exits", func() {
+			if response, err := http.Get(srv.URL + "/exit"); err == nil {
+				_ = response.Body.Close()
+			}
+		}},
+		{"to the next save", func() {
+			if code, reply := send("next"); code != http.StatusOK || reply.Error != "" {
+				t.Errorf("the next save: %d %+v", code, reply)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(checking)
+			go func() {
+				for range 400 {
+					if _, err := os.Stat(checking); err == nil {
+						tc.event()
+						return
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}()
+			if code, reply := send(tc.name); code != http.StatusOK || !strings.HasPrefix(reply.Error, "not checked: ") {
+				t.Fatalf("save: %d %+v, want it to say that it was not checked", code, reply)
+			}
+			if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version == "" {
+				t.Fatal("the app does not run again")
+			}
+		})
+	}
+}
+
 func TestPythonEnvAndColdStartRestore(t *testing.T) {
 	t.Run("python direct UV_PROJECT_ENVIRONMENT", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{"uv": `
