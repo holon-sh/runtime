@@ -513,127 +513,81 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 	})
 }
 
-// go build leaves out the app's tests, which holon deploy checks too.
-func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
+// checkedApp starts a supervisor with a Go toolchain whose go vet runs the file vet of the source, and returns what saves a
+// source of that version and runs it.
+func checkedApp(t *testing.T) (url string, save func(version, vet string) runtimecontract.SyncReply) {
+	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`
+case "$1" in
+vet) exec sh ./vet ;;
+list) exit 0 ;;
+esac
+while [ "$1" != "-o" ]; do shift; done
+mkdir -p "$(dirname "$2")"
+cat <<'EOF' > "$2"
+%s
+EOF
+chmod +x "$2"`, fakeHolonServe)})
 	srv := startSupervisor(t, host.Config{})
-	send := func(version, test string) runtimecontract.SyncReply {
-		t.Helper()
+	return srv.URL, func(version, vet string) runtimecontract.SyncReply {
 		archive, digest := makeArchive(t, map[string]tarEntry{
-			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"},
-			"server.go": {content: `package main
-
-import (
-	"net/http"
-	"os"
-)
-
-func version() string { return "` + version + `" }
-
-func main() {
-	_ = http.ListenAndServe(os.Getenv("HOST")+":"+os.Getenv("PORT"), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("{\"version\":\"" + version() + "\"}"))
-	}))
-}
-`},
-			"server_test.go": {content: "package main\n\nvar _ " + test + " = version()\n"},
+			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"}, "server.go": {content: "package main\n"},
+			"version.json": {content: `{"version":"` + version + `"}`}, "vet": {content: vet},
 		}, nil)
 		code, reply := postSync(t, srv.URL, "", archive)
 		if code != http.StatusOK || reply.Digest != digest {
-			t.Fatalf("save: %d %+v, want it to run", code, reply)
-		}
-		if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version != version {
-			t.Fatalf("version %q runs, want %q", got.Version, version)
+			t.Errorf("save: %d %+v, want it to run", code, reply)
 		}
 		return reply
 	}
-	refused := send("v1", "int")
-	if refused.Error != "runs, but holon deploy would refuse it: type check: go vet found errors" || !strings.Contains(refused.Output, "server_test.go:3:") {
-		t.Fatalf("reply = %+v, want what is wrong", refused)
-	}
-	if again := send("v1", "int"); again != refused {
-		t.Fatalf("the same source again: %+v, want %+v", again, refused)
-	}
-	if reply := send("v2", "string"); reply.Error != "" {
-		t.Fatalf("reply = %+v, want none of the last source's errors", reply)
-	}
+}
 
-	// A checker that was killed says nothing about the source, which is checked when it is sent again.
-	compiler, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	once := filepath.Join(t.TempDir(), "once")
-	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`if [ "$1" = vet ] && mkdir %q 2>/dev/null; then kill -9 $$; fi; exec %q "$@"`, once, compiler)})
-	if reply := send("v3", "string"); !strings.HasPrefix(reply.Error, "runs, but could not be checked: ") {
-		t.Fatalf("reply = %+v, want that the check was killed", reply)
-	}
-	if reply := send("v3", "string"); reply.Error != "" {
-		t.Fatalf("the same source again: %+v, want it checked", reply)
+func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
+	url, save := checkedApp(t)
+	marker := filepath.Join(t.TempDir(), "marker")
+	for _, tc := range []struct{ version, vet, reason string }{
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but holon deploy would refuse it: type check: go vet found errors"},
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but holon deploy would refuse it: type check: go vet found errors"},
+		{"right", "exit 0", ""},
+		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", "runs, but could not be checked: go: signal: killed"},
+		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", ""},
+	} {
+		reply := save(tc.version, tc.vet)
+		if reply.Error != tc.reason || strings.Contains(reply.Output, "wrong type") != (tc.version == "wrong") {
+			t.Errorf("%s: %+v, want %q", tc.version, reply, tc.reason)
+		}
+		if got := getJSON[struct{ Version string }](t, url+"/"); got.Version != tc.version {
+			t.Errorf("%s runs, want %s", got.Version, tc.version)
+		}
 	}
 }
 
 func TestCheckGivesWay(t *testing.T) {
-	compiler, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checking := filepath.Join(t.TempDir(), "checking")
-	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`if [ "$1" = vet ] && mkdir %q 2>/dev/null; then sleep 60; fi; exec %q "$@"`, checking, compiler)})
-	srv := startSupervisor(t, host.Config{})
-	send := func(version string) (int, runtimecontract.SyncReply) {
-		archive, _ := makeArchive(t, map[string]tarEntry{
-			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"},
-			"server.go": {content: `package main
-
-import (
-	"net/http"
-	"os"
-)
-
-func main() {
-	_ = http.ListenAndServe(os.Getenv("HOST")+":"+os.Getenv("PORT"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/exit" {
-			os.Exit(1)
-		}
-		_, _ = w.Write([]byte("{\"version\":\"` + version + `\"}"))
-	}))
-}
-`},
-		}, nil)
-		return postSync(t, srv.URL, "", archive)
-	}
-	for _, tc := range []struct {
-		name  string
-		event func()
-	}{
-		{"to an app that exits", func() {
-			if response, err := http.Get(srv.URL + "/exit"); err == nil {
-				_ = response.Body.Close()
+	url, save := checkedApp(t)
+	for name, event := range map[string]func(pid int){
+		"to an app that exits": func(pid int) { _ = syscall.Kill(pid, syscall.SIGKILL) },
+		"to the next save": func(int) {
+			if reply := save("next", "exit 0"); reply.Error != "" {
+				t.Errorf("the next save: %+v", reply)
 			}
-		}},
-		{"to the next save", func() {
-			if code, reply := send("next"); code != http.StatusOK || reply.Error != "" {
-				t.Errorf("the next save: %d %+v", code, reply)
-			}
-		}},
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(checking)
+		t.Run(name, func(t *testing.T) {
+			checking, over := filepath.Join(t.TempDir(), "checking"), make(chan struct{})
 			go func() {
+				defer close(over)
 				for range 400 {
 					if _, err := os.Stat(checking); err == nil {
-						tc.event()
+						event(getJSON[struct{ PID int }](t, url+"/").PID)
 						return
 					}
 					time.Sleep(25 * time.Millisecond)
 				}
 			}()
-			if code, reply := send(tc.name); code != http.StatusOK || !strings.HasPrefix(reply.Error, "not checked: ") {
-				t.Fatalf("save: %d %+v, want it to say that it was not checked", code, reply)
+			if reply := save(name, "touch "+checking+"; sleep 60"); reply.Error != "not checked: the check was interrupted" {
+				t.Errorf("save: %+v, want it to say that it was not checked", reply)
 			}
-			if got := getJSON[struct{ Version string }](t, srv.URL+"/"); got.Version == "" {
-				t.Fatal("the app does not run again")
-			}
+			<-over
+			getJSON[struct{}](t, url+"/")
 		})
 	}
 }

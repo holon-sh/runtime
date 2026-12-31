@@ -132,6 +132,7 @@ type syncRequest struct {
 	stagedDir string
 	meta      treeMeta
 	flags     syncFlags
+	over      func() // ends its turn, before the reply lets the next sync come
 	done      chan syncOutcome
 }
 
@@ -323,6 +324,7 @@ func (s *Supervisor) runActor() {
 			if out.status == http.StatusOK {
 				s.check(req.ctx, &out.reply)
 			}
+			req.over()
 			req.done <- out
 		case <-exited:
 			exited = nil
@@ -460,7 +462,8 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 		s.pendingSyncs++
 		return false
 	})
-	defer s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false })
+	over := sync.OnceFunc(func() { s.updateSnapshot(func(*RouterSnapshot) bool { s.pendingSyncs--; return false }) })
+	defer over()
 
 	stagedDir := s.dir("gen", fmt.Sprintf("in-%d", s.stageSeq.Add(1)))
 	meta, err := extractTarZstd(r.Body, stagedDir)
@@ -476,7 +479,7 @@ func (s *Supervisor) HandleSync(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	req := &syncRequest{
-		ctx: r.Context(), stagedDir: stagedDir, meta: meta, done: make(chan syncOutcome, 1),
+		ctx: r.Context(), stagedDir: stagedDir, meta: meta, over: over, done: make(chan syncOutcome, 1),
 		flags: syncFlags{page: q.Get("page") == "1" || q.Get("page") == "true", mount: q.Get("mount"), hook: q.Get("hook") == "1" || q.Get("hook") == "true"},
 	}
 	select {
