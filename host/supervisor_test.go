@@ -513,6 +513,72 @@ printf 'ok' > packages/a/node_modules/ws-dep/marker.txt`,
 	})
 }
 
+// checkedApp starts a supervisor with a Go toolchain whose go vet runs the file vet of the source, and returns what saves a
+// source of that version and runs it.
+func checkedApp(t *testing.T) (url string, save func(version, vet string) runtimecontract.SyncReply) {
+	installFakeToolchain(t, map[string]string{"go": fmt.Sprintf(`
+case "$1" in
+vet) exec sh ./vet ;;
+list) exit 0 ;;
+esac
+while [ "$1" != "-o" ]; do shift; done
+mkdir -p "$(dirname "$2")"
+cat <<'EOF' > "$2"
+%s
+EOF
+chmod +x "$2"`, fakeHolonServe)})
+	srv := startSupervisor(t, host.Config{})
+	return srv.URL, func(version, vet string) runtimecontract.SyncReply {
+		archive, digest := makeArchive(t, map[string]tarEntry{
+			"go.mod": {content: "module example.com/app\n\ngo 1.27\n"}, "server.go": {content: "package main\n"},
+			"version.json": {content: `{"version":"` + version + `"}`}, "vet": {content: vet},
+		}, nil)
+		code, reply := postSync(t, srv.URL, "", archive)
+		if code != http.StatusOK || reply.Digest != digest {
+			t.Errorf("save: %d %+v, want it to run", code, reply)
+		}
+		return reply
+	}
+}
+
+func TestSourceThatHolonDeployWouldRefuseRuns(t *testing.T) {
+	url, save := checkedApp(t)
+	marker := filepath.Join(t.TempDir(), "marker")
+	for _, tc := range []struct{ version, vet, reason string }{
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but fails the type check of holon deploy: go vet: exit status 1"},
+		{"wrong", "echo server_test.go:3:9: wrong type; exit 1", "runs, but fails the type check of holon deploy: go vet: exit status 1"},
+		{"right", "exit 0", ""},
+		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", "runs, but fails the type check of holon deploy: go vet: signal: killed"},
+		{"killed once", "mkdir " + marker + " && kill -9 $$; exit 0", ""},
+	} {
+		reply := save(tc.version, tc.vet)
+		if reply.Error != tc.reason || strings.Contains(reply.Output, "wrong type") != (tc.version == "wrong") {
+			t.Errorf("%s: %+v, want %q", tc.version, reply, tc.reason)
+		}
+		if got := getJSON[struct{ Version string }](t, url+"/"); got.Version != tc.version {
+			t.Errorf("%s runs, want %s", got.Version, tc.version)
+		}
+	}
+}
+
+func TestCheckGivesWayToARestart(t *testing.T) {
+	url, save := checkedApp(t)
+	checking := filepath.Join(t.TempDir(), "checking")
+	go func() {
+		for range 400 {
+			if _, err := os.Stat(checking); err == nil {
+				_ = syscall.Kill(getJSON[struct{ PID int }](t, url+"/").PID, syscall.SIGKILL)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	if reply := save("v1", "touch "+checking+"; sleep 60"); reply.Error != "not checked: the check was interrupted" {
+		t.Errorf("save: %+v, want it to say that it was not checked", reply)
+	}
+	getJSON[struct{}](t, url+"/")
+}
+
 func TestPythonEnvAndColdStartRestore(t *testing.T) {
 	t.Run("python direct UV_PROJECT_ENVIRONMENT", func(t *testing.T) {
 		installFakeToolchain(t, map[string]string{"uv": `
