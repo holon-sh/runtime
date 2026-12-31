@@ -95,13 +95,10 @@ func (svc *Service) drainAndStop(ctxDone <-chan struct{}, maxWait time.Duration)
 	if maxWait > 0 {
 		done := make(chan struct{})
 		go func() { svc.wg.Wait(); close(done) }()
-		timer := time.NewTimer(maxWait)
 		select {
 		case <-done:
-			timer.Stop()
 		case <-ctxDone:
-			timer.Stop()
-		case <-timer.C:
+		case <-time.After(maxWait):
 		}
 	}
 	svc.Proc.Stop()
@@ -233,9 +230,6 @@ func NewSupervisor(parentCtx context.Context, cfg Config) (*Supervisor, error) {
 	}
 	sweepStartup(filepath.Join(root, "gen"), filepath.Join(root, "envs"), filepath.Join(root, "run"), filepath.Join(root, "tmp"))
 
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	s := &Supervisor{
 		cfg: cfg, root: root, httpTransport: transport,
@@ -504,9 +498,6 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 	}
 	var pyInstall, nodeInstall []string
 	for _, cmd := range rec.Install {
-		if len(cmd) == 0 {
-			continue
-		}
 		if cmd[0] == "uv" {
 			pyInstall = cmd
 		} else {
@@ -523,10 +514,7 @@ func (s *Supervisor) applySync(callerCtx context.Context, stagedDir string, meta
 
 	wantsPage, npDigest := flags.page && flags.mount != "" && len(rec.Serve) > 0, nonPageDigest(meta, rec.Page)
 	stepCtx, stepCancel := context.WithCancel(s.ctx)
-	if callerCtx != nil && callerCtx.Done() != nil {
-		stop := context.AfterFunc(callerCtx, stepCancel)
-		defer stop()
-	}
+	defer context.AfterFunc(callerCtx, stepCancel)()
 	defer stepCancel()
 	baseEnv := s.baseEnv()
 	var output outputTail
@@ -976,7 +964,7 @@ func waitReady(ctx context.Context, network, addr string, done <-chan error) err
 }
 
 func resolveArgv(genDir, nodeEnvDir string, argv []string) []string {
-	if len(argv) == 0 || !strings.ContainsRune(argv[0], '/') || filepath.IsAbs(argv[0]) {
+	if !strings.ContainsRune(argv[0], '/') || filepath.IsAbs(argv[0]) {
 		return argv
 	}
 	out := slices.Clone(argv)
