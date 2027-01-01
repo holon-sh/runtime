@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s 
 
 FROM build-go-std AS warm-go
 ARG TARGETARCH
-ARG SDK_GO_VERSION=v0.0.1-dev.35
+ARG SDK_GO_VERSION=v0.0.1-dev.37
 WORKDIR /tmp/warm
 RUN printf 'module warm\ngo 1.27.0\nrequire github.com/holon-sh/sdk-go %s\n' "$SDK_GO_VERSION" > go.mod \
  && GOMODCACHE=/app/cache/go/pkg/mod GOCACHE=/out/go-cache/build GODEBUG=installgoroot=all CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH \
